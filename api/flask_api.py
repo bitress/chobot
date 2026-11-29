@@ -7563,43 +7563,81 @@ def _record_site_visit(conn, now: int) -> None:
     )
 
 
-_FLIGHT_COUNT_TTL = 300
-_flight_count_cache: dict = {"at": 0.0, "day": "", "value": None}
-_flight_count_lock = threading.Lock()
+_COMMUNITY_COUNT_TTL = 300
+_community_count_cache: dict = {"at": 0.0, "day": "", "value": None}
+_community_count_lock = threading.Lock()
+
+# What the community counter adds up besides site visits: (key, table, time column, where).
+# Every table keeps its rows; orders from the website and Discord share order_bot_queue.
+_COMMUNITY_SOURCES = (
+    ("flights", "island_visits", "timestamp", ""),
+    ("searches", "command_search_events", "created_at", ""),
+    ("orders", "order_bot_queue", "created_at", ""),
+)
+# Events that have no table of their own: counted per day (catalog item views)
+COMMUNITY_EVENT_KINDS = {"catalog_lookup"}
 
 
-def _flight_counts(conn, now: int) -> dict:
-    """All-time / this-week / today island flights (island_visits), cached for 5 minutes: the
-    table has over a million rows and presence endpoints are called on every heartbeat."""
+def _ensure_community_events_table(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS community_event_daily (
+            day   VARCHAR(10) NOT NULL,
+            kind  VARCHAR(32) NOT NULL,
+            events INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, kind)
+        )
+    """)
+
+
+def _community_counts(conn, now: int) -> dict:
+    """All-time / this-week / today counts for flights, searches, orders and catalog lookups,
+    cached for 5 minutes: island_visits alone has close to a million rows, and presence
+    endpoints run on every heartbeat."""
     day = _presence_day(now)
-    cache = _flight_count_cache
-    if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _FLIGHT_COUNT_TTL:
+    cache = _community_count_cache
+    if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _COMMUNITY_COUNT_TTL:
         return cache["value"]
-    with _flight_count_lock:
-        if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _FLIGHT_COUNT_TTL:
+    with _community_count_lock:
+        if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _COMMUNITY_COUNT_TTL:
             return cache["value"]
         # Same days as site_visit_daily: midnight in Philippine time
         today_start = ((now + _PRESENCE_UTC_OFFSET) // 86400) * 86400 - _PRESENCE_UTC_OFFSET
         week_start = today_start - 6 * 86400
+        previous = cache["value"] or {}
+        value: dict = {}
+        for key, table, column, where in _COMMUNITY_SOURCES:
+            try:
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS total, "
+                    f"COALESCE(SUM(CASE WHEN {column} >= ? THEN 1 ELSE 0 END), 0) AS week, "
+                    f"COALESCE(SUM(CASE WHEN {column} >= ? THEN 1 ELSE 0 END), 0) AS today "
+                    f"FROM {table} {where}",
+                    (week_start, today_start),
+                ).fetchone()
+                value[key] = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
+            except Exception as exc:
+                logger.warning("Community count for %s unavailable: %s", table, exc)
+                value[key] = previous.get(key) or {"total": 0, "week": 0, "today": 0}
         try:
+            _ensure_community_events_table(conn)
             row = conn.execute(
-                "SELECT COUNT(*) AS total, "
-                "COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS week, "
-                "COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS today "
-                "FROM island_visits",
-                (week_start, today_start),
+                "SELECT COALESCE(SUM(events), 0) AS total, "
+                "COALESCE(SUM(CASE WHEN day >= ? THEN events ELSE 0 END), 0) AS week, "
+                "COALESCE(SUM(CASE WHEN day = ? THEN events ELSE 0 END), 0) AS today "
+                "FROM community_event_daily WHERE kind = 'catalog_lookup'",
+                (_presence_day(now - 6 * 86400), day),
             ).fetchone()
-            value = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
+            value["catalog_lookups"] = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
         except Exception as exc:
-            logger.warning("Flight counts unavailable: %s", exc)
-            value = cache["value"] or {"total": 0, "week": 0, "today": 0}
+            logger.warning("Catalog lookup count unavailable: %s", exc)
+            value["catalog_lookups"] = previous.get("catalog_lookups") or {"total": 0, "week": 0, "today": 0}
         cache.update(at=float(now), day=day, value=value)
         return value
 
 
 def _site_traffic(conn, now: int) -> dict:
-    """The community counter ("All-time community flights & visits"): website visits plus every
-    island flight ever logged."""
+    """The community counter ("All-time community flights & visits"): every island flight, item /
+    villager search, bot order and catalog lookup, plus website visits."""
     _ensure_visits_table(conn)
     week_start = _presence_day(now - 6 * 86400)
     row = conn.execute(
@@ -7609,13 +7647,59 @@ def _site_traffic(conn, now: int) -> dict:
         "FROM site_visit_daily",
         (week_start, _presence_day(now)),
     ).fetchone()
-    flights = _flight_counts(conn, now)
+    counts = _community_counts(conn, now)
+    sum_of = lambda period: sum(c[period] for c in counts.values())  # noqa: E731
     return {
-        "allTimeVisits": int(row["total"] or 0) + flights["total"],
-        "visitsThisWeek": int(row["week"] or 0) + flights["week"],
-        "visitsToday": int(row["today"] or 0) + flights["today"],
-        "allTimeFlights": flights["total"],
+        "allTimeVisits": int(row["total"] or 0) + sum_of("total"),
+        "visitsThisWeek": int(row["week"] or 0) + sum_of("week"),
+        "visitsToday": int(row["today"] or 0) + sum_of("today"),
+        "breakdown": {
+            "siteVisits": int(row["total"] or 0),
+            "flights": counts["flights"]["total"],
+            "searches": counts["searches"]["total"],
+            "orders": counts["orders"]["total"],
+            "catalogLookups": counts["catalog_lookups"]["total"],
+        },
     }
+
+
+_community_event_hits: dict[str, list[float]] = {}
+_COMMUNITY_EVENT_PER_MINUTE = 30
+
+
+@app.route("/api/community/event", methods=["POST"])
+def api_community_event():
+    """Count an event the server doesn't otherwise see (a catalog item view, sent once per item
+    per browser session). Accepts sendBeacon's text/plain body. At most 30 a minute per IP."""
+    try:
+        data = json.loads(request.get_data(as_text=True) or "{}")
+    except ValueError:
+        data = {}
+    kind = str((data or {}).get("kind") or "").strip()
+    if kind not in COMMUNITY_EVENT_KINDS:
+        return jsonify({"ok": False, "error": "unknown kind"}), 400
+    now = time.time()
+    ip = _client_ip()
+    hits = [t for t in _community_event_hits.get(ip, []) if now - t < 60]
+    if len(hits) >= _COMMUNITY_EVENT_PER_MINUTE:
+        return jsonify({"ok": True, "counted": False}), 202
+    hits.append(now)
+    _community_event_hits[ip] = hits
+    if len(_community_event_hits) > 20000:
+        _community_event_hits.clear()
+    try:
+        with connect_db() as conn:
+            _ensure_community_events_table(conn)
+            conn.execute(
+                "INSERT INTO community_event_daily (day, kind, events) VALUES (?, ?, 1) "
+                "ON CONFLICT(day, kind) DO UPDATE SET events = events + 1",
+                (_presence_day(int(now)), kind),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Community event %s not counted: %s", kind, exc)
+        return jsonify({"ok": False}), 500
+    return jsonify({"ok": True, "counted": True})
 
 
 def _prune_presence(conn, now: int, *, force: bool = False) -> None:
