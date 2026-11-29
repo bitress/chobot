@@ -27,6 +27,7 @@ _ACTION_STYLE = {
     "PARDON": ("\U0001f54a\ufe0f Sanction pardoned", 0x2ECC71),
     "UNDO": ("\u21a9\ufe0f Action reversed", 0x2ECC71),
     "REVOKE": ("\u21a9\ufe0f Warning revoked", 0x2ECC71),
+    "BANNED_IGN": ("\U0001f6a9 Banned member's IGN saved to a passport", 0xE67E22),
 }
 
 

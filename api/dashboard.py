@@ -3380,8 +3380,18 @@ def api_search_aliases():
 
 
 def _send_dodo_queue_dm(user_id: str, island_name: str):
+    from utils.ban_identifiers import notify_account
+
+    def notify_on_site():
+        notify_account(
+            user_id, f"It's your turn for {island_name}",
+            "You have been called from the Dodo queue. Open the island page to reveal your Dodo code now.",
+        )
+
     token = str(Config.DISCORD_TOKEN or "").strip()
-    if not token:
+    if not str(user_id or "").isdigit() or not token:
+        # Website account (Patreon/Twitch login) or no bot: there is no one to DM
+        notify_on_site()
         return
     try:
         auth = token if token.lower().startswith("bot ") else f"Bot {token}"
@@ -3396,8 +3406,9 @@ def _send_dodo_queue_dm(user_id: str, island_name: str):
         )
         ch_id = json.loads(resp.body).get("id")
         if not ch_id:
+            notify_on_site()
             return
-            
+
         discord_request(
             f"https://discord.com/api/v10/channels/{ch_id}/messages",
             method="POST",
@@ -3409,6 +3420,8 @@ def _send_dodo_queue_dm(user_id: str, island_name: str):
         )
     except Exception as e:
         logger.warning("Failed to send queue DM to %s: %s", user_id, e)
+        # DMs closed, or the member left the server: they still need to know
+        notify_on_site()
 
 
 @dashboard.route("/api/dodo-queue", methods=["GET", "PATCH"])

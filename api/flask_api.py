@@ -6661,6 +6661,11 @@ def api_user_characters():
         now_iso = datetime.utcnow().isoformat()
         # Clear existing across all candidate alias IDs and replace with new state
         del_ph = ",".join("?" for _ in cand_user_ids)
+        previous_igns = {
+            clean_text(r[0]) for r in conn.execute(
+                f"SELECT ign FROM user_saved_characters WHERE user_id IN ({del_ph})", cand_user_ids,
+            ).fetchall()
+        }
         conn.execute(f"DELETE FROM user_saved_characters WHERE user_id IN ({del_ph})", cand_user_ids)
         for idx, item in enumerate(char_list[:3]):
             c_id = str(item.get("id") or f"char_{int(time.time()*1000)}_{idx}")
@@ -6681,6 +6686,14 @@ def api_user_characters():
 
         conn.commit()
 
+        if auth_user:
+            new_igns = [
+                str(item.get("ign") or "").strip()[:10] for item in char_list[:3]
+                if str(item.get("ign") or "").strip() and clean_text(str(item.get("ign"))[:10]) not in previous_igns
+            ]
+            if new_igns:
+                threading.Thread(target=_flag_banned_passport_igns, args=(dict(auth_user), new_igns), daemon=True).start()
+
         # Auto-sync the Discord nickname from every saved character, not just the default one,
         # so adding a second character or island shows up on Discord too.
         nickname_sync = "skipped"
@@ -6694,6 +6707,48 @@ def api_user_characters():
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
     finally:
         conn.close()
+
+
+def _flag_banned_passport_igns(user: dict, igns: list[str]) -> None:
+    """Tell mods when someone saves an IGN that belongs to another member's active ban
+    (runs in a thread). The save itself goes through: mods decide."""
+    from utils.ban_identifiers import banned_ign_hit
+    from utils.website_identity import sign_in_providers
+
+    for ign in igns:
+        try:
+            hit = banned_ign_hit(ign, exclude=user)
+        except Exception as exc:
+            logger.debug("Banned IGN check failed for %s: %s", ign, exc)
+            continue
+        if not hit:
+            continue
+        banned = hit.get("account_id") or hit.get("user_id") or hit.get("discord_id") or "unknown"
+        uid = str(user.get("user_id") or "")
+        logger.info("Passport IGN %r saved by %s matches ban of %s", ign, uid, banned)
+        try:
+            with connect_db() as db:
+                db.execute(
+                    "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uid, user.get("username"), "banned_ign_saved", uid,
+                     json.dumps({"ign": ign, "banned_account": banned, "ban_status_id": hit.get("status_id")}),
+                     int(time.time())),
+                )
+                db.commit()
+        except Exception as exc:
+            logger.debug("Audit row for banned IGN not written: %s", exc)
+        try:
+            from utils.xlog_sync import post_xlog_event
+            providers = " / ".join(p.title() for p in sign_in_providers(user)) or "website"
+            post_xlog_event(
+                "BANNED_IGN", "ChoBot",
+                f"Saved the IGN of a banned member ({banned}) to their passport. Signs in with {providers}. "
+                f"Ban reason: {hit.get('reason') or 'not given'}",
+                discord_id=user.get("discord_id"), user_id=uid, ign=ign, source="Website passport",
+            )
+        except Exception as exc:
+            logger.warning("Could not post banned IGN flag for %s: %s", uid, exc)
 
 
 def _sync_user_discord_nickname_from_characters(discord_id: str, char_list: list) -> tuple[bool, str]:

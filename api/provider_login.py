@@ -8,7 +8,8 @@
 The callback redirects to the site's /auth/callback with ?code=<one-time login code>, or
 ?error=<code>&provider=<patreon|twitch>:
     not_paid               no active paid pledge / sub, and no account has this login yet
-    banned                 the Discord account tied to this login is banned from the server
+    banned                 the Discord account tied to this login is banned from the server, or
+                           the login is covered by another account's website ban (evasion)
     already_linked         linking: this Patreon/Twitch login belongs to another account
     link_session_expired   linking: the browser that started the link is not the one finishing it
     provider_unavailable   Patreon/Twitch could not be reached
@@ -116,6 +117,21 @@ def _banned_on_discord(ident: provider_auth.ProviderIdentity, account_uid: str |
     return False
 
 
+def _covered_by_other_ban(ident: provider_auth.ProviderIdentity, account_uid: str | None) -> bool:
+    """True when this login's ID, verified email or connected Discord is part of an active
+    website ban on a different account (utils/ban_identifiers.py). Signing in to the banned
+    account itself is allowed: it shows the ban notice."""
+    from utils import ban_identifiers
+
+    pairs = [(ident.provider, ident.provider_user_id)]
+    if ident.email:
+        pairs.append(("email", ident.email))
+    if ident.discord_id:
+        pairs.append(("discord", ident.discord_id))
+    exclude = ban_identifiers.account_ids(account_uid) if account_uid else ()
+    return ban_identifiers.active_match(pairs, exclude) is not None
+
+
 def _callback(provider: str):
     from api.sub_islands import verify_oauth_state
 
@@ -157,6 +173,10 @@ def _callback(provider: str):
         # Linking to the signed-in account
         if existing_link and str(existing_link.get("unified_user_id")) != state_uid:
             return _back(return_to, "already_linked", provider)
+        if _covered_by_other_ban(ident, state_uid):
+            logger.info("Rejecting %s link for %s into %s: covered by another account's ban",
+                        provider, ident.provider_user_id, state_uid)
+            return _back(return_to, "banned", provider)
         target_uid = None
     else:
         target_uid = find_unified_user_id(
@@ -167,6 +187,9 @@ def _callback(provider: str):
         )
         if _banned_on_discord(ident, target_uid):
             logger.info("Rejecting %s sign-in for %s: Discord account banned", provider, ident.provider_user_id)
+            return _back(return_to, "banned", provider)
+        if _covered_by_other_ban(ident, target_uid):
+            logger.info("Rejecting %s sign-in for %s: covered by another account's ban", provider, ident.provider_user_id)
             return _back(return_to, "banned", provider)
         if not ident.paid and not existing_link:
             return _back(return_to, "not_paid", provider)

@@ -413,6 +413,11 @@ def provision_or_link_unified_account(
                 unified_uid = provider_user_id
             else:
                 unified_uid = f"u_{provider}_{provider_user_id}"
+                # The ID is taken when this login was unlinked from that account earlier:
+                # a fresh sign-in gets its own account rather than silently re-joining it
+                if conn.execute("SELECT 1 FROM unified_accounts WHERE unified_user_id = ?", (unified_uid,)).fetchone():
+                    import secrets
+                    unified_uid = f"{unified_uid}_{secrets.token_hex(3)}"
 
             logger.info("JIT Provisioning new unified account %s from %s:%s", unified_uid, provider, username)
             conn.execute(

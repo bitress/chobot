@@ -31,6 +31,7 @@ from utils.website_identity import (
     account_label,
     account_tiers,
     saved_character_owners,
+    sign_in_providers,
     website_only_account,
     website_verdict,
 )
@@ -581,6 +582,8 @@ LOGGER_VERDICT_KIND = {
     "island_access_mismatch": "flagged",
     "recent_identity_change": "flagged",
     "flagged_by_mod": "flagged",
+    # IGN belongs to someone with an active ban (utils/ban_identifiers.py)
+    "banned_identity": "flagged",
 }
 LOGGER_FLAG_VERDICTS = tuple(v for v, kind in LOGGER_VERDICT_KIND.items() if kind != "verified")
 
@@ -1323,11 +1326,16 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                     else None
                 )
                 if account:
-                    verdict, detail = website_verdict(account, flight["destination"], detail.get("found_via"))
+                    verdict, detail = website_verdict(account, flight["destination"], detail.get("found_via"), ign=flight["ign"])
                     detail["checked_by"] = "web"
                     user_id = None
                 elif user_id and verdict in ("verified", "ambiguous_resolved"):
-                    flagged = _role_check_like_logger(user_id, flight["destination"])
+                    from utils.ban_identifiers import banned_identity_detail, banned_ign_hit
+                    hit = banned_ign_hit(flight["ign"], exclude=user_id)
+                    flagged = (
+                        ("banned_identity", banned_identity_detail(hit, flight["ign"], member=detail.get("member")))
+                        if hit else _role_check_like_logger(user_id, flight["destination"])
+                    )
                     if flagged:
                         verdict, extra = flagged
                         detail = {**detail, **extra, "found_via": detail.get("found_via")}
@@ -1963,6 +1971,7 @@ def _search_website_accounts(q: str, limit: int = 10) -> list[dict]:
             "avatar": account.get("avatar") or None,
             "kind": "website",
             "tiers": account_tiers(account),
+            "providers": sign_in_providers(account),
         })
         if len(results) >= limit:
             break
@@ -2220,6 +2229,20 @@ def stream_stats():
     return resp
 
 
+KICK_AS_TIMEOUT_HOURS = 24
+
+
+def _moderation_notice(action: str, reason: str, expires_at: int | None, converted_from: str | None) -> tuple[str, str]:
+    """Bell notice (title, body) for a member who can't get the Discord DM."""
+    if action == "warn":
+        return "You received an official warning", f"Reason: {reason}"
+    if action == "timeout":
+        hours = max(1, round(((expires_at or 0) - time.time()) / 3600))
+        title = "You were removed from the island" if converted_from == "kick" else "Your island access is paused"
+        return title, f"You can't fly to ChoPaeng islands for {hours} hour{'s' if hours != 1 else ''}. Reason: {reason}"
+    return "You are banned from ChoPaeng islands", f"Reason: {reason}. Contact the moderators if you think this is a mistake."
+
+
 @control_panel_bp.route("/action", methods=["POST"])
 @require_mod_auth
 def execute_action():
@@ -2258,12 +2281,24 @@ def execute_action():
         web_user_id = next((v for v in (user_id, discord_id) if v and not v.isdigit()), "")
         if not discord_id.isdigit():
             discord_id = ""
-        if action == "kick" and not (discord_id or user_id.isdigit()):
-            # Same answer as the Discord logger's Kick button for website accounts
-            return jsonify({
-                "error": "Kick needs a Discord member. Website accounts are not in the server: use Warn, Timeout or Ban instead.",
-                "code": "kick_needs_discord_member",
-            }), 400
+        # Kick removes someone from the Discord server. Members without one there (Patreon /
+        # Twitch logins, or a linked Discord that already left) get the same weight as a
+        # 24h timeout instead: their sessions stay, but island access is blocked.
+        converted_from = None
+        if action == "kick":
+            kick_target = discord_id or (user_id if user_id.isdigit() else "")
+            in_server = bool(kick_target)
+            if kick_target:
+                try:
+                    from utils.discord_membership import DiscordNotGuildMember, fetch_guild_member_snapshot
+                    fetch_guild_member_snapshot(kick_target)
+                except DiscordNotGuildMember:
+                    in_server = False
+                except Exception:
+                    pass  # Discord lookup unavailable: let the kick itself report the problem
+            if not in_server:
+                action, converted_from = "timeout", "kick"
+                duration_hours = KICK_AS_TIMEOUT_HOURS
 
         user = _get_current_user() or {}
         mod_name = user.get("username") or user.get("user_id") or "Moderator"
@@ -2391,7 +2426,7 @@ def execute_action():
                 (mod_name, now, visit_id),
             )
             add_warning_row('BAN')
-            conn.execute(
+            ban_cur = conn.execute(
                 """
                 INSERT INTO user_moderation_status
                 (user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at, is_active)
@@ -2399,6 +2434,13 @@ def execute_action():
                 """,
                 (user_id or discord_id or flight_ign, discord_id or None, reason, mod_id, mod_name, now),
             )
+            # The ban also covers their other logins, emails and in-game names, so a new
+            # account can't walk around it (utils/ban_identifiers.py)
+            try:
+                from utils import ban_identifiers
+                ban_identifiers.record(conn, ban_cur.lastrowid, user_id or None, discord_id or None, flight_ign)
+            except Exception as ident_err:
+                logger.warning("[ControlPanel] Could not record ban identifiers for visit #%s: %s", visit_id, ident_err)
 
         # Resolve merged re-join attempts together with the alert they belong to
         if merged_ids:
@@ -2445,6 +2487,7 @@ def execute_action():
             "expires_at": expires_at,
             "revoked_access": revoked_access,
             "case_id": case_id,
+            "converted_from": converted_from,
         }
         try:
             conn.execute(
@@ -2537,6 +2580,19 @@ def execute_action():
 
         # Members outside the server get no DM; the case log and alert name their website account
         web_account = website_only_account(web_user_id) if web_user_id and not target_discord_id else None
+
+        # ...so they hear about it on the site instead (the bell syncs user_in_app_notifications)
+        if action in ("warn", "timeout", "ban") and (web_account or converted_from or not target_discord_id):
+            try:
+                from utils.ban_identifiers import notify_account
+                from utils.website_identity import load_website_account
+                acc = web_account or load_website_account(user_id or target_discord_id)
+                notice_uid = (acc or {}).get("user_id") or (user_id if user_id and user_id != flight_ign else "")
+                if notice_uid:
+                    title, body = _moderation_notice(action, reason, expires_at, converted_from)
+                    notify_account(notice_uid, title, body)
+            except Exception as notice_err:
+                logger.warning("[ControlPanel] Could not add on-site notice for visit #%s: %s", visit_id, notice_err)
         threading.Thread(
             target=_sync_action_to_discord,
             kwargs={
@@ -2566,7 +2622,12 @@ def execute_action():
             "handled_at": now,
             "expires_at": expires_at,
             "case_id": case_id,
-            "message": f"Action '{action}' applied successfully." + (f" Case {case_id}." if case_id else ""),
+            "converted_from": converted_from,
+            "message": (
+                f"Not in the Discord server, so Kick was applied as a {KICK_AS_TIMEOUT_HOURS}h timeout."
+                if converted_from == "kick"
+                else f"Action '{action}' applied successfully."
+            ) + (f" Case {case_id}." if case_id else ""),
         }
 
         # Cache idempotency
@@ -3079,12 +3140,12 @@ def user_inspect():
         # 6. Website account for members outside Discord (what the logger checks instead of roles)
         website_account = None
         if web_uid:
-            from utils.website_identity import account_tiers, is_website_only, load_website_account
+            from utils.website_identity import account_tiers, is_website_only, load_website_account, sign_in_providers
             account = load_website_account(web_uid)
             if account:
                 website_account = {
                     "name": account_label(account),
-                    "providers": account.get("connected_providers") or [],
+                    "providers": sign_in_providers(account),
                     "tiers": account_tiers(account),
                     "website_only": is_website_only(account),
                 }
@@ -3447,6 +3508,37 @@ def search_characters():
 MEMBER_FILTERS = {"all", "warned", "sanctioned"}
 
 
+def _sign_in_provider_map() -> dict[str, set[str]]:
+    """Every account ID (unified and per-provider) -> the providers that account signs in with.
+    One query for the whole members list, for the Discord / Patreon / Twitch badge."""
+    by_account: dict[str, set[str]] = {}
+    pairs: list[tuple[str, str]] = []
+    try:
+        conn = connect_db()
+        try:
+            for uid, provider, pid in conn.execute(
+                "SELECT unified_user_id, provider, provider_user_id FROM user_provider_links "
+                "WHERE provider IN ('discord', 'patreon', 'twitch')"
+            ).fetchall():
+                by_account.setdefault(str(uid), set()).add(str(provider))
+                pairs.append((str(pid), str(uid)))
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug("[ControlPanel] Provider map unavailable: %s", exc)
+    out = dict(by_account)
+    for pid, uid in pairs:
+        out.setdefault(pid, set()).update(by_account.get(uid, set()))
+    return out
+
+
+def _providers_for_ids(provider_map: dict[str, set[str]], ids: list[str]) -> list[str]:
+    found: set[str] = set()
+    for i in ids:
+        found |= provider_map.get(str(i), set())
+    return [p for p in ("discord", "patreon", "twitch") if p in found]
+
+
 @control_panel_bp.route("/members", methods=["GET"])
 @require_mod_auth
 def list_members():
@@ -3485,6 +3577,7 @@ def list_members():
     else:
         seeds = {str(k) for k in ctx["saved_chars_by_user"]} | {k for k, v in strikes.items() if v > 0} | set(restrictions)
 
+    provider_map = _sign_in_provider_map()
     seen: set[str] = set()
     rows = []
     for seed in sorted(seeds):
@@ -3515,6 +3608,7 @@ def list_members():
             "last_warning_at": max((last_warn.get(i, 0) for i in ordered_ids), default=0) or None,
             "restriction": ({"id": restr["id"], "action_type": restr["action_type"], "reason": restr["reason"],
                              "created_at": restr["created_at"], "expires_at": restr["expires_at"]} if restr else None),
+            "providers": _providers_for_ids(provider_map, ordered_ids),
         }
         if q:
             hay = " ".join([*ordered_ids, row["name"] or "",

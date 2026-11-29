@@ -74,9 +74,25 @@ def account_label(account: dict) -> str:
     return str(account.get("username") or account.get("discord_name") or account.get("user_id") or "Website account")
 
 
+def sign_in_providers(account: dict | None) -> list[str]:
+    """How an account signs in (discord / patreon / twitch), Discord first: the dashboard badge."""
+    if not account:
+        return []
+    linked = {str(p).lower() for p in account.get("connected_providers") or []}
+    linked |= {str(p).lower() for p in (account.get("connected_accounts") or {})}
+    if account.get("discord_id") or account.get("provider") == "discord":
+        linked.add("discord")
+    return [p for p in ("discord", "patreon", "twitch") if p in linked]
+
+
 def website_member(account: dict) -> dict:
     """How a website account is stored as the traveler in a flight verdict."""
-    return {"id": str(account.get("user_id") or ""), "name": account_label(account), "kind": "website"}
+    return {
+        "id": str(account.get("user_id") or ""),
+        "name": account_label(account),
+        "kind": "website",
+        "providers": sign_in_providers(account),
+    }
 
 
 def account_tiers(account: dict) -> list[str]:
@@ -95,13 +111,27 @@ def account_tiers(account: dict) -> list[str]:
     return sorted(t for t in tiers if t in TIER_NAME_TO_ROLE_ID)
 
 
-def website_verdict(account: dict, destination: str, found_via: str | None) -> tuple[str, dict]:
-    """Verdict for a flight matched to a website account, using the website's own access rule."""
+def website_verdict(account: dict, destination: str, found_via: str | None, ign: str | None = None) -> tuple[str, dict]:
+    """Verdict for a flight matched to a website account, using the website's own access rule.
+
+    With ign: an IGN that belongs to someone else's active ban flags the flight
+    ("banned_identity"), since a new Patreon/Twitch account is the easy way around a ban.
+    """
     from utils import island_access
+
+    member = website_member(account)
+    if ign:
+        try:
+            from utils.ban_identifiers import banned_ign_hit, banned_identity_detail
+            hit = banned_ign_hit(ign, exclude=account)
+        except Exception as exc:
+            logger.debug("Banned IGN check failed for %s: %s", ign, exc)
+            hit = None
+        if hit:
+            return "banned_identity", banned_identity_detail(hit, ign, member=member, found_via=found_via)
 
     required = island_access.effective_island_required_roles("member", None, "VIP", destination)
     tiers = account_tiers(account)
-    member = website_member(account)
     if island_access.has_island_access(account.get("roles") or [], required, island_name=destination, user=account):
         return "verified", {
             "reason": "Matched a website account (not in the Discord server)",

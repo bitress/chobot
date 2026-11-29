@@ -1128,7 +1128,7 @@ class TravelerActionView(discord.ui.View):
         view = discord.ui.View()
         view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
         what = (
-            "Kick does not apply: use Warn, Timeout or Ban on the dashboard instead."
+            "Kick on the dashboard applies a 24h timeout instead (there is no server to remove them from)."
             if action == "KICK"
             else f"{action.title()} them from the dashboard: it records the case and blocks their Dodo reveals."
         )
@@ -2797,6 +2797,46 @@ class FlightLoggerCog(commands.Cog):
 
             await xlog_channel.send(embed=xlog_embed, view=xlog_view)
 
+    async def _trigger_banned_identity_flag(self, ign, island, destination, member, visit_id, hit, message_url, timestamp):
+        """Alert when a member's flight IGN belongs to someone else's active ban."""
+        from utils.ban_identifiers import banned_identity_detail
+
+        guild = self.bot.get_guild(Config.GUILD_ID)
+        if guild is None:
+            logger.error(f"[FLIGHT] Guild {Config.GUILD_ID} unavailable, aborting banned-identity flag for {ign}")
+            return
+        guild_icon = guild.icon.url if guild.icon else None
+        destination_link = self.get_island_channel_link(destination)
+        detail = banned_identity_detail(hit, ign, member={"id": str(member.id), "name": member.display_name})
+        await self.set_visit_verdict(visit_id, "banned_identity", detail, review_status="pending")
+        logger.info(f"[FLIGHT] Banned identity: {ign} on {member.id} matches ban of {detail['banned_account']}")
+
+        output_channel = self.bot.get_channel(Config.FLIGHT_LOG_CHANNEL_ID)
+        if not output_channel:
+            return
+        alert_embed = discord.Embed(
+            description=(
+                "### <a:CampWarning:1172346431542140961> Possible Ban Evasion\n"
+                f"Member {_format_user_for_embed(member)} matched this flight for **{destination_link}**, "
+                f"but the IGN **{ign}** belongs to a banned member (`{detail['banned_account']}`).\n"
+                f"**Ban reason:** {(hit.get('reason') or 'not given')[:300]}\n"
+                "Use the buttons below to take action."
+            ),
+            color=COLOR_INVESTIGATION,
+            timestamp=timestamp,
+        )
+        alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
+        alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+        alert_embed.add_field(name="Destination", value=destination_link, inline=True)
+        if visit_id:
+            alert_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
+        if message_url:
+            alert_embed.add_field(name="Flight Log", value=f"[View]({message_url})", inline=True)
+        alert_embed.set_image(url=Config.FOOTER_LINE)
+        alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
+        alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
+        await self.set_visit_alert(visit_id, alert_msg)
+
     async def _trigger_island_access_mismatch_flag(
         self,
         ign,
@@ -3571,7 +3611,7 @@ class FlightLoggerCog(commands.Cog):
             return
         guild_icon = guild.icon.url if guild.icon else None
         now = discord.utils.utcnow()
-        verdict, detail = website_verdict(account, destination, found_via)
+        verdict, detail = await asyncio.to_thread(website_verdict, account, destination, found_via, ign)
         verified = verdict == "verified"
         visit_id = await self.record_island_visit(
             ign, island, destination, [], guild.id, int(now.timestamp()), authorized=1 if verified else 0,
@@ -3579,7 +3619,8 @@ class FlightLoggerCog(commands.Cog):
         await self.set_visit_verdict(visit_id, verdict, detail)
 
         name = account_label(account)
-        member_line = f"**{name}** (website account · not in the Discord server)"
+        signs_in = " / ".join(p.title() for p in (detail.get("member") or {}).get("providers") or []) or "website"
+        member_line = f"**{name}** ({signs_in} login · not in the Discord server)"
         tiers_text = ", ".join(detail.get("subs") or []) or "None"
         destination_link = self.get_island_channel_link(destination)
         source = {"saved_character": "saved character", "dodo_reveal": "Dodo reveal"}.get(found_via, found_via)
@@ -3589,14 +3630,21 @@ class FlightLoggerCog(commands.Cog):
         if not verified:
             output_channel = self.bot.get_channel(Config.FLIGHT_LOG_CHANNEL_ID)
             if output_channel:
-                alert_embed = discord.Embed(
-                    description=(
+                if verdict == "banned_identity":
+                    headline = (
+                        "### <a:CampWarning:1172346431542140961> Possible Ban Evasion\n"
+                        f"Website account {member_line} matched this flight for **{destination_link}**, "
+                        f"but the IGN **{ign}** belongs to a banned member (`{detail.get('banned_account')}`).\n"
+                    )
+                else:
+                    headline = (
                         "### <a:CampWarning:1172346431542140961> Island Access Mismatch\n"
                         f"Website account {member_line} matched this flight for **{destination_link}**, "
                         "but its subscription does not include that island.\n"
                         f"**Subscription(s):** {tiers_text}\n"
-                        "This member is not in the server: warn, timeout or ban them from the web dashboard."
-                    ),
+                    )
+                alert_embed = discord.Embed(
+                    description=headline + "This member is not in the server: warn, timeout or ban them from the web dashboard.",
                     color=COLOR_INVESTIGATION,
                     timestamp=now,
                 )
@@ -3695,6 +3743,19 @@ class FlightLoggerCog(commands.Cog):
                     "matched_from": resolved_authorized_target["id"] if resolved_authorized_target is not None else None,
                 },
             )
+
+            # An IGN from someone else's active ban: possible evasion with a new account
+            try:
+                from utils.ban_identifiers import banned_ign_hit
+                ban_hit = await asyncio.to_thread(banned_ign_hit, ign, str(matched.id))
+            except Exception as exc:
+                logger.debug(f"[FLIGHT] Banned IGN check failed for {ign}: {exc}")
+                ban_hit = None
+            if ban_hit:
+                await self._trigger_banned_identity_flag(
+                    ign, island, destination, matched, visit_id, ban_hit, message_url, embed_timestamp,
+                )
+                return
 
             # Post authorized-traveler log to the xlog channel.
             xlog_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
