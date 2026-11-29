@@ -7563,7 +7563,43 @@ def _record_site_visit(conn, now: int) -> None:
     )
 
 
+_FLIGHT_COUNT_TTL = 300
+_flight_count_cache: dict = {"at": 0.0, "day": "", "value": None}
+_flight_count_lock = threading.Lock()
+
+
+def _flight_counts(conn, now: int) -> dict:
+    """All-time / this-week / today island flights (island_visits), cached for 5 minutes: the
+    table has over a million rows and presence endpoints are called on every heartbeat."""
+    day = _presence_day(now)
+    cache = _flight_count_cache
+    if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _FLIGHT_COUNT_TTL:
+        return cache["value"]
+    with _flight_count_lock:
+        if cache["value"] is not None and cache["day"] == day and now - cache["at"] < _FLIGHT_COUNT_TTL:
+            return cache["value"]
+        # Same days as site_visit_daily: midnight in Philippine time
+        today_start = ((now + _PRESENCE_UTC_OFFSET) // 86400) * 86400 - _PRESENCE_UTC_OFFSET
+        week_start = today_start - 6 * 86400
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS week, "
+                "COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS today "
+                "FROM island_visits",
+                (week_start, today_start),
+            ).fetchone()
+            value = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
+        except Exception as exc:
+            logger.warning("Flight counts unavailable: %s", exc)
+            value = cache["value"] or {"total": 0, "week": 0, "today": 0}
+        cache.update(at=float(now), day=day, value=value)
+        return value
+
+
 def _site_traffic(conn, now: int) -> dict:
+    """The community counter ("All-time community flights & visits"): website visits plus every
+    island flight ever logged."""
     _ensure_visits_table(conn)
     week_start = _presence_day(now - 6 * 86400)
     row = conn.execute(
@@ -7573,10 +7609,12 @@ def _site_traffic(conn, now: int) -> dict:
         "FROM site_visit_daily",
         (week_start, _presence_day(now)),
     ).fetchone()
+    flights = _flight_counts(conn, now)
     return {
-        "allTimeVisits": int(row["total"] or 0),
-        "visitsThisWeek": int(row["week"] or 0),
-        "visitsToday": int(row["today"] or 0),
+        "allTimeVisits": int(row["total"] or 0) + flights["total"],
+        "visitsThisWeek": int(row["week"] or 0) + flights["week"],
+        "visitsToday": int(row["today"] or 0) + flights["today"],
+        "allTimeFlights": flights["total"],
     }
 
 
