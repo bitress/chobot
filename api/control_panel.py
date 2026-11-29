@@ -2963,6 +2963,22 @@ def undo_action():
     })
 
 
+def _notify_website_member(target: Any, title: str, body: str) -> bool:
+    """Bell notice for a member without Discord (Patreon / Twitch login): the website is the
+    only place they hear about it. Discord members get the DM / see Discord instead."""
+    if not target:
+        return False
+    try:
+        from utils.ban_identifiers import notify_account
+        from utils.website_identity import is_website_only, load_website_account
+        account = load_website_account(target)
+        if account and is_website_only(account):
+            return notify_account(account.get("user_id"), title, body)
+    except Exception as exc:
+        logger.warning("[ControlPanel] Could not add website notice for %s: %s", target, exc)
+    return False
+
+
 def _reverse_punishment_effects(punishment: dict, mod_name: str, visit_id, ign, destination, origin) -> None:
     """Give back the island access a web warn/timeout/ban removed, DM the member, post to XLog."""
     discord_id = str(punishment.get("target_discord_id") or punishment.get("target_user_id") or "").strip()
@@ -2991,7 +3007,8 @@ def _reverse_punishment_effects(punishment: dict, mod_name: str, visit_id, ign, 
             "undo",
             mod_name,
             reason,
-            discord_id=discord_id or None,
+            discord_id=discord_id if discord_id.isdigit() else None,
+            user_id=None if discord_id.isdigit() else (discord_id or None),
             ign=ign,
             destination=destination,
             origin=origin,
@@ -3009,6 +3026,12 @@ def _reverse_punishment_effects(punishment: dict, mod_name: str, visit_id, ign, 
             _record_discord_sync(visit_id, "undo", case_id, dm_status, None, None, None)
         except Exception as exc:
             logger.warning("[ControlPanel] Failed to DM undo to %s: %s", discord_id, exc)
+    else:
+        what = {"warn": "warning", "timeout": "timeout", "ban": "ban"}.get(str(punishment.get("action")), "action")
+        _notify_website_member(
+            discord_id, f"Your {what} was reversed",
+            "A moderator reversed it" + (": your island access is back." if restored else "."),
+        )
 
 
 @control_panel_bp.route("/history", methods=["GET"])
@@ -3302,6 +3325,13 @@ def pardon_sanction():
         )
     except Exception as exc:
         logger.warning("[ControlPanel] Failed to dispatch pardon XLog sync: %s", exc)
+
+    kind = "ban" if str(action_type).upper() == "BAN" else "timeout"
+    _notify_website_member(
+        target_user, f"Your {kind} was lifted",
+        f"A moderator lifted your {kind}. You can fly to ChoPaeng islands again"
+        + (" once you accept the sub rules." if kind == "ban" else "."),
+    )
 
     # A timeout mirrored from Discord's own Timeout: lift it in Discord too, or the live
     # check would still block the member from getting Island Access back.
@@ -3682,12 +3712,14 @@ def revoke_warning(warning_id: int):
     conn = connect_db()
     try:
         row = conn.execute(
-            "SELECT id, user_id, reason, mod_name, timestamp, action_type, visit_id FROM warnings WHERE id = ?",
+            "SELECT id, user_id, reason, mod_name, timestamp, action_type, visit_id, web_user_id FROM warnings WHERE id = ?",
             (warning_id,),
         ).fetchone()
         if not row:
             return jsonify({"error": "Warning not found"}), 404
-        _wid, target_user, old_reason, old_mod, old_ts, action_type, visit_id = row
+        _wid, target_user, old_reason, old_mod, old_ts, action_type, visit_id, web_user_id = row
+        # Website accounts (no Discord ID) are recorded in web_user_id
+        target_user = target_user or web_user_id
         action_type = str(action_type or "WARN").upper()
         if action_type not in REVOCABLE_WARNING_TYPES:
             return jsonify({"error": f"{action_type} entries can't be revoked here. Use Pardon for bans and timeouts."}), 409
@@ -3722,5 +3754,9 @@ def revoke_warning(warning_id: int):
         )
     except Exception as exc:
         logger.warning("[ControlPanel] Failed to dispatch revoke XLog sync: %s", exc)
+
+    if action_type == "WARN":
+        _notify_website_member(target_user, "A warning was removed",
+                               "A moderator removed a warning from your account.")
 
     return jsonify({"success": True, "warning_id": warning_id})
