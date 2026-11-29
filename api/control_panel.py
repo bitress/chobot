@@ -3394,6 +3394,7 @@ def xlog_feed():
         rows = cur.fetchall()
         names = _account_names(conn)
         providers = _sign_in_provider_map()
+        mod_names = _mod_names_for({str(r[3]) for r in rows if not r[4] and r[3] is not None}, names)
         entries = []
         for r in rows:
             # Website accounts (no Discord ID) are recorded in web_user_id
@@ -3403,7 +3404,7 @@ def xlog_feed():
                 "user_id": target,
                 "reason": r[2],
                 "mod_id": r[3],
-                "mod_name": r[4],
+                "mod_name": r[4] or mod_names.get(str(r[3])),
                 "timestamp": r[5],
                 "action_type": (r[6] or "WARN").upper(),
                 "visit_id": r[7],
@@ -3420,6 +3421,37 @@ def xlog_feed():
 # -----------------------------------------------------------------------------
 # Dodo reveal log, character lookup, members directory, warning revoke
 # -----------------------------------------------------------------------------
+
+_MOD_NAME_CACHE: dict[str, tuple[str | None, float]] = {}
+
+
+def _mod_names_for(ids: set[str], names: dict[str, dict]) -> dict[str, str]:
+    """Names for moderator IDs on warnings saved without one (the Discord buttons stored only
+    the ID). Their website account first, else Discord, cached for an hour."""
+    out: dict[str, str] = {}
+    now = time.time()
+    for mid in ids:
+        if not mid or not mid.isdigit() or mid == "0":
+            continue
+        if mid in names:
+            out[mid] = names[mid]["name"]
+            continue
+        cached = _MOD_NAME_CACHE.get(mid)
+        if cached and now - cached[1] < 3600:
+            if cached[0]:
+                out[mid] = cached[0]
+            continue
+        name = None
+        try:
+            from utils.discord_membership import fetch_guild_member_snapshot
+            name = fetch_guild_member_snapshot(mid).get("username")
+        except Exception:
+            name = None
+        _MOD_NAME_CACHE[mid] = (name, now)
+        if name:
+            out[mid] = name
+    return out
+
 
 def _account_names(conn) -> dict[str, dict]:
     """{any linked id: {name, avatar}} from user_provider_links, preferring the Discord profile."""

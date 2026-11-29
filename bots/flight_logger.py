@@ -1995,13 +1995,38 @@ class FlightLoggerCog(commands.Cog):
             logger.debug(f"[FLIGHT] Could not fetch member {user_id} from guild {getattr(guild, 'id', None)}")
             return None
 
+    def _mod_display_name(self, mod_id) -> str | None:
+        """Who issued a warning, as the Audit Log shows it (the ID alone shows as "—")."""
+        try:
+            mid = int(mod_id)
+        except (TypeError, ValueError):
+            return None
+        if self.bot.user and mid == self.bot.user.id:
+            return "ChoBot"
+        guild = self.bot.get_guild(Config.GUILD_ID)
+        member = guild.get_member(mid) if guild else None
+        if member:
+            return member.display_name
+        user = self.bot.get_user(mid)
+        return (user.global_name or user.name) if user else None
+
     async def add_warning(self, user_id, guild_id, reason, mod_id, visit_id=None, action_type='WARN', case_id=None):
         now_ts = int(discord.utils.utcnow().timestamp())
+        mod_name = self._mod_display_name(mod_id)
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id, guild_id, reason, mod_id, now_ts, visit_id, action_type)
-            )
+            try:
+                cursor = await db.execute(
+                    "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type, mod_name) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, guild_id, reason, mod_id, now_ts, visit_id, action_type, mod_name)
+                )
+            except Exception as exc:
+                # warnings.mod_name is added by the API's migration; without it, store the row anyway
+                logger.debug(f"[FLIGHT] warnings.mod_name unavailable ({exc}); saving without it")
+                cursor = await db.execute(
+                    "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, guild_id, reason, mod_id, now_ts, visit_id, action_type)
+                )
             warning_id = cursor.lastrowid
 
         # Sync Discord-issued bans into the shared sanctions table so the web XLog shows them.
