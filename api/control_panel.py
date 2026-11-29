@@ -394,6 +394,20 @@ def _get_current_user() -> dict | None:
     """Extract authenticated user payload from Bearer token or session."""
     from utils.auth_session import request_auth_token
     token = request_auth_token()
+    # ChoBot acting for a mod (Discord flight-log buttons on website accounts): it holds the
+    # dashboard secret and says which mod pressed the button, after checking their roles.
+    secret = getattr(Config, "DASHBOARD_SECRET", "") or ""
+    if token and secret and secrets.compare_digest(token, secret):
+        mod_id = (request.headers.get("X-User-ID") or "").strip()
+        if mod_id:
+            return {
+                "user_id": mod_id,
+                "discord_id": mod_id if mod_id.isdigit() else None,
+                "username": urllib.parse.unquote(request.headers.get("X-Username") or "") or "Moderator",
+                "is_mod": True,
+                "via_bot": True,
+            }
+        return None
     if token:
         user = get_auth_user(token)
         # Sign-in is Discord only: sessions from the removed email / YouTube / Twitch /

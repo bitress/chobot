@@ -10,6 +10,7 @@ import unicodedata
 import datetime
 import asyncio
 import json
+import urllib.parse
 import time
 
 import discord
@@ -770,6 +771,90 @@ class PunishmentBuilderView(discord.ui.View):
         self.stop()
 
 
+def _can_moderate_on_web(user) -> bool:
+    """Whether a Discord member may act on website accounts: the dashboard's own rule
+    (Islander / Baby Islander / Senior Mod, or Administrator)."""
+    from utils.dashboard_access import dashboard_access
+    roles = [str(r.id) for r in getattr(user, "roles", []) or []]
+    perms = getattr(user, "guild_permissions", None)
+    return bool(dashboard_access({"roles": roles, "is_admin": bool(perms and perms.administrator)}))
+
+
+def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reason: str,
+                                  mod_id: str, mod_name: str, idempotency_key: str) -> tuple[bool, str]:
+    """Apply a Warn / Kick / Ban on a website account through the dashboard's action API, so it
+    does exactly what the dashboard does: case + warning row, timeout/ban record and ban
+    identifiers, sub-rules reset, website notice, xlog, case log, and this alert closed.
+    Kick comes back as a 24h timeout. Runs in a thread (blocking HTTP)."""
+    import requests
+
+    try:
+        resp = requests.post(
+            f"{Config.API_BASE_URL}/api/control-panel/action",
+            json={"action": action.lower(), "visit_id": visit_id, "user_id": user_id, "reason": reason},
+            headers={
+                "Authorization": f"Bearer {Config.DASHBOARD_SECRET}",
+                "X-User-ID": str(mod_id),
+                "X-Username": urllib.parse.quote(mod_name or "Moderator"),
+                "X-Idempotency-Key": idempotency_key,
+                "User-Agent": "ChoBot flight logger",
+            },
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        return False, f"Couldn't reach the website API ({exc.__class__.__name__}). Try again, or use the dashboard."
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.ok and data.get("success"):
+        return True, str(data.get("message") or "Action applied.")
+    return False, str(data.get("error") or f"The website API answered HTTP {resp.status_code}.")
+
+
+class WebsitePunishmentView(PunishmentBuilderView):
+    """Warn / Kick / Ban builder for a website account (Patreon / Twitch login, not in the server).
+
+    No member to pick or DM: just the reason, then the action goes through the dashboard API.
+    """
+
+    def __init__(self, action_type: str, original_view: "TravelerActionView", log_message: discord.Message,
+                 *, member: dict, visit_id: int):
+        self.website_member = member
+        self.website_visit_id = visit_id
+        super().__init__(action_type, original_view, log_message)
+
+    def _update_components(self):
+        self.clear_items()
+        self.add_item(ReasonSelect(self, self.selected_reason, self.custom_reason_text))
+        name = self.website_member.get("name") or self.website_member.get("id")
+        verb = "Kick (24h timeout)" if self.action_type == "KICK" else self.action_type.title()
+        self.add_item(ConfirmButton(self, f"Confirm {verb} on {name}"[:80], discord.ButtonStyle.danger,
+                                    disabled=self.selected_reason is None))
+        self.add_item(CancelButton(self))
+
+    async def execute_punishment(self, interaction: discord.Interaction):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+
+        if self.selected_reason == "custom" and self.custom_reason_text:
+            reason_text = self.custom_reason_text
+        else:
+            reason_text = REASON_TEMPLATES.get(self.selected_reason, DEFAULT_REASON_TEXT)
+        mod = interaction.user
+        ok, message = await asyncio.to_thread(
+            _apply_website_action_via_api,
+            self.action_type, self.website_visit_id, str(self.website_member.get("id") or ""), reason_text,
+            str(mod.id), getattr(mod, "display_name", None) or mod.name,
+            f"discord-{interaction.id}",
+        )
+        logger.info(f"[FLIGHT] Website {self.action_type} on {self.website_member.get('id')} "
+                    f"(visit #{self.website_visit_id}) by {mod.id}: {'ok' if ok else 'failed'} - {message}")
+        await interaction.followup.send(("✅ " if ok else "⚠️ ") + message, ephemeral=True)
+        self.stop()
+
+
 class AdmitUserSelect(discord.ui.UserSelect):
     """Optional user selector for linking a Discord member to an admit action."""
 
@@ -1125,17 +1210,36 @@ class TravelerActionView(discord.ui.View):
             return False
         if member.get("kind") != "website":
             return False
-        view = discord.ui.View()
-        view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
-        what = (
-            "Kick on the dashboard applies a 24h timeout instead (there is no server to remove them from)."
-            if action == "KICK"
-            else f"{action.title()} them from the dashboard: it records the case and blocks their Dodo reveals."
-        )
+        name = member.get("name") or member.get("id")
+        # Applied through the dashboard API with its secret, so only people the dashboard itself
+        # would let act may use it (the buttons are otherwise open to anyone in the channel).
+        if not _can_moderate_on_web(interaction.user):
+            await interaction.followup.send(
+                f"🌐 **{name}** is a website account. Only Islanders and Senior Mods can act on website accounts.",
+                ephemeral=True,
+            )
+            return True
+        if not getattr(Config, "DASHBOARD_SECRET", ""):
+            view = discord.ui.View()
+            view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
+            await interaction.followup.send(
+                f"🌐 **{name}** is a website account. The bot can't apply website actions here "
+                "(DASHBOARD_SECRET is not set): use the dashboard.",
+                view=view,
+                ephemeral=True,
+            )
+            return True
+        what = {
+            "WARN": "They get the warning on the website (popup + bell) and must accept the sub rules again.",
+            "KICK": "There is no server to remove them from, so this is applied as a **24h timeout**.",
+            "BAN": "Blocks their Dodo reveals and covers their other logins and in-game names.",
+        }.get(action, "")
+        signs_in = " / ".join(p.title() for p in member.get("providers") or []) or "website"
+        builder = WebsitePunishmentView(action, self, interaction.message, member=member, visit_id=int(visit_id))
         await interaction.followup.send(
-            f"🌐 **{member.get('name') or member.get('id')}** is a website account, not in this server, so there is "
-            f"no member to DM or roles to remove. {what}",
-            view=view,
+            f"🌐 **Build {action.title()}** for **{name}** ({signs_in} login, not in this server). "
+            f"No Discord DM is possible: {what}",
+            view=builder,
             ephemeral=True,
         )
         return True
