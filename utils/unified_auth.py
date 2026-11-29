@@ -146,6 +146,101 @@ def _ensure_unified_auth_tables(conn) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS ix_upl_email ON user_provider_links (email)")
     except Exception:
         pass
+    _ensure_link_columns(conn)
+
+
+# Columns added for Patreon / Twitch sign-in (utils/provider_auth.py):
+#   tier_checked_at   last time the provider confirmed the link's tier (Patreon/Twitch only)
+#   external_ref      Patreon member ID, used to re-check the pledge with the creator token
+#   linked_discord_id Discord account the patron connected on Patreon (auto-links a later Discord login)
+_LINK_COLUMNS = {
+    "tier_checked_at": "BIGINT DEFAULT NULL",
+    "external_ref": "VARCHAR(128) DEFAULT NULL",
+    "linked_discord_id": "VARCHAR(64) DEFAULT NULL",
+}
+_link_columns_ready = False
+
+
+def _ensure_link_columns(conn) -> None:
+    """Add the provider-link columns once per process. Probes with a SELECT, which works on
+    SQLite and MySQL alike (PRAGMA does not exist on MySQL)."""
+    global _link_columns_ready
+    if _link_columns_ready:
+        return
+    for name, ddl in _LINK_COLUMNS.items():
+        try:
+            conn.execute(f"SELECT {name} FROM user_provider_links LIMIT 0").fetchall()
+            continue
+        except Exception:
+            pass
+        try:
+            conn.execute(f"ALTER TABLE user_provider_links ADD COLUMN {name} {ddl}")
+            conn.commit()
+            logger.info("Added user_provider_links.%s", name)
+        except Exception as exc:
+            logger.warning("Could not add user_provider_links.%s: %s", name, exc)
+            return
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_upl_linked_discord ON user_provider_links (linked_discord_id)")
+        conn.commit()
+    except Exception:
+        pass
+    _link_columns_ready = True
+
+
+# Providers that can sign in on their own (besides Discord) and carry a paid tier
+PAID_PROVIDERS = ("patreon", "twitch")
+
+
+def provider_tier_is_current(checked_at: Any, max_age: Optional[int] = None) -> bool:
+    """True if a Patreon/Twitch link's tier was confirmed recently enough to still count."""
+    try:
+        checked = int(checked_at or 0)
+    except (TypeError, ValueError):
+        return False
+    if max_age is None:
+        max_age = int(getattr(Config, "PROVIDER_TIER_MAX_AGE_SECONDS", 86400) or 86400)
+    return checked > 0 and time.time() - checked <= max_age
+
+
+def set_link_tiers(provider: str, provider_user_id: str, tiers: List[str], checked_at: Optional[int] = None) -> None:
+    """Store a re-checked Patreon/Twitch tier on its link ([] = no longer paid)."""
+    sub = resolve_subscription(tiers)
+    with connect_db() as conn:
+        _ensure_unified_auth_tables(conn)
+        conn.execute(
+            "UPDATE user_provider_links SET roles_json = ?, sub_tier = ?, tier_checked_at = ?, updated_at = ? "
+            "WHERE provider = ? AND provider_user_id = ?",
+            (
+                json.dumps(sorted(sub["roles"]), separators=(",", ":")),
+                sub["sub_tier"] or "",
+                int(checked_at or time.time()),
+                int(time.time()),
+                provider.lower(),
+                str(provider_user_id),
+            ),
+        )
+        conn.commit()
+
+
+def get_provider_link(provider: str, provider_user_id: str) -> Optional[Dict[str, Any]]:
+    with connect_db() as conn:
+        _ensure_unified_auth_tables(conn)
+        row = conn.execute(
+            "SELECT * FROM user_provider_links WHERE provider = ? AND provider_user_id = ?",
+            (provider.lower(), str(provider_user_id)),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_account_links(unified_user_id: str) -> List[Dict[str, Any]]:
+    with connect_db() as conn:
+        _ensure_unified_auth_tables(conn)
+        rows = conn.execute(
+            "SELECT * FROM user_provider_links WHERE unified_user_id = ?",
+            (str(unified_user_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def get_unified_account_by_id(unified_user_id: str) -> Optional[Dict[str, Any]]:
@@ -179,13 +274,16 @@ def find_unified_user_id(
     provider_user_id: str,
     email: Optional[str] = None,
     active_user_id: Optional[str] = None,
+    discord_id_hint: Optional[str] = None,
 ) -> Optional[str]:
     """
     Resolve which unified_user_id an OAuth identity belongs to.
     Resolution order:
       1. Explicit active session (user is linking an account while logged in)
       2. Existing link for (provider, provider_user_id)
-      3. Existing link matching the verified email
+      3. Discord: the account whose Patreon link names this Discord ID.
+         Others: the account of the Discord ID the patron connected on Patreon (discord_id_hint)
+      4. Existing link matching the verified email (callers pass only verified emails)
     """
     if active_user_id and active_user_id.strip():
         act_id = active_user_id.strip()
@@ -224,6 +322,26 @@ def find_unified_user_id(
         if row:
             return str(row["unified_user_id"])
 
+        # 1b. Discord connected on Patreon links the two accounts both ways
+        if provider.lower() == "discord" and str(provider_user_id).isdigit():
+            hint_row = conn.execute(
+                "SELECT unified_user_id FROM user_provider_links WHERE linked_discord_id = ? LIMIT 1",
+                (str(provider_user_id),),
+            ).fetchone()
+            if hint_row:
+                logger.info("Linking Discord %s to unified account %s (connected on Patreon)",
+                            provider_user_id, hint_row["unified_user_id"])
+                return str(hint_row["unified_user_id"])
+        elif discord_id_hint and str(discord_id_hint).isdigit():
+            hint_row = conn.execute(
+                "SELECT unified_user_id FROM user_provider_links WHERE provider = 'discord' AND provider_user_id = ?",
+                (str(discord_id_hint),),
+            ).fetchone()
+            if hint_row:
+                logger.info("Linking %s:%s to unified account %s (Discord connected on %s)",
+                            provider, provider_user_id, hint_row["unified_user_id"], provider)
+                return str(hint_row["unified_user_id"])
+
         # 2. Email auto-link check
         if email and email.strip():
             clean_email = email.strip().lower()
@@ -256,6 +374,10 @@ def provision_or_link_unified_account(
     sub_tier: Optional[str] = None,
     raw_profile: Optional[Dict[str, Any]] = None,
     active_user_id: Optional[str] = None,
+    discord_id_hint: Optional[str] = None,
+    tier_checked_at: Optional[int] = None,
+    external_ref: Optional[str] = None,
+    unified_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Just-In-Time (JIT) provisioning and account unification engine.
@@ -274,12 +396,13 @@ def provision_or_link_unified_account(
     try:
         _ensure_unified_auth_tables(conn)
 
-        # Resolve or generate unified_user_id
-        unified_uid = find_unified_user_id(
+        # Resolve or generate unified_user_id (callers that already resolved it pass unified_user_id)
+        unified_uid = unified_user_id or find_unified_user_id(
             provider=provider,
             provider_user_id=provider_user_id,
             email=clean_email,
             active_user_id=active_user_id,
+            discord_id_hint=discord_id_hint,
         )
 
         is_new_account = False
@@ -361,8 +484,9 @@ def provision_or_link_unified_account(
         conn.execute(
             """
             INSERT INTO user_provider_links
-            (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json,
+             tier_checked_at, external_ref, linked_discord_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, provider_user_id) DO UPDATE SET
                 unified_user_id = excluded.unified_user_id,
                 email           = excluded.email,
@@ -371,6 +495,9 @@ def provision_or_link_unified_account(
                 roles_json      = excluded.roles_json,
                 sub_tier        = excluded.sub_tier,
                 raw_profile_json = excluded.raw_profile_json,
+                tier_checked_at = excluded.tier_checked_at,
+                external_ref    = excluded.external_ref,
+                linked_discord_id = excluded.linked_discord_id,
                 updated_at      = excluded.updated_at
             """,
             (
@@ -383,6 +510,9 @@ def provision_or_link_unified_account(
                 roles_json,
                 sub_tier or "",
                 raw_json,
+                int(tier_checked_at) if tier_checked_at else None,
+                external_ref or None,
+                str(discord_id_hint) if discord_id_hint else None,
                 now,
                 now,
             ),
@@ -453,6 +583,7 @@ def _build_unified_payload(account_row: Any, links: List[Any], unified_uid: str)
     primary_email = (account_row["primary_email"] if account_row else "") or ""
     is_admin = False
     is_mod = False
+    tier_checks: List[int] = []
 
     for link_item in links:
         link = dict(link_item) if not isinstance(link_item, dict) else link_item
@@ -464,9 +595,19 @@ def _build_unified_payload(account_row: Any, links: List[Any], unified_uid: str)
         except Exception:
             link_roles = []
 
-        # Sign-in is Discord only: tiers come from Discord roles (YouTube/Twitch integrations,
-        # Patreon's bot). Old YouTube/Twitch/Patreon links grant nothing.
-        if p_name != "discord":
+        # Patreon / Twitch tiers count while recently confirmed (re-checked as the session is
+        # used, utils/provider_auth.py). YouTube and other old links grant nothing.
+        tier_checked_at = link.get("tier_checked_at")
+        sub_t = None
+        if p_name in PAID_PROVIDERS:
+            if provider_tier_is_current(tier_checked_at):
+                link_roles = [r for r in link_roles if r in TIER_PRIORITY]
+                sub_t = resolve_subscription(link_roles)["sub_tier"]
+            else:
+                link_roles = []
+            if tier_checked_at:
+                tier_checks.append(int(tier_checked_at))
+        elif p_name != "discord":
             link_roles = []
 
         aggregated_roles.extend(link_roles)
@@ -477,7 +618,8 @@ def _build_unified_payload(account_row: Any, links: List[Any], unified_uid: str)
             "avatar": link["avatar"],
             "email": link["email"],
             "roles": link_roles,
-            "sub_tier": None,
+            "sub_tier": sub_t,
+            "tier_checked_at": int(tier_checked_at) if tier_checked_at else None,
             "linked_at": link["created_at"],
         }
 
@@ -543,6 +685,8 @@ def _build_unified_payload(account_row: Any, links: List[Any], unified_uid: str)
         "connected_providers": list(dict.fromkeys(connected_providers)),
         "connected_accounts": connected_accounts,
         "auth_checked_at": int(time.time()),
+        # Oldest Patreon/Twitch tier confirmation (None without such links)
+        "tiers_checked_at": min(tier_checks) if tier_checks else None,
     }
 
 

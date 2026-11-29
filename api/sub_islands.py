@@ -419,8 +419,8 @@ def reset_sub_island(name: str):
     })
 
 
-# Sign-in is Discord only (api/flask_api.py). Email/password and YouTube, Twitch and
-# Patreon logins were removed; old links can still be unlinked here.
+# Sign-in is Discord (api/flask_api.py), Patreon or Twitch (api/provider_login.py). Email/password
+# and YouTube logins were removed; old links can still be unlinked here.
 
 @sub_islands_bp.route("/api/auth/unlink/<provider>", methods=["DELETE", "POST"])
 def unlink_account(provider: str):
@@ -439,12 +439,29 @@ def unlink_account(provider: str):
 
     user_id = str(auth_user.get("user_id") or "")
 
+    from utils.unified_auth import PAID_PROVIDERS, get_account_links
+    links = get_account_links(user_id)
+    link = next((l for l in links if str(l.get("provider") or "").lower() == provider), None)
+    if provider in PAID_PROVIDERS and link:
+        sign_ins = {str(l.get("provider") or "").lower() for l in links} & {"discord", *PAID_PROVIDERS}
+        if sign_ins <= {provider}:
+            return jsonify({
+                "success": False,
+                "error": "This is the only way you sign in. Link Discord or another account first.",
+                "code": "last_sign_in",
+            }), 400
+        from utils.provider_auth import delete_refresh_token
+        delete_refresh_token(provider, str(link.get("provider_user_id") or ""))
+
     # Perform DB unlink on unified account
     updated = unlink_provider_from_unified_account(user_id, provider)
     if updated:
         for k in ("is_admin", "is_mod"):
             if auth_user.get(k):
                 updated[k] = auth_user[k]
+        # Next request re-checks Discord and re-merges tiers without the removed link
+        updated["auth_checked_at"] = 0
+        updated.pop("discord_checked_at", None)
         update_auth_user(token, updated)
         return jsonify({
             "success": True,

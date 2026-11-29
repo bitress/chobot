@@ -215,6 +215,17 @@ class Config:
     PATREON_CLIENT_SECRET = os.getenv("PATREON_CLIENT_SECRET", "")
     PATREON_REDIRECT_URI = os.getenv("PATREON_REDIRECT_URI", "")
 
+    # Patreon / Twitch sign-in (utils/provider_auth.py). A linked account's tier is re-checked
+    # this often while its session is in use, and stops counting this long after the last
+    # successful check (an account nobody uses is not re-checked).
+    PROVIDER_TIER_REFRESH_SECONDS = max(int(os.getenv("PROVIDER_TIER_REFRESH_SECONDS", "1800") or 1800), 300)
+    PROVIDER_TIER_MAX_AGE_SECONDS = max(int(os.getenv("PROVIDER_TIER_MAX_AGE_SECONDS", "86400") or 86400), 3600)
+    # Fernet key that encrypts stored Twitch refresh tokens (Twitch subs can only be re-checked
+    # with the viewer's own token). Generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    # Unset: tokens are not stored and a Twitch tier lasts PROVIDER_TIER_MAX_AGE_SECONDS after sign-in.
+    TOKEN_ENC_KEY = os.getenv("TOKEN_ENC_KEY", "").strip()
+
     YOUTUBE_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "")
     YOUTUBE_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "")
     # ChoPaeng TV; also used for the website's YouTube live status.

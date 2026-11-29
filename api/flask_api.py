@@ -302,6 +302,8 @@ CORS(app, resources={r"/*": {"origins": Config.FRONTEND_ORIGINS}}, supports_cred
 app.register_blueprint(dashboard, url_prefix="/dashboard")
 from api.sub_islands import sub_islands_bp
 app.register_blueprint(sub_islands_bp)
+from api.provider_login import provider_login_bp
+app.register_blueprint(provider_login_bp)
 from api.control_panel import control_panel_bp, init_control_panel_db
 app.register_blueprint(control_panel_bp)
 init_dashboard_db()
@@ -592,11 +594,11 @@ def _roles_unverified(user: dict | None):
     """
     if not user or not getattr(Config, "DISCORD_LOGIN_ENABLED", True) or _secrets_bot_user(user):
         return None
-    if time.time() - int(user.get("discord_checked_at") or 0) <= DODO_REVEAL_ROLE_MAX_AGE_SECONDS:
+    if time.time() - _roles_confirmed_at(user) <= DODO_REVEAL_ROLE_MAX_AGE_SECONDS:
         return None
     return jsonify({
         "success": False,
-        "error": "We couldn't confirm your Discord roles right now. Please try again in a moment.",
+        "error": "We couldn't confirm your membership right now. Please try again in a moment.",
         "code": "roles_unverified",
     }), 503
 
@@ -604,6 +606,33 @@ def _roles_unverified(user: dict | None):
 def _secrets_bot_user(user: dict) -> bool:
     """True for the internal bot/dashboard-secret caller built in _current_auth_user."""
     return bool(user.get("_internal_secret_auth"))
+
+
+def _has_discord_link(user: dict) -> bool:
+    return (
+        user.get("provider") == "discord" or
+        bool(user.get("discord_id")) or
+        "discord" in (user.get("connected_providers") or [])
+    )
+
+
+def _has_paid_provider_link(user: dict) -> bool:
+    from utils.provider_auth import link_summary
+    return bool(link_summary(user))
+
+
+def _discord_roles_live(user: dict) -> bool:
+    """The session's roles come from a Discord member (False: Discord not linked, or the linked
+    Discord account left the server and only Patreon/Twitch tiers count)."""
+    return _has_discord_link(user) and user.get("discord_member", True) is not False
+
+
+def _roles_confirmed_at(user: dict) -> int:
+    """When the session's tiers were last confirmed: by Discord for server members, otherwise by
+    the Patreon/Twitch re-check (utils/provider_auth.py)."""
+    if _discord_roles_live(user):
+        return int(user.get("discord_checked_at") or 0)
+    return int(user.get("tiers_confirmed_at") or 0)
 
 
 def _current_auth_user(*, force_refresh: bool = False) -> dict | None:
@@ -640,14 +669,9 @@ def _current_auth_user(*, force_refresh: bool = False) -> dict | None:
     if not user:
         return None
 
-    # Discord is the only sign-in. Sessions from the removed email / YouTube / Twitch /
-    # Patreon logins end here; signing in with Discord (same verified email) keeps their data.
-    has_discord_link = (
-        user.get("provider") == "discord" or
-        bool(user.get("discord_id")) or
-        "discord" in (user.get("connected_providers") or [])
-    )
-    if not has_discord_link:
+    # Sign-in is Discord, Patreon or Twitch (api/provider_login.py). Sessions of the removed
+    # email / YouTube logins end here; signing in with Discord (same verified email) keeps their data.
+    if not (_has_discord_link(user) or _has_paid_provider_link(user)):
         revoke_auth_token(token)
         return None
 
@@ -662,7 +686,7 @@ def _current_auth_user(*, force_refresh: bool = False) -> dict | None:
     if not refresh_lock.acquire(blocking=force_refresh, timeout=15 if force_refresh else -1):
         return user
     try:
-        return _refresh_auth_user(token, user)
+        return _refresh_auth_user(token, user, force=force_refresh)
     finally:
         refresh_lock.release()
 
@@ -679,11 +703,18 @@ def _auth_refresh_lock_for(key: str) -> threading.Lock:
         return lock
 
 
-def _refresh_auth_user(token: str, user: dict) -> dict | None:
-    """Re-check the user's Discord membership and roles; None when the session must end."""
+def _refresh_auth_user(token: str, user: dict, *, force: bool = False) -> dict | None:
+    """Re-check the user's Discord membership and roles, and their Patreon/Twitch tiers.
+
+    None when the session must end. An account with a Patreon/Twitch login keeps its session
+    when its linked Discord account leaves the server (unless banned): only Discord roles go.
+    """
     if not getattr(Config, "DISCORD_LOGIN_ENABLED", False):
         try:
             from utils.unified_auth import get_unified_account_by_id
+            if _has_paid_provider_link(user):
+                from utils.provider_auth import refresh_linked_tiers
+                refresh_linked_tiers(str(user.get("user_id") or ""), force=force)
             unified = get_unified_account_by_id(user.get("user_id"))
             if unified:
                 for k in ("is_admin", "is_mod"):
@@ -695,20 +726,117 @@ def _refresh_auth_user(token: str, user: dict) -> dict | None:
             logger.debug("Unified user refresh note: %s", ex)
         return user
 
+    has_provider = _has_paid_provider_link(user)
+    refreshed = user
+    if _has_discord_link(user):
+        try:
+            refreshed = refresh_user_payload(user)
+            refreshed["discord_member"] = True
+            refreshed["discord_roles"] = list(refreshed.get("roles") or [])
+        except DiscordNotGuildMember:
+            if not has_provider or _linked_discord_banned(user):
+                logger.info("Revoking auth token for user_id=%s: no longer in guild", user.get("user_id"))
+                revoke_auth_token(token)
+                return None
+            refreshed = _without_discord_roles(user)
+        except DiscordMembershipUnavailable as exc:
+            logger.warning("Could not refresh Discord auth user %s: %s", user.get("user_id"), exc)
+            if is_beyond_stale_grace(user):
+                if not has_provider:
+                    revoke_auth_token(token)
+                    return None
+                refreshed = _without_discord_roles(user, still_member=None)
+            elif not has_provider:
+                return user
+
+    if has_provider:
+        refreshed = _merge_provider_tiers(refreshed, force=force)
+    update_auth_user(token, refreshed)
+    return refreshed
+
+
+def _linked_discord_banned(user: dict) -> bool:
+    did = str(user.get("discord_id") or ((user.get("connected_accounts") or {}).get("discord") or {}).get("id") or "")
+    if not did.isdigit():
+        return False
     try:
-        refreshed = refresh_user_payload(user)
-        update_auth_user(token, refreshed)
-        return refreshed
-    except DiscordNotGuildMember:
-        logger.info("Revoking auth token for user_id=%s: no longer in guild", user.get("user_id"))
-        revoke_auth_token(token)
-        return None
-    except DiscordMembershipUnavailable as exc:
-        logger.warning("Could not refresh Discord auth user %s: %s", user.get("user_id"), exc)
-        if is_beyond_stale_grace(user):
-            revoke_auth_token(token)
-            return None
+        from utils.discord_membership import is_guild_banned
+        return is_guild_banned(did) is True
+    except Exception:
+        return False
+
+
+def _without_discord_roles(user: dict, still_member: bool | None = False) -> dict:
+    """Session of an account whose Discord roles can't count (left the server, or Discord has
+    been unreachable past the stale grace): Patreon/Twitch tiers are merged back in after."""
+    out = dict(user)
+    out["discord_roles"] = []
+    out["roles"] = []
+    out["discord_member"] = still_member if still_member is not None else False
+    # Staff access comes from Discord roles only
+    out["is_admin"] = False
+    out["is_mod"] = False
+    # Not "live" any more: the sub-rules check must not read the empty roles as a removed role
+    out.pop("discord_checked_at", None)
+    out["auth_checked_at"] = int(time.time())
+    return out
+
+
+def _merge_provider_tiers(user: dict, *, force: bool = False) -> dict:
+    """Re-check linked Patreon/Twitch tiers when due and merge them with the Discord roles.
+
+    force (Dodo reveals, "Sync now") re-checks every link. A tier whose re-check fails then
+    counts only if it was confirmed within DODO_REVEAL_ROLE_MAX_AGE_SECONDS, so a reveal never
+    relies on a pledge that may have ended (and _roles_confirmed_at reports it unverified).
+    """
+    from utils.provider_auth import refresh_linked_tiers
+    from utils.unified_auth import PAID_PROVIDERS, get_unified_account_by_id, resolve_subscription
+
+    uid = str(user.get("user_id") or "")
+    try:
+        check = refresh_linked_tiers(uid, force=force)
+        failed = check.failed
+        unified = get_unified_account_by_id(uid)
+    except Exception as exc:
+        logger.warning("Provider tier refresh failed for %s: %s", uid, exc)
         return user
+    if not unified:
+        return user
+
+    now = int(time.time())
+    provider_roles: list[str] = []
+    for p_name, acc in (unified.get("connected_accounts") or {}).items():
+        if p_name not in PAID_PROVIDERS or not isinstance(acc, dict):
+            continue
+        if force and p_name in failed and now - int(acc.get("tier_checked_at") or 0) > DODO_REVEAL_ROLE_MAX_AGE_SECONDS:
+            continue
+        provider_roles.extend(acc.get("roles") or [])
+
+    if "discord_roles" in user:
+        discord_roles = list(user.get("discord_roles") or [])
+    else:
+        # Session minted at a Discord login: its roles are all Discord's
+        previous = set(user.get("provider_roles") or [])
+        discord_roles = [r for r in (user.get("roles") or []) if r not in previous]
+    if not _discord_roles_live(user):
+        discord_roles = []
+
+    merged = dict(user)
+    merged["connected_accounts"] = unified.get("connected_accounts") or {}
+    merged["connected_providers"] = unified.get("connected_providers") or []
+    merged["discord_roles"] = discord_roles
+    merged["provider_roles"] = provider_roles
+    merged.update(resolve_subscription(discord_roles + provider_roles))
+    merged["auth_checked_at"] = now
+    # No link that can be re-checked (Twitch without TOKEN_ENC_KEY): its tier is the one from
+    # sign-in, which counts until PROVIDER_TIER_MAX_AGE_SECONDS, so treat it as confirmed now.
+    merged["tiers_confirmed_at"] = check.confirmed_at if check.confirmed_at is not None else now
+    if not _has_discord_link(merged):
+        # Patreon/Twitch-only account: name and picture follow the unified account
+        for k in ("username", "avatar", "provider", "email"):
+            if unified.get(k):
+                merged[k] = unified[k]
+    return merged
 
 
 # ── Response hygiene ─────────────────────────────────────────────────────────
@@ -1925,7 +2053,13 @@ def auth_callback():
             except Exception:
                 pass
         if not active_user_id and state_uid:
-            active_user_id = state_uid
+            # Link only when this browser started the flow: otherwise anyone could start a link
+            # for their own account and send the Discord authorize URL to someone else, attaching
+            # that person's Discord (and roles) to their account. Unbound: plain sign-in instead.
+            if saved_state and _secrets.compare_digest(str(state), str(saved_state)):
+                active_user_id = state_uid
+            else:
+                logger.warning("Discord link into %s ignored: state not from this browser", state_uid)
 
         from utils.unified_auth import provision_or_link_unified_account
         unified_user = None
@@ -2027,17 +2161,21 @@ def auth_me():
             keys_to_copy = ["connected_providers", "connected_accounts", "roles", "email", "is_subscriber", "sub_tier"]
             if not has_discord:
                 keys_to_copy.extend(["provider", "username"])
-            if user.get("discord_checked_at"):
-                # Roles and tier were just read live from Discord; the unified account only
-                # holds the roles saved at login, so copying them would undo the refresh.
+            if user.get("discord_checked_at") or "provider_roles" in user:
+                # Roles and tier were just refreshed (live Discord roles merged with re-checked
+                # Patreon/Twitch tiers); the unified account only holds the roles saved at
+                # login, so copying them would undo the refresh.
                 keys_to_copy = [k for k in keys_to_copy if k not in ("roles", "is_subscriber", "sub_tier")]
             for k in keys_to_copy:
                 if unified.get(k) is not None:
                     user[k] = unified[k]
-            if unified.get("is_admin"):
-                user["is_admin"] = True
-            if unified.get("is_mod"):
-                user["is_mod"] = True
+            # Staff flags come from saved Discord roles: they don't count once the linked
+            # Discord account has left the server
+            if user.get("discord_member", True) is not False:
+                if unified.get("is_admin"):
+                    user["is_admin"] = True
+                if unified.get("is_mod"):
+                    user["is_mod"] = True
             if not has_discord and unified.get("avatar") and not user.get("avatar"):
                 user["avatar"] = unified["avatar"]
             if has_discord:
@@ -2375,12 +2513,12 @@ def reveal_dodo(name):
     # (up to the stale grace window), whose roles may include a subscription that has since
     # ended. Only reveal against roles confirmed with Discord moments ago.
     if getattr(Config, "DISCORD_LOGIN_ENABLED", True) and not _secrets_bot_user(user):
-        checked_at = int(user.get("discord_checked_at") or 0)
+        checked_at = _roles_confirmed_at(user)
         if time.time() - checked_at > DODO_REVEAL_ROLE_MAX_AGE_SECONDS:
             _log_dodo_reveal_attempt(user, name.upper(), "denied", "roles_unverified", checked_at=checked_at)
             _record_api_audit_event("dodo_reveal_denied", name.upper(), {"reason": "roles_unverified"})
             return jsonify({
-                "error": "We couldn't confirm your Discord roles right now. Please try again in a moment.",
+                "error": "We couldn't confirm your membership right now. Please try again in a moment.",
                 "code": "roles_unverified",
             }), 503
 
