@@ -3918,7 +3918,10 @@ def api_islands_list():
             "name": raw_name.upper(),
             "display_name": meta.get("display_name") or raw_name,
             "cat": cat,
-            "type": "Order" if cat == "order" else ("VIP" if cat == "member" else "Free"),
+            # The island's own label ("Pink Island", "2.0 Treasure Island"...). It used to be a
+            # computed VIP/Free/Order, which the dashboard sent back on every save, wiping the label.
+            "type": meta.get("type") or "",
+            "kind": "Order" if cat == "order" else ("VIP" if cat == "member" else "Free"),
             "is_visible": meta.get("is_visible", True),
             "description": meta.get("description") or "",
             "seasonal": meta.get("seasonal") or "",
