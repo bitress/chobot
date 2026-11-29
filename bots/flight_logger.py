@@ -771,6 +771,30 @@ class PunishmentBuilderView(discord.ui.View):
         self.stop()
 
 
+def _flight_flag_headline(verdict: str, detail: dict, who: str, ign: str, island: str) -> str:
+    """Alert headline (markdown, ends with a newline) for the shared flight flags."""
+    warn = "<a:CampWarning:1172346431542140961>"
+    if verdict == "banned_identity":
+        return (
+            f"### {warn} Possible Ban Evasion\n{who}, but the IGN **{ign}** belongs to a banned member "
+            f"(`{detail.get('banned_account')}`).\n**Ban reason:** {(detail.get('ban_reason') or 'not given')[:300]}\n"
+        )
+    if verdict == "restricted_member":
+        r = detail.get("restriction") or {}
+        kind = str(r.get("action_type") or "restriction").lower()
+        until = f"until <t:{int(r['expires_at'])}:f>" if r.get("expires_at") else "permanently"
+        return (
+            f"### {warn} Flew In While Restricted\n{who}, but they are under an active **{kind}** ({until}).\n"
+            f"**Reason:** {(r.get('reason') or 'not given')[:300]}\n"
+        )
+    if verdict == "island_unconfirmed":
+        return (
+            f"### {warn} Island Not Confirmed\n{who} by in-game name only: **{ign}** from **{island.title()}** "
+            "isn't one of their saved characters. Check it's really them.\n"
+        )
+    return f"### {warn} Flagged Flight\n{who}.\n{detail.get('reason') or ''}\n"
+
+
 def _can_moderate_on_web(user) -> bool:
     """Whether a Discord member may act on website accounts: the dashboard's own rule
     (Islander / Baby Islander / Senior Mod, or Administrator)."""
@@ -2914,31 +2938,24 @@ class FlightLoggerCog(commands.Cog):
 
             await xlog_channel.send(embed=xlog_embed, view=xlog_view)
 
-    async def _trigger_banned_identity_flag(self, ign, island, destination, member, visit_id, hit, message_url, timestamp):
-        """Alert when a member's flight IGN belongs to someone else's active ban."""
-        from utils.ban_identifiers import banned_identity_detail
-
+    async def _trigger_member_flight_flag(self, ign, island, destination, member, visit_id, verdict, detail, message_url, timestamp):
+        """Alert for the shared flight flags (utils/website_identity.member_flight_flag) on a
+        Discord member: banned member's IGN, active timeout/ban, saved character by IGN only."""
         guild = self.bot.get_guild(Config.GUILD_ID)
         if guild is None:
-            logger.error(f"[FLIGHT] Guild {Config.GUILD_ID} unavailable, aborting banned-identity flag for {ign}")
+            logger.error(f"[FLIGHT] Guild {Config.GUILD_ID} unavailable, aborting {verdict} flag for {ign}")
             return
         guild_icon = guild.icon.url if guild.icon else None
         destination_link = self.get_island_channel_link(destination)
-        detail = banned_identity_detail(hit, ign, member={"id": str(member.id), "name": member.display_name})
-        await self.set_visit_verdict(visit_id, "banned_identity", detail, review_status="pending")
-        logger.info(f"[FLIGHT] Banned identity: {ign} on {member.id} matches ban of {detail['banned_account']}")
+        await self.set_visit_verdict(visit_id, verdict, detail, review_status="pending")
+        logger.info(f"[FLIGHT] {verdict}: {ign} on {member.id} ({detail.get('reason')})")
 
         output_channel = self.bot.get_channel(Config.FLIGHT_LOG_CHANNEL_ID)
         if not output_channel:
             return
+        who = f"Member {_format_user_for_embed(member)} matched this flight for **{destination_link}**"
         alert_embed = discord.Embed(
-            description=(
-                "### <a:CampWarning:1172346431542140961> Possible Ban Evasion\n"
-                f"Member {_format_user_for_embed(member)} matched this flight for **{destination_link}**, "
-                f"but the IGN **{ign}** belongs to a banned member (`{detail['banned_account']}`).\n"
-                f"**Ban reason:** {(hit.get('reason') or 'not given')[:300]}\n"
-                "Use the buttons below to take action."
-            ),
+            description=_flight_flag_headline(verdict, detail, who, ign, island) + "Use the buttons below to take action.",
             color=COLOR_INVESTIGATION,
             timestamp=timestamp,
         )
@@ -3728,7 +3745,9 @@ class FlightLoggerCog(commands.Cog):
             return
         guild_icon = guild.icon.url if guild.icon else None
         now = discord.utils.utcnow()
-        verdict, detail = await asyncio.to_thread(website_verdict, account, destination, found_via, ign)
+        verdict, detail = await asyncio.to_thread(
+            website_verdict, account, destination, found_via, ign, island, int(now.timestamp()),
+        )
         verified = verdict == "verified"
         visit_id = await self.record_island_visit(
             ign, island, destination, [], guild.id, int(now.timestamp()), authorized=1 if verified else 0,
@@ -3747,18 +3766,18 @@ class FlightLoggerCog(commands.Cog):
         if not verified:
             output_channel = self.bot.get_channel(Config.FLIGHT_LOG_CHANNEL_ID)
             if output_channel:
-                if verdict == "banned_identity":
-                    headline = (
-                        "### <a:CampWarning:1172346431542140961> Possible Ban Evasion\n"
-                        f"Website account {member_line} matched this flight for **{destination_link}**, "
-                        f"but the IGN **{ign}** belongs to a banned member (`{detail.get('banned_account')}`).\n"
-                    )
-                else:
+                if verdict == "island_access_mismatch":
                     headline = (
                         "### <a:CampWarning:1172346431542140961> Island Access Mismatch\n"
                         f"Website account {member_line} matched this flight for **{destination_link}**, "
                         "but its subscription does not include that island.\n"
                         f"**Subscription(s):** {tiers_text}\n"
+                    )
+                else:
+                    headline = _flight_flag_headline(
+                        verdict, detail,
+                        f"Website account {member_line} matched this flight for **{destination_link}**",
+                        ign, island,
                     )
                 alert_embed = discord.Embed(
                     description=headline + "This member is not in the server, so there is no DM: use the buttons below (Kick is applied as a 24h timeout). They see the action on the website.",
@@ -3861,16 +3880,21 @@ class FlightLoggerCog(commands.Cog):
                 },
             )
 
-            # An IGN from someone else's active ban: possible evasion with a new account
+            # Banned member's IGN, flying during an active timeout/ban, or a saved character
+            # matched by IGN only: flag for a mod instead of verifying
+            found_via = "recent_authorization" if resolved_authorized_target is not None else match_source
             try:
-                from utils.ban_identifiers import banned_ign_hit
-                ban_hit = await asyncio.to_thread(banned_ign_hit, ign, str(matched.id))
+                from utils.website_identity import member_flight_flag
+                flagged = await asyncio.to_thread(
+                    member_flight_flag, str(matched.id), ign, island, found_via,
+                    member={"id": str(matched.id), "name": matched.display_name}, flight_ts=visit_ts,
+                )
             except Exception as exc:
-                logger.debug(f"[FLIGHT] Banned IGN check failed for {ign}: {exc}")
-                ban_hit = None
-            if ban_hit:
-                await self._trigger_banned_identity_flag(
-                    ign, island, destination, matched, visit_id, ban_hit, message_url, embed_timestamp,
+                logger.debug(f"[FLIGHT] Flight flag check failed for {ign}: {exc}")
+                flagged = None
+            if flagged:
+                await self._trigger_member_flight_flag(
+                    ign, island, destination, matched, visit_id, flagged[0], flagged[1], message_url, embed_timestamp,
                 )
                 return
 

@@ -70,6 +70,104 @@ def website_only_account(user_id: Any) -> dict | None:
     return account if is_website_only(account) else None
 
 
+def saved_island_confirmed(user_or_id: Any, ign: str, origin: str) -> bool:
+    """Whether one of the account's saved characters has this IGN *and* this island.
+
+    Saved-character matching falls back to the IGN alone, so "junk" from any island matches a
+    saved "junk from Junk". Such a match is the account's only on its name: flag it for a mod.
+    """
+    ign_clean, origin_clean = clean_text(ign), clean_text(origin)
+    if not ign_clean or not origin_clean:
+        return True  # nothing to compare against
+    try:
+        from utils.database import connect_db
+        from utils.unified_auth import resolve_all_user_ids
+
+        ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
+        if not ids:
+            return False
+        ph = ",".join("?" for _ in ids)
+        with connect_db() as conn:
+            rows = conn.execute(
+                f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({ph})", ids,
+            ).fetchall()
+    except Exception as exc:
+        logger.debug("Saved island check failed for %s: %s", user_or_id, exc)
+        return True  # don't flag on a lookup failure
+    return any(clean_text(r[0]) == ign_clean and clean_text(r[1]) == origin_clean for r in rows)
+
+
+def flight_restriction(user_or_id: Any, flight_ts: int | None = None) -> dict | None:
+    """An active timeout/ban (chobot's, or a Discord timeout the logger mirrored) that had
+    already started when the flight landed. One a mod gives for this very flight doesn't count."""
+    from utils.island_access_block import check_user_active_restriction
+
+    if isinstance(user_or_id, dict):
+        uid, did = user_or_id.get("user_id"), user_or_id.get("discord_id")
+    else:
+        uid, did = str(user_or_id or ""), (str(user_or_id) if str(user_or_id or "").isdigit() else None)
+    try:
+        restriction = check_user_active_restriction(uid or None, did or None)
+    except Exception as exc:
+        logger.debug("Restriction check failed for %s: %s", uid, exc)
+        return None
+    if not restriction:
+        return None
+    if flight_ts and int(restriction.get("created_at") or 0) > int(flight_ts):
+        return None
+    return restriction
+
+
+def member_flight_flag(
+    user_or_id: Any,
+    ign: str,
+    origin: str | None,
+    found_via: str | None,
+    *,
+    member: dict | None = None,
+    flight_ts: int | None = None,
+) -> tuple[str, dict] | None:
+    """Flags that apply to any matched traveler (Discord member or website account), in order:
+    - banned_identity: the IGN belongs to someone else's active ban;
+    - restricted_member: they flew in during an active timeout or ban;
+    - island_unconfirmed: matched by a saved character's IGN only, the island differs.
+    None when none applies, so the usual subscription checks decide."""
+    exclude = user_or_id
+    try:
+        from utils.ban_identifiers import banned_identity_detail, banned_ign_hit
+        hit = banned_ign_hit(ign, exclude=exclude)
+    except Exception as exc:
+        logger.debug("Banned IGN check failed for %s: %s", ign, exc)
+        hit = None
+    if hit:
+        return "banned_identity", banned_identity_detail(hit, ign, member=member, found_via=found_via)
+
+    restriction = flight_restriction(user_or_id, flight_ts)
+    if restriction:
+        kind = str(restriction.get("action_type") or "restriction").lower()
+        until = restriction.get("expires_at")
+        return "restricted_member", {
+            "reason": f"Flew in during an active {kind}" + ("" if until else " (permanent)")
+                      + (f": {restriction.get('reason')}" if restriction.get("reason") else ""),
+            "member": member,
+            "found_via": found_via,
+            "restriction": {
+                "action_type": restriction.get("action_type"),
+                "expires_at": until,
+                "reason": restriction.get("reason"),
+                "source": restriction.get("source") or "chobot",
+            },
+        }
+
+    if found_via == "saved_character" and origin and not saved_island_confirmed(user_or_id, ign, origin):
+        return "island_unconfirmed", {
+            "reason": f"Matched a saved character by IGN only: {ign} from {origin} isn't a saved character of this member",
+            "member": member,
+            "found_via": found_via,
+        }
+    return None
+
+
 def website_traveler_account(user_id: Any) -> dict | None:
     """The account behind a flight matched by saved character or Dodo reveal, when the website
     (not a Discord member) has to decide: website-only accounts, and accounts with a Patreon /
@@ -152,24 +250,26 @@ def account_tiers(account: dict) -> list[str]:
     return sorted(t for t in tiers if t in TIER_NAME_TO_ROLE_ID)
 
 
-def website_verdict(account: dict, destination: str, found_via: str | None, ign: str | None = None) -> tuple[str, dict]:
+def website_verdict(
+    account: dict,
+    destination: str,
+    found_via: str | None,
+    ign: str | None = None,
+    origin: str | None = None,
+    flight_ts: int | None = None,
+) -> tuple[str, dict]:
     """Verdict for a flight matched to a website account, using the website's own access rule.
 
-    With ign: an IGN that belongs to someone else's active ban flags the flight
-    ("banned_identity"), since a new Patreon/Twitch account is the easy way around a ban.
+    Before the tier check, the shared flight flags (member_flight_flag): an IGN from someone
+    else's ban, an active timeout/ban on the account, a saved character matched by IGN only.
     """
     from utils import island_access
 
     member = website_member(account)
     if ign:
-        try:
-            from utils.ban_identifiers import banned_ign_hit, banned_identity_detail
-            hit = banned_ign_hit(ign, exclude=account)
-        except Exception as exc:
-            logger.debug("Banned IGN check failed for %s: %s", ign, exc)
-            hit = None
-        if hit:
-            return "banned_identity", banned_identity_detail(hit, ign, member=member, found_via=found_via)
+        flagged = member_flight_flag(account, ign, origin, found_via, member=member, flight_ts=flight_ts)
+        if flagged:
+            return flagged
 
     required = island_access.effective_island_required_roles("member", None, "VIP", destination)
     tiers = account_tiers(account)

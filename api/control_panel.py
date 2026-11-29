@@ -603,6 +603,10 @@ LOGGER_VERDICT_KIND = {
     "flagged_by_mod": "flagged",
     # IGN belongs to someone with an active ban (utils/ban_identifiers.py)
     "banned_identity": "flagged",
+    # Flew in during an active timeout / ban (utils/website_identity.member_flight_flag)
+    "restricted_member": "flagged",
+    # Saved character matched by IGN only: the flight's island isn't one they saved
+    "island_unconfirmed": "flagged",
 }
 LOGGER_FLAG_VERDICTS = tuple(v for v, kind in LOGGER_VERDICT_KIND.items() if kind != "verified")
 
@@ -1345,16 +1349,20 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                     else None
                 )
                 if account:
-                    verdict, detail = website_verdict(account, flight["destination"], detail.get("found_via"), ign=flight["ign"])
+                    verdict, detail = website_verdict(
+                        account, flight["destination"], detail.get("found_via"),
+                        ign=flight["ign"], origin=flight["origin_island"], flight_ts=flight["timestamp"],
+                    )
                     detail["checked_by"] = "web"
                     user_id = None
                 elif user_id and verdict in ("verified", "ambiguous_resolved"):
-                    from utils.ban_identifiers import banned_identity_detail, banned_ign_hit
-                    hit = banned_ign_hit(flight["ign"], exclude=user_id)
-                    flagged = (
-                        ("banned_identity", banned_identity_detail(hit, flight["ign"], member=detail.get("member")))
-                        if hit else _role_check_like_logger(user_id, flight["destination"])
-                    )
+                    # Banned member's IGN, active timeout/ban, saved character matched by IGN only;
+                    # then the logger's role checks
+                    from utils.website_identity import member_flight_flag
+                    flagged = member_flight_flag(
+                        user_id, flight["ign"], flight["origin_island"], detail.get("found_via"),
+                        member=detail.get("member"), flight_ts=flight["timestamp"],
+                    ) or _role_check_like_logger(user_id, flight["destination"])
                     if flagged:
                         verdict, extra = flagged
                         detail = {**detail, **extra, "found_via": detail.get("found_via")}
