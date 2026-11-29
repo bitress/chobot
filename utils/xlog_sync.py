@@ -28,6 +28,7 @@ _ACTION_STYLE = {
     "UNDO": ("\u21a9\ufe0f Action reversed", 0x2ECC71),
     "REVOKE": ("\u21a9\ufe0f Warning revoked", 0x2ECC71),
     "BANNED_IGN": ("\U0001f6a9 Banned member's IGN saved to a passport", 0xE67E22),
+    "SIGNIN_BLOCKED": ("\U0001f6ab Website sign-in refused (possible ban evasion)", 0xED4245),
 }
 
 

@@ -358,7 +358,15 @@ def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
         heading, color = f"### {Config.EMOJI_FAIL} Unknown Traveler Detected", COLOR_ALERT
         body = f"An unregistered visitor is attempting to join **{dest}**.\nUse the buttons below to take action."
     else:
-        heading, color = f"### {EMOJI_WARNING} Flagged Flight", COLOR_INVESTIGATION
+        # Same headlines as the bot's own alerts (bots/flight_logger.py _flight_flag_headline)
+        title = {
+            "banned_identity": "Possible Ban Evasion",
+            "restricted_member": "Flew In While Restricted",
+            "island_unconfirmed": "Island Not Confirmed",
+            "island_access_mismatch": "Island Access Mismatch",
+            "identity_limit": "Too Many Identities",
+        }.get(verdict, "Flagged Flight")
+        heading, color = f"### {EMOJI_WARNING} {title}", COLOR_INVESTIGATION
         body = f"{detail.get('reason') or 'Flagged for review'}\nUse the buttons below to take action."
     fields = [
         {"name": "Traveler (IGN)", "value": f"```yaml\n{visit['ign']}```", "inline": True},

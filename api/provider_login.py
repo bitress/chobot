@@ -117,9 +117,9 @@ def _banned_on_discord(ident: provider_auth.ProviderIdentity, account_uid: str |
     return False
 
 
-def _covered_by_other_ban(ident: provider_auth.ProviderIdentity, account_uid: str | None) -> bool:
-    """True when this login's ID, verified email or connected Discord is part of an active
-    website ban on a different account (utils/ban_identifiers.py). Signing in to the banned
+def _covered_by_other_ban(ident: provider_auth.ProviderIdentity, account_uid: str | None) -> dict | None:
+    """The active website ban on a different account that this login's ID, verified email or
+    connected Discord belongs to (utils/ban_identifiers.py), or None. Signing in to the banned
     account itself is allowed: it shows the ban notice."""
     from utils import ban_identifiers
 
@@ -129,7 +129,32 @@ def _covered_by_other_ban(ident: provider_auth.ProviderIdentity, account_uid: st
     if ident.discord_id:
         pairs.append(("discord", ident.discord_id))
     exclude = ban_identifiers.account_ids(account_uid) if account_uid else ()
-    return ban_identifiers.active_match(pairs, exclude) is not None
+    return ban_identifiers.active_match(pairs, exclude)
+
+
+def _report_refused_sign_in(ident: provider_auth.ProviderIdentity, why: str, *, linking_into: str | None = None,
+                            hit: dict | None = None) -> None:
+    """Tell mods in #xlog-verbose: a refused Patreon/Twitch sign-in is usually ban evasion."""
+    try:
+        from utils.xlog_sync import post_xlog_event_async
+        provider = ident.provider.title()
+        banned = (hit or {}).get("account_id") or (hit or {}).get("user_id") or (hit or {}).get("discord_id")
+        lines = [f"{provider} account **{ident.username}** (`{ident.provider_user_id}`) was refused: {why}."]
+        if linking_into:
+            lines.append(f"It was being linked into account `{linking_into}`.")
+        if banned:
+            matched = {"discord": "connected Discord", "email": "verified email", "ign": "in-game name"}.get(
+                str(hit.get("kind")), f"{provider} ID")
+            lines.append(f"Matched the ban on `{banned}` by its {matched}. Ban reason: {hit.get('reason') or 'not given'}")
+        if ident.discord_id:
+            lines.append(f"Discord connected on {provider}: <@{ident.discord_id}> (`{ident.discord_id}`)")
+        post_xlog_event_async(
+            "SIGNIN_BLOCKED", "ChoBot", "\n".join(lines),
+            discord_id=ident.discord_id, user_id=f"{ident.provider}:{ident.provider_user_id}",
+            source=f"Website sign-in ({provider})",
+        )
+    except Exception as exc:
+        logger.debug("Refused sign-in not reported: %s", exc)
 
 
 def _callback(provider: str):
@@ -173,9 +198,11 @@ def _callback(provider: str):
         # Linking to the signed-in account
         if existing_link and str(existing_link.get("unified_user_id")) != state_uid:
             return _back(return_to, "already_linked", provider)
-        if _covered_by_other_ban(ident, state_uid):
+        hit = _covered_by_other_ban(ident, state_uid)
+        if hit:
             logger.info("Rejecting %s link for %s into %s: covered by another account's ban",
                         provider, ident.provider_user_id, state_uid)
+            _report_refused_sign_in(ident, "it belongs to a banned member", linking_into=state_uid, hit=hit)
             return _back(return_to, "banned", provider)
         target_uid = None
     else:
@@ -187,9 +214,12 @@ def _callback(provider: str):
         )
         if _banned_on_discord(ident, target_uid):
             logger.info("Rejecting %s sign-in for %s: Discord account banned", provider, ident.provider_user_id)
+            _report_refused_sign_in(ident, "its Discord account is banned from the server")
             return _back(return_to, "banned", provider)
-        if _covered_by_other_ban(ident, target_uid):
+        hit = _covered_by_other_ban(ident, target_uid)
+        if hit:
             logger.info("Rejecting %s sign-in for %s: covered by another account's ban", provider, ident.provider_user_id)
+            _report_refused_sign_in(ident, "it belongs to a banned member", hit=hit)
             return _back(return_to, "banned", provider)
         if not ident.paid and not existing_link and provider in provider_auth.PAID_SIGNIN_ONLY:
             return _back(return_to, "not_paid", provider)

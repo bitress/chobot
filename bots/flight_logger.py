@@ -804,6 +804,60 @@ def _can_moderate_on_web(user) -> bool:
     return bool(dashboard_access({"roles": roles, "is_admin": bool(perms and perms.administrator)}))
 
 
+def _dashboard_api(method: str, path: str, mod_id: str, mod_name: str, *, payload: dict | None = None,
+                   params: dict | None = None, idempotency_key: str | None = None) -> tuple[bool, dict]:
+    """Call the dashboard's control-panel API as a mod (DASHBOARD_SECRET + X-User-ID), so Discord
+    commands do exactly what the dashboard does. Blocking: run it in a thread."""
+    import requests
+
+    headers = {
+        "Authorization": f"Bearer {Config.DASHBOARD_SECRET}",
+        "X-User-ID": str(mod_id),
+        "X-Username": urllib.parse.quote(mod_name or "Moderator"),
+        "User-Agent": "ChoBot flight logger",
+    }
+    if idempotency_key:
+        headers["X-Idempotency-Key"] = idempotency_key
+    try:
+        resp = requests.request(method, f"{Config.API_BASE_URL}/api/control-panel{path}",
+                                json=payload, params=params, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        return False, {"error": f"Couldn't reach the website API ({exc.__class__.__name__}). Try again, or use the dashboard."}
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {"data": data}
+    if not resp.ok and not data.get("error"):
+        data["error"] = f"The website API answered HTTP {resp.status_code}."
+    return resp.ok and data.get("success", True) is not False, data
+
+
+def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str]]:
+    """(label, account id) of Patreon / Twitch accounts matching a name or ID, for autocomplete."""
+    from utils.database import connect_db
+
+    q = (query or "").strip().lower()
+    like = f"%{q}%"
+    try:
+        with connect_db() as conn:
+            rows = conn.execute(
+                "SELECT unified_user_id, username, provider FROM user_provider_links "
+                "WHERE provider IN ('patreon', 'twitch') AND (LOWER(username) LIKE ? OR LOWER(unified_user_id) LIKE ? "
+                "OR provider_user_id = ?) ORDER BY username LIMIT ?",
+                (like, like, q, limit),
+            ).fetchall()
+    except Exception as exc:
+        logger.debug(f"[FLIGHT] Website account search failed: {exc}")
+        return []
+    out: list[tuple[str, str]] = []
+    for uid, name, provider in rows:
+        label = f"{name or uid} · {str(provider).title()} ({uid})"
+        out.append((label[:100], str(uid)[:100]))
+    return out
+
+
 def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reason: str,
                                   mod_id: str, mod_name: str, idempotency_key: str) -> tuple[bool, str]:
     """Apply a Warn / Kick / Ban on a website account through the dashboard's action API, so it
@@ -4806,12 +4860,140 @@ class FlightLoggerCog(commands.Cog):
         await ctx.send(embed=embed, ephemeral=True)
 
     @commands.hybrid_command(name="unwarn", aliases=["removewarn"])
-    @app_commands.describe(user="The user to unwarn", reason="Reason for removing the warning (optional)")
+    @app_commands.describe(
+        user="The Discord member to unwarn",
+        account="Or a Patreon / Twitch account (not in the server): type a name",
+        reason="Reason for removing the warning (optional)",
+    )
     @commands.has_permissions(manage_messages=True)
-    async def unwarn(self, ctx, user: discord.Member, *, reason: str = None):
-        """Remove all warnings from a user."""
+    async def unwarn(self, ctx, user: discord.Member | None = None, account: str | None = None, *, reason: str = None):
+        """Remove all warnings from a member or a Patreon / Twitch account."""
         is_slash = ctx.interaction is not None
+        if not is_slash and account:
+            # "!unwarn @user some reason": the prefix form has no account option
+            reason, account = " ".join(p for p in (account, reason) if p), None
+        if account:
+            await self._website_unwarn(ctx.interaction, account, reason)
+            return
+        if user is None:
+            msg = "Pick a Discord member, or a Patreon / Twitch account."
+            if is_slash:
+                await ctx.interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await ctx.send(msg)
+            return
         await self._unwarn_internal(ctx.interaction if is_slash else ctx, user, reason, is_slash=is_slash)
+
+    @unwarn.autocomplete("account")
+    async def _unwarn_account_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._website_account_choices(current)
+
+    async def _website_account_choices(self, current: str) -> list[app_commands.Choice[str]]:
+        rows = await asyncio.to_thread(_search_website_accounts, current)
+        return [app_commands.Choice(name=label, value=uid) for label, uid in rows]
+
+    async def _website_unwarn(self, interaction: discord.Interaction, account: str, reason: str | None):
+        """Remove a website account's warnings through the dashboard API (they get a website notice)."""
+        await interaction.response.defer(ephemeral=True)
+        if not _can_moderate_on_web(interaction.user):
+            return await interaction.followup.send("Only Islanders and Senior Mods can act on website accounts.", ephemeral=True)
+        mod = interaction.user
+        ok, data = await asyncio.to_thread(
+            _dashboard_api, "GET", "/xlog", str(mod.id), mod.display_name,
+            params={"q": account, "action_type": "WARN", "limit": 200},
+        )
+        if not ok:
+            return await interaction.followup.send(f"⚠️ {data.get('error')}", ephemeral=True)
+        warning_ids = [e["id"] for e in data.get("entries") or [] if str(e.get("user_id")) == account]
+        if not warning_ids:
+            return await interaction.followup.send(f"`{account}` has no warnings to remove.", ephemeral=True)
+        removed = 0
+        for wid in warning_ids:
+            done, _ = await asyncio.to_thread(
+                _dashboard_api, "POST", f"/warnings/{wid}/revoke", str(mod.id), mod.display_name,
+                payload={"reason": reason or "Removed with /unwarn"},
+            )
+            removed += 1 if done else 0
+        await interaction.followup.send(
+            f"✅ Removed {removed} warning{'s' if removed != 1 else ''} from `{account}`. "
+            "They see it on the website; the removal is in #xlog.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="pardon", description="Lift a member's or a Patreon/Twitch account's ban on ChoPaeng islands")
+    @app_commands.describe(
+        user="The Discord member to pardon",
+        account="Or a Patreon / Twitch account (not in the server): type a name",
+        reason="Why (shown in #xlog)",
+    )
+    async def pardon(self, interaction: discord.Interaction, user: discord.Member | None = None,
+                     account: str | None = None, reason: str | None = None):
+        await self._lift_sanctions(interaction, user, account, reason, ("BAN",))
+
+    @app_commands.command(name="untimeout", description="Lift a member's or a Patreon/Twitch account's timeout")
+    @app_commands.describe(
+        user="The Discord member",
+        account="Or a Patreon / Twitch account (not in the server): type a name",
+        reason="Why (shown in #xlog)",
+    )
+    async def untimeout(self, interaction: discord.Interaction, user: discord.Member | None = None,
+                        account: str | None = None, reason: str | None = None):
+        await self._lift_sanctions(interaction, user, account, reason, ("TIMEOUT",))
+
+    @pardon.autocomplete("account")
+    async def _pardon_account_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._website_account_choices(current)
+
+    @untimeout.autocomplete("account")
+    async def _untimeout_account_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._website_account_choices(current)
+
+    async def _lift_sanctions(self, interaction: discord.Interaction, user, account: str | None,
+                              reason: str | None, kinds: tuple[str, ...]):
+        """Pardon the target's active website bans / timeouts through the dashboard API (xlog entry,
+        website notice, mirrored Discord timeout lifted too). For a member, also clears a Discord
+        timeout that chobot never recorded."""
+        await interaction.response.defer(ephemeral=True)
+        if not _can_moderate_on_web(interaction.user):
+            return await interaction.followup.send("Only Islanders and Senior Mods can pardon.", ephemeral=True)
+        if not user and not account:
+            return await interaction.followup.send("Pick a Discord member, or a Patreon / Twitch account.", ephemeral=True)
+        mod = interaction.user
+        target = account or str(user.id)
+        what = "ban" if kinds == ("BAN",) else "timeout"
+        command = "pardon" if what == "ban" else "untimeout"
+        ok, data = await asyncio.to_thread(_dashboard_api, "GET", "/sanctions", str(mod.id), mod.display_name)
+        if not ok:
+            return await interaction.followup.send(f"⚠️ {data.get('error')}", ephemeral=True)
+        rows = [
+            r for r in data.get("sanctions") or []
+            if str(r.get("action_type") or "").upper() in kinds
+            and target in {str(r.get("user_id") or ""), str(r.get("discord_id") or "")}
+        ]
+        lifted, notes = 0, []
+        for r in rows:
+            done, res = await asyncio.to_thread(
+                _dashboard_api, "POST", "/pardon", str(mod.id), mod.display_name,
+                payload={"sanction_id": r["id"], "reason": reason or f"Lifted with /{command}"},
+            )
+            if done:
+                lifted += 1
+                if res.get("lifted_in_discord") is False:
+                    notes.append("Couldn't lift the Discord timeout; remove it in Discord.")
+            else:
+                notes.append(str(res.get("error") or "A pardon failed."))
+        # A Discord timeout chobot never recorded (applied before the logger mirrored it)
+        if user is not None and what == "timeout" and user.is_timed_out():
+            try:
+                await user.timeout(None, reason=f"Untimed out by {mod.display_name}: {reason or 'no reason given'}")
+                lifted += 1
+            except discord.HTTPException as exc:
+                notes.append(f"Couldn't lift the Discord timeout ({exc.status}).")
+        name = user.display_name if user is not None else f"`{account}`"
+        if not lifted and not notes:
+            return await interaction.followup.send(f"{name} has no active {what}.", ephemeral=True)
+        text = f"✅ Lifted {lifted} {what}{'s' if lifted != 1 else ''} for {name}." if lifted else f"⚠️ Nothing lifted for {name}."
+        await interaction.followup.send(" ".join([text, *notes]), ephemeral=True)
 
     async def _unwarn_internal(self, ctx_or_interaction, user: discord.Member, reason: str = None, is_slash: bool = True):
         """Internal method for unwarn logic."""
