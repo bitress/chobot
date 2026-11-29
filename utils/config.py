@@ -220,10 +220,10 @@ class Config:
     # successful check (an account nobody uses is not re-checked).
     PROVIDER_TIER_REFRESH_SECONDS = max(int(os.getenv("PROVIDER_TIER_REFRESH_SECONDS", "1800") or 1800), 300)
     PROVIDER_TIER_MAX_AGE_SECONDS = max(int(os.getenv("PROVIDER_TIER_MAX_AGE_SECONDS", "86400") or 86400), 3600)
-    # Fernet key that encrypts stored Twitch refresh tokens (Twitch subs can only be re-checked
-    # with the viewer's own token). Generate one with:
+    # Optional Fernet key for stored Twitch refresh tokens (Twitch subs can only be re-checked with
+    # the viewer's own token). Unset: a key is derived from FLASK_SECRET_KEY / DASHBOARD_SECRET
+    # (utils/provider_auth.py). Set one to keep tokens readable across a change of that secret:
     #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-    # Unset: tokens are not stored and a Twitch tier lasts PROVIDER_TIER_MAX_AGE_SECONDS after sign-in.
     TOKEN_ENC_KEY = os.getenv("TOKEN_ENC_KEY", "").strip()
 
     YOUTUBE_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "")

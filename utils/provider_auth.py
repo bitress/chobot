@@ -7,8 +7,8 @@ it and simply gets no tier (a lapsed patron keeps a free account):
 
 Re-checks run while the session is in use (api/flask_api.py _refresh_auth_user):
 - Patreon by member ID with the creator token (PATREON_TOKEN), so no patron tokens are stored.
-- Twitch only works with the viewer's own token, so its refresh token is stored encrypted with
-  TOKEN_ENC_KEY. Without that key a Twitch tier lasts PROVIDER_TIER_MAX_AGE_SECONDS after sign-in.
+- Twitch only works with the viewer's own token, so its refresh token is stored encrypted:
+  with TOKEN_ENC_KEY when set, otherwise with a key derived from FLASK_SECRET_KEY / DASHBOARD_SECRET.
 """
 
 from __future__ import annotations
@@ -399,16 +399,46 @@ def refresh_linked_tiers(unified_user_id: str, *, force: bool = False) -> TierRe
 _tables_ready = False
 
 
-def _fernet():
-    key = getattr(Config, "TOKEN_ENC_KEY", "") or ""
-    if not key:
+_fernet_cache: dict[str, Any] = {}
+_HKDF_INFO = b"chobot provider refresh tokens v1"
+
+
+def _derived_key() -> Optional[bytes]:
+    """A Fernet key derived from the server secret chobot already has, so TOKEN_ENC_KEY needs no
+    setup. Only from a configured secret (FLASK_SECRET_KEY, else DASHBOARD_SECRET): Config's
+    random per-process fallback would change the key on every restart. Changing that secret
+    makes stored tokens unreadable: those Twitch tiers then last until the next sign-in."""
+    import base64
+    secret = (getattr(Config, "_FLASK_SECRET_ENV", "") or getattr(Config, "DASHBOARD_SECRET", "") or "").strip()
+    if not secret:
         return None
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_HKDF_INFO).derive(secret.encode("utf-8"))
+    return base64.urlsafe_b64encode(raw)
+
+
+def _fernet():
+    """Fernet for stored refresh tokens: TOKEN_ENC_KEY when set, else derived from the server secret."""
+    explicit = (getattr(Config, "TOKEN_ENC_KEY", "") or "").strip()
+    cache_key = f"explicit:{explicit}" if explicit else "derived"
+    if cache_key in _fernet_cache:
+        return _fernet_cache[cache_key]
+    f = None
     try:
         from cryptography.fernet import Fernet
-        return Fernet(key.encode("utf-8"))
+        if explicit:
+            f = Fernet(explicit.encode("utf-8"))
+        else:
+            key = _derived_key()
+            f = Fernet(key) if key else None
+            if f is None:
+                logger.warning("No TOKEN_ENC_KEY or server secret: Twitch tokens are not stored")
     except Exception as exc:
-        logger.error("TOKEN_ENC_KEY is not a valid Fernet key: %s", exc)
-        return None
+        logger.error("Token encryption key unusable (%s): Twitch tokens are not stored", exc)
+        f = None
+    _fernet_cache[cache_key] = f
+    return f
 
 
 def _ensure_token_table(conn) -> None:
