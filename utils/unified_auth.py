@@ -159,14 +159,23 @@ _LINK_COLUMNS = {
     "linked_discord_id": "VARCHAR(64) DEFAULT NULL",
 }
 _link_columns_ready = False
+_link_columns_retry_at = 0.0
+
+
+def link_columns_available() -> bool:
+    """Whether the columns above exist. If adding them failed (e.g. no ALTER privilege), account
+    linking keeps working the old way, so a Discord login never depends on this migration."""
+    return _link_columns_ready
 
 
 def _ensure_link_columns(conn) -> None:
     """Add the provider-link columns once per process. Probes with a SELECT, which works on
-    SQLite and MySQL alike (PRAGMA does not exist on MySQL)."""
-    global _link_columns_ready
-    if _link_columns_ready:
+    SQLite and MySQL alike (PRAGMA does not exist on MySQL). A failure is retried at most
+    every 10 minutes, not on every account lookup."""
+    global _link_columns_ready, _link_columns_retry_at
+    if _link_columns_ready or time.time() < _link_columns_retry_at:
         return
+    _link_columns_retry_at = time.time() + 600
     for name, ddl in _LINK_COLUMNS.items():
         try:
             conn.execute(f"SELECT {name} FROM user_provider_links LIMIT 0").fetchall()
@@ -208,6 +217,8 @@ def set_link_tiers(provider: str, provider_user_id: str, tiers: List[str], check
     sub = resolve_subscription(tiers)
     with connect_db() as conn:
         _ensure_unified_auth_tables(conn)
+        if not link_columns_available():
+            return
         conn.execute(
             "UPDATE user_provider_links SET roles_json = ?, sub_tier = ?, tier_checked_at = ?, updated_at = ? "
             "WHERE provider = ? AND provider_user_id = ?",
@@ -323,7 +334,9 @@ def find_unified_user_id(
             return str(row["unified_user_id"])
 
         # 1b. Discord connected on Patreon links the two accounts both ways
-        if provider.lower() == "discord" and str(provider_user_id).isdigit():
+        if not link_columns_available():
+            pass
+        elif provider.lower() == "discord" and str(provider_user_id).isdigit():
             hint_row = conn.execute(
                 "SELECT unified_user_id FROM user_provider_links WHERE linked_discord_id = ? LIMIT 1",
                 (str(provider_user_id),),
@@ -486,42 +499,63 @@ def provision_or_link_unified_account(
         roles_json = json.dumps(expand_roles(roles), separators=(",", ":"))
         raw_json = json.dumps(raw_profile, separators=(",", ":"))
 
-        conn.execute(
-            """
-            INSERT INTO user_provider_links
-            (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json,
-             tier_checked_at, external_ref, linked_discord_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, provider_user_id) DO UPDATE SET
-                unified_user_id = excluded.unified_user_id,
-                email           = excluded.email,
-                username        = excluded.username,
-                avatar          = excluded.avatar,
-                roles_json      = excluded.roles_json,
-                sub_tier        = excluded.sub_tier,
-                raw_profile_json = excluded.raw_profile_json,
-                tier_checked_at = excluded.tier_checked_at,
-                external_ref    = excluded.external_ref,
-                linked_discord_id = excluded.linked_discord_id,
-                updated_at      = excluded.updated_at
-            """,
-            (
-                provider,
-                provider_user_id,
-                unified_uid,
-                clean_email,
-                username,
-                avatar,
-                roles_json,
-                sub_tier or "",
-                raw_json,
-                int(tier_checked_at) if tier_checked_at else None,
-                external_ref or None,
-                str(discord_id_hint) if discord_id_hint else None,
-                now,
-                now,
-            ),
-        )
+        if link_columns_available():
+            conn.execute(
+                """
+                INSERT INTO user_provider_links
+                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json,
+                 tier_checked_at, external_ref, linked_discord_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, provider_user_id) DO UPDATE SET
+                    unified_user_id = excluded.unified_user_id,
+                    email           = excluded.email,
+                    username        = excluded.username,
+                    avatar          = excluded.avatar,
+                    roles_json      = excluded.roles_json,
+                    sub_tier        = excluded.sub_tier,
+                    raw_profile_json = excluded.raw_profile_json,
+                    tier_checked_at = excluded.tier_checked_at,
+                    external_ref    = excluded.external_ref,
+                    linked_discord_id = excluded.linked_discord_id,
+                    updated_at      = excluded.updated_at
+                """,
+                (
+                    provider,
+                    provider_user_id,
+                    unified_uid,
+                    clean_email,
+                    username,
+                    avatar,
+                    roles_json,
+                    sub_tier or "",
+                    raw_json,
+                    int(tier_checked_at) if tier_checked_at else None,
+                    external_ref or None,
+                    str(discord_id_hint) if discord_id_hint else None,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            # Columns for Patreon/Twitch re-checks unavailable: store the link the old way
+            conn.execute(
+                """
+                INSERT INTO user_provider_links
+                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, provider_user_id) DO UPDATE SET
+                    unified_user_id = excluded.unified_user_id,
+                    email           = excluded.email,
+                    username        = excluded.username,
+                    avatar          = excluded.avatar,
+                    roles_json      = excluded.roles_json,
+                    sub_tier        = excluded.sub_tier,
+                    raw_profile_json = excluded.raw_profile_json,
+                    updated_at      = excluded.updated_at
+                """,
+                (provider, provider_user_id, unified_uid, clean_email, username, avatar, roles_json,
+                 sub_tier or "", raw_json, now, now),
+            )
         conn.commit()
 
         # Query all linked providers for this unified user to aggregate session

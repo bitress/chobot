@@ -70,6 +70,47 @@ def website_only_account(user_id: Any) -> dict | None:
     return account if is_website_only(account) else None
 
 
+def website_traveler_account(user_id: Any) -> dict | None:
+    """The account behind a flight matched by saved character or Dodo reveal, when the website
+    (not a Discord member) has to decide: website-only accounts, and accounts with a Patreon /
+    Twitch login whose Discord link didn't resolve to a member (they left the server but can
+    still sign in and reveal codes). Members still in the server are matched by Discord first."""
+    account = load_website_account(user_id)
+    if not account:
+        return None
+    if is_website_only(account):
+        return account
+    from utils.unified_auth import PAID_PROVIDERS
+    linked = {str(p).lower() for p in account.get("connected_providers") or []}
+    if not linked & set(PAID_PROVIDERS):
+        return None
+    # Only once Discord confirms the linked member is gone: a member still in the server is
+    # checked by their live roles, and when Discord can't be reached nothing changes either.
+    discord_id = str(account.get("discord_id") or ((account.get("connected_accounts") or {}).get("discord") or {}).get("id") or "")
+    if not discord_id.isdigit():
+        return None
+    try:
+        from utils.discord_membership import DiscordNotGuildMember, fetch_guild_member_snapshot
+        fetch_guild_member_snapshot(discord_id)
+    except DiscordNotGuildMember:
+        # Their saved Discord roles no longer apply: only Patreon / Twitch tiers decide
+        from utils.unified_auth import resolve_subscription
+        provider_roles = [
+            r for p, acc in (account.get("connected_accounts") or {}).items()
+            if p in PAID_PROVIDERS and isinstance(acc, dict) for r in (acc.get("roles") or [])
+        ]
+        out = dict(account)
+        out.update(resolve_subscription(provider_roles))
+        out["connected_accounts"] = {
+            p: acc for p, acc in (account.get("connected_accounts") or {}).items() if p != "discord"
+        }
+        out["is_admin"] = out["is_mod"] = False
+        return out
+    except Exception:
+        return None
+    return None
+
+
 def account_label(account: dict) -> str:
     return str(account.get("username") or account.get("discord_name") or account.get("user_id") or "Website account")
 

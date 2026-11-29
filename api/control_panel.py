@@ -33,6 +33,7 @@ from utils.website_identity import (
     saved_character_owners,
     sign_in_providers,
     website_only_account,
+    website_traveler_account,
     website_verdict,
 )
 
@@ -61,6 +62,10 @@ def init_control_panel_db(force: bool = False) -> None:
         if _schema_ready and not force:
             return
         _apply_control_panel_migrations()
+        # Ban identifiers are read while other writes are open (bans, web auto-check): create
+        # the table now so those paths never have to
+        from utils import ban_identifiers
+        ban_identifiers.ensure_ready()
 
 
 def _apply_control_panel_migrations() -> None:
@@ -1321,7 +1326,7 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                 # Saved characters and Dodo reveals can belong to accounts outside Discord:
                 # their website subscription decides, like it did for the Dodo reveal.
                 account = (
-                    website_only_account(user_id)
+                    website_traveler_account(user_id)
                     if verdict == "verified" and detail.get("found_via") in ("saved_character", "dodo_reveal")
                     else None
                 )
@@ -2248,6 +2253,8 @@ def _moderation_notice(action: str, reason: str, expires_at: int | None, convert
 def execute_action():
     """Execute moderation action on a flight visit with concurrency locking and idempotency."""
     init_control_panel_db()
+    from utils import ban_identifiers
+    ban_identifiers.ensure_ready()  # before this request's write transaction (a Ban records into it)
 
     # Idempotency check
     idempotency_key = request.headers.get("X-Idempotency-Key", "").strip()

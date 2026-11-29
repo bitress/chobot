@@ -50,6 +50,10 @@ class ProviderUnavailable(ProviderError):
     """The provider could not be reached or answered 5xx / 429: nothing is known."""
 
 
+class TokenRevoked(ProviderError):
+    """The viewer's stored refresh token was rejected as invalid (they disconnected the app)."""
+
+
 @dataclass
 class ProviderIdentity:
     provider: str
@@ -255,6 +259,16 @@ def _twitch_token(data: dict) -> dict:
         "client_secret": Config.TWITCH_CLIENT_SECRET,
         **data,
     })
+    if data.get("grant_type") == "refresh_token" and resp.status_code >= 400:
+        try:
+            message = str((resp.json() or {}).get("message") or "")
+        except ValueError:
+            message = ""
+        if resp.status_code == 400 and "refresh token" in message.lower():
+            raise TokenRevoked(f"Twitch token: {message}")
+        # Anything else (bad client id/secret, Twitch-side trouble) says nothing about the
+        # viewer: never drop their tier or token over it
+        raise ProviderUnavailable(f"Twitch token refresh: HTTP {resp.status_code} {message[:80]}")
     body = _json_or_error(resp, "Twitch token")
     if not body.get("access_token"):
         raise ProviderError("Twitch token: no access_token")
@@ -317,9 +331,7 @@ def twitch_recheck(twitch_user_id: str) -> list[str]:
         raise TokenUnavailable("no stored Twitch token")
     try:
         body = _twitch_token({"grant_type": "refresh_token", "refresh_token": refresh})
-    except ProviderUnavailable:
-        raise
-    except ProviderError:
+    except TokenRevoked:
         # The viewer disconnected the app on Twitch: the sub can't be confirmed any more
         delete_refresh_token("twitch", twitch_user_id)
         logger.info("Twitch %s refresh token rejected; dropping its tier", twitch_user_id)

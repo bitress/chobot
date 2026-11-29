@@ -627,6 +627,20 @@ def _discord_roles_live(user: dict) -> bool:
     return _has_discord_link(user) and user.get("discord_member", True) is not False
 
 
+def _linked_discord_ids(user: dict) -> list[str]:
+    """The Discord account IDs linked to this account (for Discord API calls). Not the
+    resolve_all_user_ids aliases: those also hold numeric Patreon / Twitch / YouTube IDs."""
+    ids: list[str] = []
+    try:
+        from utils.unified_auth import get_account_links
+        for link in get_account_links(str(user.get("user_id") or "")):
+            if str(link.get("provider") or "").lower() == "discord":
+                ids.append(str(link.get("provider_user_id") or "").strip())
+    except Exception:
+        pass
+    return [i for i in dict.fromkeys(ids) if i.isdigit()]
+
+
 def _roles_confirmed_at(user: dict) -> int:
     """When the session's tiers were last confirmed: by Discord for server members, otherwise by
     the Patreon/Twitch re-check (utils/provider_auth.py)."""
@@ -1048,7 +1062,8 @@ def _user_has_order_rules(user: dict | None) -> bool:
 
     if in_db and not has_role:
         from utils.discord_membership import add_guild_member_role
-        discord_uids = [str(uid) for uid in cand_ids if str(uid).isdigit()]
+        # Only the account's Discord IDs: its aliases also hold numeric Patreon/Twitch IDs
+        discord_uids = _linked_discord_ids(user)
         d_uid = str(user.get("discord_id") or user.get("user_id") or "").strip()
         if d_uid.isdigit() and d_uid not in discord_uids:
             discord_uids.append(d_uid)
@@ -2169,9 +2184,9 @@ def auth_me():
             for k in keys_to_copy:
                 if unified.get(k) is not None:
                     user[k] = unified[k]
-            # Staff flags come from saved Discord roles: they don't count once the linked
-            # Discord account has left the server
-            if user.get("discord_member", True) is not False:
+            # Staff flags come from saved Discord roles: they only count while this session's
+            # Discord roles are confirmed (checked, and still a server member)
+            if _discord_roles_live(user) and user.get("discord_checked_at"):
                 if unified.get("is_admin"):
                     user["is_admin"] = True
                 if unified.get("is_mod"):
@@ -6864,7 +6879,8 @@ def api_user_sub_rules():
             conn.commit()
 
             role_added = False
-            discord_uids = [str(uid) for uid in cand_ids if str(uid).isdigit()]
+            # Only the account's Discord IDs: its aliases also hold numeric Patreon/Twitch IDs
+            discord_uids = _linked_discord_ids(auth_user)
             d_uid = str(auth_user.get("discord_id") or auth_user.get("user_id") or "").strip()
             if d_uid.isdigit() and d_uid not in discord_uids:
                 discord_uids.append(d_uid)
@@ -6934,7 +6950,8 @@ def api_user_order_rules():
             conn.commit()
 
             role_added = False
-            discord_uids = [str(uid) for uid in cand_ids if str(uid).isdigit()]
+            # Only the account's Discord IDs: its aliases also hold numeric Patreon/Twitch IDs
+            discord_uids = _linked_discord_ids(auth_user)
             d_uid = str(auth_user.get("discord_id") or auth_user.get("user_id") or "").strip()
             if d_uid.isdigit() and d_uid not in discord_uids:
                 discord_uids.append(d_uid)

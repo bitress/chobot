@@ -57,6 +57,19 @@ def _ensure_table(conn) -> None:
     _table_ready = True
 
 
+def ensure_ready() -> None:
+    """Create the table on a connection of its own. Call before opening a write transaction
+    that will record identifiers: on SQLite, creating it while that transaction holds the
+    write lock would wait out the busy timeout and fail."""
+    if _table_ready:
+        return
+    try:
+        with connect_db() as conn:
+            _ensure_table(conn)
+    except Exception as exc:
+        logger.warning("Could not create moderation_ban_identifiers: %s", exc)
+
+
 def normalize(kind: str, value: Any) -> str:
     s = str(value or "").strip()
     if kind == "email":
@@ -132,9 +145,7 @@ def record(conn, status_id: Any, user_id: Any = None, discord_id: Any = None, ig
     if not status_id:
         return 0
     if not _table_ready:
-        # Its own connection: _ensure_table commits, which must not commit the caller's work
-        with connect_db() as own:
-            _ensure_table(own)
+        return 0  # callers run ensure_ready() before their transaction (see there)
     account_id, pairs = collect(user_id, discord_id, ign)
     now = int(time.time())
     for kind, value in pairs:

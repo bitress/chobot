@@ -221,7 +221,21 @@ def _callback(provider: str):
             logger.warning("Could not store Twitch token for %s: %s", ident.provider_user_id, exc)
 
     payload = dict(account)
-    # The first request re-checks Discord (membership, live roles) and merges tiers
+    # The account payload carries the Discord roles saved at its last Discord login, and the staff
+    # flags derived from them. Those are only trusted once Discord confirms them live: until the
+    # first refresh (which runs on the first request), the session holds just the Patreon/Twitch
+    # tiers. Otherwise requests racing that refresh could act as a mod who has since left.
+    from utils.unified_auth import PAID_PROVIDERS, resolve_subscription
+    provider_roles = [
+        r for p_name, acc in (payload.get("connected_accounts") or {}).items()
+        if p_name in PAID_PROVIDERS and isinstance(acc, dict)
+        for r in (acc.get("roles") or [])
+    ]
+    payload.update(resolve_subscription(provider_roles))
+    payload["provider_roles"] = provider_roles
+    payload["discord_roles"] = []
+    payload["is_admin"] = False
+    payload["is_mod"] = False
     payload["auth_checked_at"] = 0
     payload.pop("discord_checked_at", None)
     token = make_auth_token(payload)

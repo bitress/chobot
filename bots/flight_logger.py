@@ -42,7 +42,7 @@ from utils.website_identity import (
     SAVED_CHARACTERS_SQL,
     account_label,
     saved_character_owners,
-    website_only_account,
+    website_traveler_account,
     website_verdict,
 )
 
@@ -1811,7 +1811,7 @@ class FlightLoggerCog(commands.Cog):
     async def find_website_traveler(self, ign: str, origin: str, destination: str) -> tuple[dict, str, str | None] | None:
         """A website-only account (no Discord link) behind the flight: (account, found_via, reveal_url)."""
         for user_id in await self._saved_character_owners(ign, origin):
-            account = await asyncio.to_thread(website_only_account, user_id)
+            account = await asyncio.to_thread(website_traveler_account, user_id)
             if account:
                 return account, "saved_character", None
 
@@ -1830,7 +1830,7 @@ class FlightLoggerCog(commands.Cog):
             return None
         for user_id, message_url, username, nickname in rows:
             if ign_matches_dodo_reveal(ign, username, nickname):
-                account = await asyncio.to_thread(website_only_account, user_id)
+                account = await asyncio.to_thread(website_traveler_account, user_id)
                 if account:
                     return account, "dodo_reveal", message_url or None
         return None
