@@ -2253,6 +2253,8 @@ KICK_AS_TIMEOUT_HOURS = 24
 
 def _moderation_notice(action: str, reason: str, expires_at: int | None, converted_from: str | None) -> tuple[str, str]:
     """Bell notice (title, body) for a member who can't get the Discord DM."""
+    from utils.helpers import discord_to_plain_text
+    reason = discord_to_plain_text(reason) or "No reason given"
     if action == "warn":
         return "You received an official warning", f"Reason: {reason}"
     if action == "timeout":

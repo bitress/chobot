@@ -251,3 +251,26 @@ def get_best_suggestions(query: str, keys: list, limit: int = 8) -> list:
         if len(out) >= limit:
             break
     return out
+
+
+def discord_to_plain_text(text: str | None) -> str:
+    """A moderation reason written for Discord ("[Sub Rule #2](https://discord.com/...)",
+    "<#channel>", "**bold**") as plain text, for website notices. Mirrors the site's
+    discordToPlainText (chopaeng src/utils/discordText.ts)."""
+    import re as _re
+
+    if not text:
+        return ""
+    s = _re.sub(r"\[([^\]]+)\]\((?:https?://|<)[^)]*\)", r"\1", str(text))
+    s = _re.sub(r"\b(the|our)\s+<#\d+>", "the sub rules", s, flags=_re.I)
+    s = _re.sub(r"<#\d+>", "the sub rules", s)
+    s = _re.sub(r"<@!?\d+>", "a member", s)
+    s = _re.sub(r"<@&\d+>", "a role", s)
+    s = _re.sub(r"<a?:\w+:\d+>", "", s)
+    s = _re.sub(r"<t:(\d+)(?::[a-zA-Z])?>", lambda m: __import__("datetime").datetime.fromtimestamp(int(m.group(1))).strftime("%b %d, %Y %H:%M"), s)
+    s = _re.sub(r"<(https?://[^>]+)>", r"\1", s)
+    s = _re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+    s = _re.sub(r"__(.+?)__", r"\1", s)
+    s = _re.sub(r"~~(.+?)~~", r"\1", s)
+    s = _re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
