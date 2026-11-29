@@ -833,6 +833,19 @@ class WebsitePunishmentView(PunishmentBuilderView):
                                     disabled=self.selected_reason is None))
         self.add_item(CancelButton(self))
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        """Log and tell the mod, instead of Discord's bare "didn't respond in time"."""
+        logger.error(f"[FLIGHT] Website builder error ({type(item).__name__}, visit #{self.website_visit_id}): {error}",
+                     exc_info=error)
+        text = "⚠️ Something went wrong building this action. Press the button on the alert again."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
     async def execute_punishment(self, interaction: discord.Interaction):
         for item in self.children:
             item.disabled = True
