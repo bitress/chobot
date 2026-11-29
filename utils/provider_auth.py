@@ -1,9 +1,11 @@
 """Patreon and Twitch sign-in: OAuth calls, the paid check, and re-checking linked tiers.
 
-Paid rule. A new sign-in needs it; an account that already has the link may sign in without
-it and simply gets no tier (a lapsed patron keeps a free account):
-- Patreon: an active patron of our campaign whose entitled amount is above $0.
-- Twitch: any sub to our channel, Prime included. Every Twitch sub is ChoTato Club.
+Who may sign in (PAID_SIGNIN_ONLY):
+- Patreon: a new sign-in needs an active patron of our campaign whose entitled amount is above
+  $0. An account that already has the link may sign in without it and gets no tier (a lapsed
+  patron keeps a free account).
+- Twitch: any Twitch account; one without a sub gets a free account. Any sub to our channel,
+  Prime included, is ChoTato Club, and a later sub shows up at the next re-check.
 
 Re-checks run while the session is in use (api/flask_api.py _refresh_auth_user):
 - Patreon by member ID with the creator token (PATREON_TOKEN), so no patron tokens are stored.
@@ -38,6 +40,9 @@ PATREON_SCOPES = "identity identity[email] identity.memberships"
 TWITCH_SCOPES = "user:read:subscriptions user:read:email"
 
 TWITCH_SUB_TIER = "ChoTato Club"
+# Providers whose first sign-in needs a paid pledge / sub (else ?error=not_paid). Twitch is open
+# to everyone: a free account, with the sub tier when there is one.
+PAID_SIGNIN_ONLY = frozenset({"patreon"})
 # Patreon tiers map to these site tiers (through the tier's Discord role, else its title)
 PATREON_TIER_NAMES = ("ChoSoup", "ChoColate", "ChoFries")
 

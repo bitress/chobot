@@ -7,7 +7,7 @@
 
 The callback redirects to the site's /auth/callback with ?code=<one-time login code>, or
 ?error=<code>&provider=<patreon|twitch>:
-    not_paid               no active paid pledge / sub, and no account has this login yet
+    not_paid               Patreon: no active paid pledge, and no account has this login yet
     banned                 the Discord account tied to this login is banned from the server, or
                            the login is covered by another account's website ban (evasion)
     already_linked         linking: this Patreon/Twitch login belongs to another account
@@ -15,8 +15,9 @@ The callback redirects to the site's /auth/callback with ?code=<one-time login c
     provider_unavailable   Patreon/Twitch could not be reached
     provider_auth_failed, invalid_state, missing_code, cancelled, not_configured
 
-Rules (see utils/provider_auth.py): a new sign-in needs a paid pledge/sub; an account that
-already has this login may sign in without one (a lapsed patron keeps a free account).
+Rules (see utils/provider_auth.py): a new Patreon sign-in needs a paid pledge; an account that
+already has this login may sign in without one (a lapsed patron keeps a free account). Any
+Twitch account may sign in: without a sub it is a free account.
 """
 
 from __future__ import annotations
@@ -191,7 +192,7 @@ def _callback(provider: str):
         if _covered_by_other_ban(ident, target_uid):
             logger.info("Rejecting %s sign-in for %s: covered by another account's ban", provider, ident.provider_user_id)
             return _back(return_to, "banned", provider)
-        if not ident.paid and not existing_link:
+        if not ident.paid and not existing_link and provider in provider_auth.PAID_SIGNIN_ONLY:
             return _back(return_to, "not_paid", provider)
 
     try:
