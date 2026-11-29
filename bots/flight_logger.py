@@ -3748,7 +3748,7 @@ class FlightLoggerCog(commands.Cog):
                         f"**Subscription(s):** {tiers_text}\n"
                     )
                 alert_embed = discord.Embed(
-                    description=headline + "This member is not in the server: warn, timeout or ban them from the web dashboard.",
+                    description=headline + "This member is not in the server, so there is no DM: use the buttons below (Kick is applied as a 24h timeout). They see the action on the website.",
                     color=COLOR_INVESTIGATION,
                     timestamp=now,
                 )
