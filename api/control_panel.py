@@ -3240,8 +3240,13 @@ def list_active_sanctions():
             """,
             (now,),
         )
-        sanctions = [
-            {
+        rows = cur.fetchall()
+        names = _account_names(conn)
+        providers = _sign_in_provider_map()
+        sanctions = []
+        for r in rows:
+            ids = [str(i) for i in (r[2], r[1]) if i]
+            sanctions.append({
                 "id": r[0],
                 "user_id": r[1],
                 "discord_id": r[2],
@@ -3251,9 +3256,9 @@ def list_active_sanctions():
                 "mod_name": r[6] or r[5],
                 "created_at": r[7],
                 "expires_at": r[8],
-            }
-            for r in cur.fetchall()
-        ]
+                "name": next((names[i]["name"] for i in ids if i in names), None),
+                "providers": _providers_for_ids(providers, ids),
+            })
         return jsonify({"sanctions": sanctions, "count": len(sanctions)})
     finally:
         conn.close()
@@ -3364,9 +3369,9 @@ def xlog_feed():
         where.append("UPPER(w.action_type) = ?")
         params.append(action_type)
     if q:
-        where.append("(CAST(w.user_id AS CHAR) LIKE ? OR w.reason LIKE ? OR iv.ign LIKE ? OR w.mod_name LIKE ?)")
+        where.append("(CAST(w.user_id AS CHAR) LIKE ? OR w.web_user_id LIKE ? OR w.reason LIKE ? OR iv.ign LIKE ? OR w.mod_name LIKE ?)")
         like = f"%{q}%"
-        params.extend([like, like, like, like])
+        params.extend([like, like, like, like, like])
     clause = f"WHERE {' AND '.join(where)}" if where else ""
 
     conn = connect_db()
@@ -3378,7 +3383,7 @@ def xlog_feed():
         cur = conn.execute(
             f"""
             SELECT w.id, w.user_id, w.reason, w.mod_id, w.mod_name, w.timestamp, w.action_type,
-                   w.visit_id, iv.ign, iv.destination
+                   w.visit_id, iv.ign, iv.destination, w.web_user_id
             FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id
             {clause}
             ORDER BY w.timestamp DESC, w.id DESC
@@ -3386,10 +3391,16 @@ def xlog_feed():
             """,
             params + [limit, offset],
         )
-        entries = [
-            {
+        rows = cur.fetchall()
+        names = _account_names(conn)
+        providers = _sign_in_provider_map()
+        entries = []
+        for r in rows:
+            # Website accounts (no Discord ID) are recorded in web_user_id
+            target = str(r[1]) if r[1] else (r[10] or None)
+            entries.append({
                 "id": r[0],
-                "user_id": r[1],
+                "user_id": target,
                 "reason": r[2],
                 "mod_id": r[3],
                 "mod_name": r[4],
@@ -3398,9 +3409,9 @@ def xlog_feed():
                 "visit_id": r[7],
                 "ign": r[8],
                 "destination": r[9],
-            }
-            for r in cur.fetchall()
-        ]
+                "name": names.get(target, {}).get("name") if target else None,
+                "providers": _providers_for_ids(providers, [target]) if target else [],
+            })
         return jsonify({"entries": entries, "total": total, "limit": limit, "offset": offset})
     finally:
         conn.close()
