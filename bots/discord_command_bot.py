@@ -5503,7 +5503,7 @@ class DiscordCommandCog(commands.Cog):
     @commands.hybrid_command(name="update")
     @is_update_authorized()
     async def update(self, ctx):
-        """OTA update: git pull, pip install requirements.txt into .venv, restart (authorized users only, works in DMs)"""
+        """Pull the latest code, install requirements into .venv, and restart (authorized users only)"""
         logger.info("[DISCORD] /update requested by %s (%s) in %s", ctx.author, ctx.author.id, "DM" if ctx.guild is None else ctx.guild.name)
         loop = asyncio.get_running_loop()
         py = ota_venv_python()
