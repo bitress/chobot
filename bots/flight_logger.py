@@ -892,6 +892,12 @@ def _website_candidates_for_visit(visit_id: int, query: str | None = None) -> li
     return out
 
 
+def _likely_website_traveler(candidates: list[tuple[dict, str]]) -> tuple[dict, str] | None:
+    """The one website account that revealed this island's code before the flight, if exactly one did."""
+    revealers = [(m, why) for m, why in candidates if why.startswith("revealed")]
+    return revealers[0] if len(revealers) == 1 else None
+
+
 def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str]]:
     """(label, account id) of Patreon / Twitch accounts matching a name or ID, for autocomplete."""
     from utils.database import connect_db
@@ -917,7 +923,8 @@ def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str
 
 
 def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reason: str,
-                                  mod_id: str, mod_name: str, idempotency_key: str) -> tuple[bool, str]:
+                                  mod_id: str, mod_name: str, idempotency_key: str,
+                                  extra: dict | None = None) -> tuple[bool, str]:
     """Apply a Warn / Kick / Ban on a website account through the dashboard's action API, so it
     does exactly what the dashboard does: case + warning row, timeout/ban record and ban
     identifiers, sub-rules reset, website notice, xlog, case log, and this alert closed.
@@ -927,7 +934,8 @@ def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reas
     try:
         resp = requests.post(
             f"{Config.API_BASE_URL}/api/control-panel/action",
-            json={"action": action.lower(), "visit_id": visit_id, "user_id": user_id, "reason": reason},
+            json={"action": action.lower(), "visit_id": visit_id, "user_id": user_id, "reason": reason,
+                  **(extra or {})},
             headers={
                 "Authorization": f"Bearer {Config.DASHBOARD_SECRET}",
                 "X-User-ID": str(mod_id),
@@ -944,7 +952,13 @@ def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reas
     except ValueError:
         data = {}
     if resp.ok and data.get("success"):
-        return True, str(data.get("message") or "Action applied.")
+        saved = {
+            "saved": " Their IGN and island were added to their passport.",
+            "exists": " That IGN and island were already on their passport.",
+            "full": " Their passport has no free character slot, so the IGN wasn't saved.",
+            "failed": " Couldn't save the IGN to their passport.",
+        }.get(data.get("character_saved") or "", "")
+        return True, str(data.get("message") or "Action applied.") + saved
     return False, str(data.get("error") or f"The website API answered HTTP {resp.status_code}.")
 
 
@@ -1030,6 +1044,11 @@ class WebsiteTargetPickView(discord.ui.View):
         self.stop()
 
     async def open_builder(self, interaction: discord.Interaction, member: dict) -> None:
+        if self.action_type == "ADMIT":
+            view = WebsiteAdmitView(self.original_view, self.log_message, member, self.visit_id)
+            await interaction.response.edit_message(content=view.prompt(), view=view)
+            self.stop()
+            return
         what = {
             "WARN": "They get the warning on the website (popup + bell) and must accept the sub rules again.",
             "KICK": "There is no server to remove them from, so this is applied as a **24h timeout**.",
@@ -1044,6 +1063,55 @@ class WebsiteTargetPickView(discord.ui.View):
                     f"No Discord DM is possible: {what}",
             view=builder,
         )
+        self.stop()
+
+
+class WebsiteAdmitView(discord.ui.View):
+    """Admit an unknown traveler as a website account (Patreon / Twitch, not in the server),
+    optionally saving the flight's IGN + island to their passport so next time matches."""
+
+    def __init__(self, original_view: "TravelerActionView", log_message: discord.Message, member: dict, visit_id: int):
+        super().__init__(timeout=300)
+        self.original_view = original_view
+        self.log_message = log_message
+        self.member = member
+        self.visit_id = visit_id
+
+    def prompt(self) -> str:
+        name = self.member.get("name") or self.member.get("id")
+        signs_in = " / ".join(p.title() for p in self.member.get("providers") or []) or "website"
+        ign = self.original_view.ign or "this traveler"
+        return (f"🌐 Admit **{ign}** as **{name}** ({signs_in} login, not in this server)?\n"
+                "**Admit & save IGN** also adds this IGN and island to their passport, so their next "
+                "flight is matched without an alert.")
+
+    async def _admit(self, interaction: discord.Interaction, save: bool) -> None:
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+        mod = interaction.user
+        ok, message = await asyncio.to_thread(
+            _apply_website_action_via_api,
+            "AUTHORISE", self.visit_id, str(self.member.get("id") or ""), "Admitted from #flight-logs",
+            str(mod.id), getattr(mod, "display_name", None) or mod.name,
+            f"discord-{interaction.id}", {"save_character": save},
+        )
+        logger.info(f"[FLIGHT] Website admit of visit #{self.visit_id} as {self.member.get('id')} by {mod.id}: "
+                    f"{'ok' if ok else 'failed'} - {message}")
+        await interaction.followup.send(("✅ " if ok else "⚠️ ") + message, ephemeral=True)
+        self.stop()
+
+    @discord.ui.button(label="Admit & save IGN", style=discord.ButtonStyle.success, emoji="🌐")
+    async def admit_save(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._admit(interaction, True)
+
+    @discord.ui.button(label="Admit only", style=discord.ButtonStyle.secondary)
+    async def admit_only(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._admit(interaction, False)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Admission cancelled.", view=None)
         self.stop()
 
 
@@ -1442,6 +1510,46 @@ class TravelerActionView(discord.ui.View):
         for child in self.children:
             child.disabled = True
 
+    async def _offer_website_admit(self, interaction: discord.Interaction, confirm_view: "AdmitConfirmView") -> None:
+        """On an unknown traveler, add 'Admit as <likely website account>' and a website-account
+        picker to the admit dialog (Islanders / Senior Mods, with the dashboard API configured)."""
+        if not (_can_moderate_on_web(interaction.user) and getattr(Config, "DASHBOARD_SECRET", "")):
+            return
+        visit_id = self.visit_id or self._get_visit_id_from_embed(
+            interaction.message.embeds[0] if interaction.message.embeds else None)
+        if not visit_id:
+            return
+        try:
+            async with connect_async_db() as db:
+                cur = await db.execute("SELECT logger_detail FROM island_visits WHERE id = ?", (visit_id,))
+                row = await cur.fetchone()
+            member = (json.loads(row[0]) if row and row[0] else {}).get("member") or {}
+        except Exception:
+            return
+        if member.get("id"):
+            return  # the alert already names who it is
+        candidates = await asyncio.to_thread(_website_candidates_for_visit, int(visit_id))
+        likely = _likely_website_traveler(candidates)
+        if likely:
+            m, why = likely
+            btn = discord.ui.Button(label=f"Admit as {m.get('name') or m['id']}"[:80], emoji="🌐",
+                                    style=discord.ButtonStyle.success, row=2)
+
+            async def admit_as(inter: discord.Interaction, member=m):
+                view = WebsiteAdmitView(self, interaction.message, member, int(visit_id))
+                await inter.response.edit_message(content=view.prompt() + f"\n_Why: {why}._", view=view)
+                confirm_view.stop()
+            btn.callback = admit_as
+            confirm_view.add_item(btn)
+        pick = discord.ui.Button(label="Website account…", emoji="🔎", style=discord.ButtonStyle.secondary, row=2)
+
+        async def pick_account(inter: discord.Interaction):
+            picker = WebsiteTargetPickView("ADMIT", self, interaction.message, int(visit_id), candidates)
+            await inter.response.edit_message(content=picker.prompt(), view=picker)
+            confirm_view.stop()
+        pick.callback = pick_account
+        confirm_view.add_item(pick)
+
     async def _send_to_dashboard_if_website(self, interaction: discord.Interaction, action: str) -> bool:
         """Website accounts are not in the server, so Discord punishments cannot reach them.
         Point the mod to the dashboard instead. Returns True when the alert is for one."""
@@ -1563,6 +1671,7 @@ class TravelerActionView(discord.ui.View):
         ign = self.ign or self._get_ign_from_embed(interaction.message.embeds[0])
         # Show confirmation dialog
         confirm_view = AdmitConfirmView(self, ign, interaction.message)
+        await self._offer_website_admit(interaction, confirm_view)
         await interaction.followup.send(
             f"Are you sure you want to admit **{ign or 'Visitor'}**?",
             view=confirm_view,
@@ -2833,6 +2942,8 @@ class FlightLoggerCog(commands.Cog):
             self.cleanup_warnings_task.start()
         if not self.check_r1_reminders_task.is_running():
             self.check_r1_reminders_task.start()
+        if not self.code_sharing_task.is_running():
+            self.code_sharing_task.start()
 
     async def _trigger_automatic_flag(
         self,
@@ -3389,6 +3500,59 @@ class FlightLoggerCog(commands.Cog):
         self.fetch_islands_task.cancel()
         self.cleanup_warnings_task.cancel()
         self.check_r1_reminders_task.cancel()
+        self.code_sharing_task.cancel()
+
+    @tasks.loop(hours=1)
+    async def code_sharing_task(self):
+        """Report members whose Dodo reveals keep being followed by strangers (utils/code_sharing.py)."""
+        try:
+            from utils.code_sharing import new_reports
+            reports = await asyncio.to_thread(new_reports)
+            for report in reports[:5]:
+                await self._post_code_sharing_report(report)
+        except Exception as exc:
+            logger.error(f"[FLIGHT] Error in code_sharing_task: {exc}", exc_info=True)
+
+    @code_sharing_task.before_loop
+    async def before_code_sharing(self):
+        await self._safe_wait_until_ready()
+
+    async def _post_code_sharing_report(self, report: dict) -> None:
+        channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
+        if not channel:
+            return
+        from utils.code_sharing import LEAD_SECONDS, WINDOW_DAYS
+        rid = str(report["revealer_id"])
+        if rid.isdigit():
+            who = f"<@{rid}> (`{rid}`)"
+        else:
+            from utils.website_identity import account_label, load_website_account
+            account = await asyncio.to_thread(load_website_account, rid)
+            who = f"🌐 **{account_label(account) if account else report['name']}** (`{rid}`, website account)"
+        strangers = report["strangers"]
+        lines = [
+            f"**{f['ign']}** from {(f['origin'] or '?').title()} → **{(f['destination'] or '?').title()}** "
+            f"<t:{f['timestamp']}:R> · `#{f['visit_id']}`"
+            for f in strangers[:10]
+        ]
+        if len(strangers) > 10:
+            lines.append(f"…and {len(strangers) - 10} more")
+        embed = discord.Embed(
+            title="🔑 Possible Dodo code sharing",
+            description=(
+                f"{who}\n{len(strangers)} different unrecognised travelers flew in within "
+                f"{LEAD_SECONDS // 60} min of this member revealing that island's code, over the last "
+                f"{WINDOW_DAYS} days. Only flights where they were one of at most two people revealing count."
+            ),
+            color=COLOR_INVESTIGATION,
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(name="Travelers after their reveals", value="\n".join(lines)[:1024], inline=False)
+        embed.set_footer(text="Chopaeng Camp™ • Flight Logger · pattern check, not proof")
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
+        await channel.send(embed=embed, view=view)
+        logger.info(f"[FLIGHT] Code-sharing report for {rid}: {len(strangers)} strangers")
 
     @tasks.loop(hours=1)
     async def fetch_islands_task(self):
@@ -4641,6 +4805,18 @@ class FlightLoggerCog(commands.Cog):
                     guild_icon = guild.icon.url if guild and guild.icon else None
                     embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
                     await self._add_dodo_reveal_field(embed, destination, alert_ts, ign, None, visit_id)
+                    if not is_ambiguous and visit_id:
+                        likely = _likely_website_traveler(
+                            await asyncio.to_thread(_website_candidates_for_visit, int(visit_id)))
+                        if likely:
+                            m, why = likely
+                            signs_in = " / ".join(p.title() for p in m.get("providers") or []) or "website"
+                            embed.add_field(
+                                name="Likely Traveler",
+                                value=f"🌐 **{m.get('name') or m['id']}** ({signs_in}, not in the server): {why}. "
+                                      "Press **Admit** to confirm it's them.",
+                                inline=False,
+                            )
 
                     view = TravelerActionView(self.bot, ign, visit_id=visit_id)
                     sent_msg = await output_channel.send(embed=embed, view=view)

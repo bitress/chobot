@@ -2410,6 +2410,7 @@ def execute_action():
         # Handle specific actions
         status_to_set = "actioned"
         expires_at = None
+        character_saved = None
 
         if action == "authorise":
             status_to_set = "authorised"
@@ -2420,6 +2421,23 @@ def execute_action():
                 "user_id = COALESCE(?, user_id), handled_by = ?, handled_at = ? WHERE id = ?",
                 (warn_user_id or None, mod_name, now, visit_id),
             )
+            if web_user_id:
+                # Admitted as a website account (not in the server): store it as the traveler,
+                # and on request add the IGN + island to their passport so next time matches.
+                from utils.website_identity import load_website_account, save_admitted_character, website_member
+                web_acc = load_website_account(web_user_id)
+                if web_acc:
+                    row = conn.execute("SELECT logger_detail, ign, origin_island FROM island_visits WHERE id = ?",
+                                       (visit_id,)).fetchone()
+                    try:
+                        stored = json.loads(row[0]) if row and row[0] else {}
+                    except ValueError:
+                        stored = {}
+                    stored.update({"member": website_member(web_acc), "admitted_as": web_user_id})
+                    conn.execute("UPDATE island_visits SET logger_detail = ? WHERE id = ?",
+                                 (json.dumps(stored), visit_id))
+                    if data.get("save_character") and row:
+                        character_saved = save_admitted_character(web_acc, row[1], row[2], conn=conn)
         elif action == "dismiss":
             status_to_set = "dismissed"
             conn.execute(
@@ -2663,6 +2681,7 @@ def execute_action():
             "expires_at": expires_at,
             "case_id": case_id,
             "converted_from": converted_from,
+            "character_saved": character_saved,
             "message": (
                 f"Not in the Discord server, so Kick was applied as a {KICK_AS_TIMEOUT_HOURS}h timeout."
                 if converted_from == "kick"

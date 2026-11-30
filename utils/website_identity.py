@@ -106,6 +106,62 @@ def saved_island_confirmed(user_or_id: Any, ign: str, origin: str) -> bool:
     return (ign_clean, origin_clean) in pairs
 
 
+MAX_SAVED_CHARACTERS = 3  # the passport's character slots (api/flask_api.py api_user_characters)
+
+
+def save_admitted_character(user_or_id: Any, ign: str, origin: str, conn=None) -> str:
+    """Add "IGN from island" to an account's passport characters after a mod admitted that
+    flight as them, so their next flight matches without another alert. With `conn`, runs in
+    the caller's transaction (no commit).
+
+    Returns "saved", "exists" (already one of theirs), "full" (no free slot) or "failed"."""
+    import datetime as _dt
+    import time as _time
+
+    ign, origin = (ign or "").strip()[:10], (origin or "").strip()[:10]
+    if not ign or not origin:
+        return "failed"
+    if conn is not None:
+        from utils.unified_auth import resolve_all_user_ids
+        ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
+        if not ids:
+            return "failed"
+        rows = conn.execute(
+            f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({','.join('?' for _ in ids)})", ids,
+        ).fetchall()
+        pairs = [(clean_text(r[0]), clean_text(r[1])) for r in rows]
+    else:
+        pairs = _saved_character_pairs(user_or_id)
+    if pairs is None:
+        return "failed"
+    if (clean_text(ign), clean_text(origin)) in pairs:
+        return "exists"
+    if len(pairs) >= MAX_SAVED_CHARACTERS:
+        return "full"
+    account = user_or_id if isinstance(user_or_id, dict) else load_website_account(user_or_id)
+    owner = str((account or {}).get("user_id") or (user_or_id if not isinstance(user_or_id, dict) else "") or "")
+    if not owner:
+        return "failed"
+    now_iso = _dt.datetime.utcnow().isoformat()
+    params = (owner, f"char_admit_{int(_time.time() * 1000)}", ign, origin, "Island Resident", "fa-leaf",
+              0 if pairs else 1, now_iso, now_iso)
+    sql = ("INSERT INTO user_saved_characters "
+           "(user_id, id, ign, island_name, title, icon, is_default, created_at, updated_at) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    try:
+        if conn is not None:
+            conn.execute(sql, params)
+        else:
+            from utils.database import connect_db
+            with connect_db() as own:
+                own.execute(sql, params)
+                own.commit()
+    except Exception as exc:
+        logger.warning("Could not save admitted character %s/%s for %s: %s", ign, origin, owner, exc)
+        return "failed"
+    return "saved"
+
+
 def saved_characters_contradict(user_or_id: Any, ign: str, origin: str) -> bool:
     """True when the account has saved characters and none is this IGN from this island.
 
