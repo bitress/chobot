@@ -98,8 +98,12 @@ def staff_grants() -> dict[str, str]:
     try:
         grants = _load_grants()
     except Exception as exc:
+        # Keep the last good set: a database blip must not drop everyone's granted access.
+        # Retry in a few seconds rather than a full TTL.
         logger.warning("Staff grants unavailable: %s", exc)
-        grants = {}
+        with _grants_lock:
+            _grants_loaded_at = time.time() - GRANTS_TTL + 5
+            return _grants_cache
     with _grants_lock:
         _grants_cache, _grants_loaded_at = grants, time.time()
     return grants

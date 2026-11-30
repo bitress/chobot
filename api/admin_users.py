@@ -163,8 +163,11 @@ def list_users():
     provider = (request.args.get("provider") or "").strip().lower()
     staff_only = request.args.get("staff") in ("1", "true")
     sort = request.args.get("sort") if request.args.get("sort") in SORTS else "last_seen"
-    limit = max(1, min(int(request.args.get("limit", 50) or 50), 200))
-    offset = max(0, int(request.args.get("offset", 0) or 0))
+    try:
+        limit = max(1, min(int(request.args.get("limit", 50) or 50), 200))
+        offset = max(0, int(request.args.get("offset", 0) or 0))
+    except ValueError:
+        return jsonify({"error": "limit and offset must be numbers", "code": "bad_paging"}), 400
 
     conn = connect_db()
     try:
@@ -424,11 +427,8 @@ def set_user_access(uid: str):
         conn.commit()
     finally:
         conn.close()
+    # Access is checked on every request, so a change applies within GRANTS_TTL without signing them out
     clear_grants_cache()
-    # Lowered access takes effect now, not when their cached session next refreshes
-    before, after = _access(links, previous)["level"], _access(links, access)["level"]
-    if higher_access(before, after) == before and before != after:
-        _sign_out_everywhere(uid, links)
     return jsonify({"success": True, "access": _access(links, access)})
 
 
@@ -447,15 +447,6 @@ def _clean_char(data: dict, current: dict | None = None) -> tuple[dict | None, s
         "title": str(data.get("title", current.get("title")) or "Island Resident").strip()[:40],
         "icon": str(data.get("icon", current.get("icon")) or "fa-leaf").strip()[:32],
     }, None
-
-
-def _char_audit(uid: str, action: str, details: dict) -> None:
-    conn = connect_db()
-    try:
-        _audit(conn, action, uid, details)
-        conn.commit()
-    finally:
-        conn.close()
 
 
 @admin_users_bp.route("/<uid>/characters", methods=["POST"])
