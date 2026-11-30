@@ -839,6 +839,59 @@ def _dashboard_api(method: str, path: str, mod_id: str, mod_name: str, *, payloa
     return resp.ok and data.get("success", True) is not False, data
 
 
+def _website_candidates_for_visit(visit_id: int, query: str | None = None) -> list[tuple[dict, str]]:
+    """Website accounts (not in the server) that may be an unknown traveler: (member, why).
+
+    Without `query`: accounts that revealed this island's Dodo code in the 2 hours before the
+    flight, then accounts whose name matches the IGN. With `query`: accounts matching it.
+    Blocking: run it in a thread."""
+    from utils.database import connect_db
+    from utils.website_identity import load_website_account, website_member, website_traveler_account
+
+    out: list[tuple[dict, str]] = []
+    seen: set[str] = set()
+
+    def add(user_id, why: str, *, require_traveler: bool) -> None:
+        uid = str(user_id or "")
+        if not uid or uid in seen or len(out) >= 25:
+            return
+        account = website_traveler_account(uid) if require_traveler else load_website_account(uid)
+        if not account:
+            return
+        member = website_member(account)
+        if member["id"] in seen:
+            return
+        seen.update({uid, member["id"]})
+        out.append((member, why))
+
+    if query:
+        for _label, uid in _search_website_accounts(query):
+            add(uid, "search result", require_traveler=False)
+        return out
+    try:
+        with connect_db() as conn:
+            visit = conn.execute(
+                "SELECT ign, destination, timestamp FROM island_visits WHERE id = ?", (visit_id,),
+            ).fetchone()
+            if not visit:
+                return out
+            ign, destination, ts = visit[0], visit[1], int(visit[2] or 0)
+            reveals = conn.execute(
+                "SELECT user_id, created_at FROM dodo_reveal_messages WHERE island_clean = ? "
+                "AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 50",
+                (clean_text(destination), ts - 7200, ts + 120),
+            ).fetchall()
+    except Exception as exc:
+        logger.debug(f"[FLIGHT] Website candidates for visit #{visit_id} failed: {exc}")
+        return out
+    for uid, created_at in reveals:
+        mins = max(0, (ts - int(created_at or ts)) // 60)
+        add(uid, f"revealed {destination}'s code {mins} min before", require_traveler=True)
+    for _label, uid in _search_website_accounts(ign or ""):
+        add(uid, f"name matches {ign}", require_traveler=False)
+    return out
+
+
 def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str]]:
     """(label, account id) of Patreon / Twitch accounts matching a name or ID, for autocomplete."""
     from utils.database import connect_db
@@ -893,6 +946,105 @@ def _apply_website_action_via_api(action: str, visit_id: int, user_id: str, reas
     if resp.ok and data.get("success"):
         return True, str(data.get("message") or "Action applied.")
     return False, str(data.get("error") or f"The website API answered HTTP {resp.status_code}.")
+
+
+class WebsiteAccountSelect(discord.ui.Select):
+    def __init__(self, picker: "WebsiteTargetPickView"):
+        self.picker = picker
+        options = [
+            discord.SelectOption(
+                label=(m.get("name") or m["id"])[:100],
+                value=m["id"][:100],
+                description=f"{' / '.join(p.title() for p in m.get('providers') or []) or 'Website'} · {why}"[:100],
+                emoji="🌐",
+            )
+            for m, why in picker.candidates
+        ]
+        super().__init__(placeholder="Pick the website account (Patreon / Twitch)…", options=options, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        member = next((m for m, _ in self.picker.candidates if m["id"] == self.values[0]), None)
+        if member is None:
+            return await interaction.response.send_message("That account is no longer listed.", ephemeral=True)
+        await self.picker.open_builder(interaction, member)
+
+
+class WebsiteAccountSearchModal(discord.ui.Modal, title="Find a website account"):
+    query = discord.ui.TextInput(label="Name or account ID", placeholder="e.g. junk, or u_patreon_123",
+                                 min_length=2, max_length=60)
+
+    def __init__(self, picker: "WebsiteTargetPickView"):
+        super().__init__()
+        self.picker = picker
+
+    async def on_submit(self, interaction: discord.Interaction):
+        found = await asyncio.to_thread(_website_candidates_for_visit, self.picker.visit_id, str(self.query.value))
+        if not found:
+            return await interaction.response.send_message(
+                f"No Patreon / Twitch account matches **{self.query.value}**.", ephemeral=True,
+            )
+        self.picker.candidates = found
+        self.picker.rebuild()
+        await interaction.response.edit_message(content=self.picker.prompt(), view=self.picker)
+
+
+class WebsiteTargetPickView(discord.ui.View):
+    """Who to act on for an unknown traveler: a website account (not in the server) or,
+    with the last button, a Discord member through the usual builder."""
+
+    def __init__(self, action_type: str, original_view: "TravelerActionView", log_message: discord.Message,
+                 visit_id: int, candidates: list[tuple[dict, str]]):
+        super().__init__(timeout=600)
+        self.action_type = action_type
+        self.original_view = original_view
+        self.log_message = log_message
+        self.visit_id = visit_id
+        self.candidates = candidates
+        self.rebuild()
+
+    def prompt(self) -> str:
+        if self.candidates:
+            return (f"🌐 **{self.action_type.title()}: who is it?** Website accounts that might be this traveler "
+                    "(they revealed this island's code, or their name matches). Search for someone else, "
+                    "or pick a Discord member.")
+        return (f"🌐 **{self.action_type.title()}: who is it?** No website account revealed this island's code "
+                "or matches the IGN. Search by name, or pick a Discord member.")
+
+    def rebuild(self) -> None:
+        self.clear_items()
+        if self.candidates:
+            self.add_item(WebsiteAccountSelect(self))
+        search = discord.ui.Button(label="Search website accounts", emoji="🔎", style=discord.ButtonStyle.secondary, row=1)
+        search.callback = self._search
+        self.add_item(search)
+        discord_btn = discord.ui.Button(label="Discord member instead", style=discord.ButtonStyle.secondary, row=1)
+        discord_btn.callback = self._discord_member
+        self.add_item(discord_btn)
+
+    async def _search(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(WebsiteAccountSearchModal(self))
+
+    async def _discord_member(self, interaction: discord.Interaction):
+        view = PunishmentBuilderView(self.action_type, self.original_view, log_message=self.log_message)
+        await interaction.response.edit_message(content=f"**Build {self.action_type.title()}:**", view=view)
+        self.stop()
+
+    async def open_builder(self, interaction: discord.Interaction, member: dict) -> None:
+        what = {
+            "WARN": "They get the warning on the website (popup + bell) and must accept the sub rules again.",
+            "KICK": "There is no server to remove them from, so this is applied as a **24h timeout**.",
+            "BAN": "Blocks their Dodo reveals and covers their other logins and in-game names.",
+        }.get(self.action_type, "")
+        name = member.get("name") or member.get("id")
+        signs_in = " / ".join(p.title() for p in member.get("providers") or []) or "website"
+        builder = WebsitePunishmentView(self.action_type, self.original_view, self.log_message,
+                                        member=member, visit_id=self.visit_id)
+        await interaction.response.edit_message(
+            content=f"🌐 **Build {self.action_type.title()}** for **{name}** ({signs_in} login, not in this server). "
+                    f"No Discord DM is possible: {what}",
+            view=builder,
+        )
+        self.stop()
 
 
 class WebsitePunishmentView(PunishmentBuilderView):
@@ -1304,6 +1456,12 @@ class TravelerActionView(discord.ui.View):
         except Exception as exc:
             logger.debug(f"[FLIGHT] Could not read verdict for visit #{visit_id}: {exc}")
             return False
+        if not member.get("id") and _can_moderate_on_web(interaction.user) and getattr(Config, "DASHBOARD_SECRET", ""):
+            # Unknown traveler: they may be a Patreon / Twitch account that isn't in the server
+            candidates = await asyncio.to_thread(_website_candidates_for_visit, int(visit_id))
+            picker = WebsiteTargetPickView(action, self, interaction.message, int(visit_id), candidates)
+            await interaction.followup.send(picker.prompt(), view=picker, ephemeral=True)
+            return True
         if member.get("kind") != "website":
             return False
         name = member.get("name") or member.get("id")
