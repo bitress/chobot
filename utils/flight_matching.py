@@ -91,6 +91,31 @@ def normalize_nick_separators(display_name: str) -> str:
     return (display_name or "").translate(_PIPE_LOOKALIKES)
 
 
+def nick_chain_pairs(display_name: str) -> list[tuple[str, str]]:
+    """Read the "IGN1 | Island1 / IGN2 | Island2" format as [(ign1, island1), (ign2, island2)].
+
+    3+ "|" chunks where every middle chunk holds exactly two "/" options (the first
+    character's island and the next character's IGN) and the first and last hold one,
+    e.g. "Bean | Muffin/Ari | Fleurs" = Bean on Muffin and Ari on Fleurs.
+    """
+    name = normalize_nick_separators(display_name or "")
+    if "|" not in name:
+        return []
+    chunks = [c.strip() for c in name.split("|") if c.strip()]
+    if chunks and chunks[0].upper() == "ACNH":
+        chunks = chunks[1:]
+    if len(chunks) < 3:
+        return []
+    tokens: list[str] = []
+    for i, chunk in enumerate(chunks):
+        opts = split_options(chunk)
+        middle = 0 < i < len(chunks) - 1
+        if len(opts) != (2 if middle else 1):
+            return []
+        tokens.extend(opts)
+    return [(tokens[i], tokens[i + 1]) for i in range(0, len(tokens), 2)]
+
+
 def parse_member_nick(display_name: str) -> tuple[list[str], list[str]]:
     """Split an "IGN | Island" style nickname into normalized IGN and island options."""
     if not display_name:
@@ -108,6 +133,11 @@ def parse_member_nick(display_name: str) -> tuple[list[str], list[str]]:
 
     if not chunks:
         return [], []
+
+    # "IGN1 | Island1 / IGN2 | Island2": index-aligned pairs
+    pairs = nick_chain_pairs(display_name)
+    if pairs:
+        return list(dict.fromkeys(p[0] for p in pairs)), list(dict.fromkeys(p[1] for p in pairs))
 
     ign_opts = []
     island_opts = []
@@ -163,9 +193,7 @@ def nickname_contradicts_flight(display_name: str, ign: str, origin_island: str)
     ign_opts, island_opts = parse_member_nick(display_name or "")
     if not ign_opts or not island_opts:
         return False
-    return not is_strict_nick_match(
-        normalize_identity_text(ign), normalize_identity_text(origin_island), ign_opts, island_opts
-    )
+    return not nickname_matches_flight(display_name, ign, origin_island)
 
 
 # Members who joined before the one-character/island rule may keep two identities.
@@ -178,7 +206,8 @@ def calculate_max_identities(display_name: str) -> int:
 
     Every distinct IGN and island counts, whether separated by | or /, so
     "IGN | Isl1/Isl2 | Isl3" and "IGN | Isl1 | Isl2 | Isl3" both claim 3 islands.
-    The total is the larger of the IGN count and the island count.
+    The total is the larger of the IGN count and the island count, so
+    "IGN1 | Island1 / IGN2 | Island2" (two characters) counts 2.
     """
     if not display_name or '|' not in normalize_nick_separators(display_name):
         return 1
