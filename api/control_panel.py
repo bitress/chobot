@@ -3107,6 +3107,38 @@ def _is_discord_snowflake(value: Any) -> bool:
     return v.isdigit() and 17 <= len(v) <= 20
 
 
+def _patreon_discord_links(ids: set[str]) -> tuple[str | None, list[dict]]:
+    """Provider links tied to these IDs through `linked_discord_id` (the Discord a patron
+    connected on Patreon): (that Discord ID, the links naming any of these IDs as their Discord)."""
+    ids = {str(i) for i in ids if i}
+    if not ids:
+        return None, []
+    ph = ",".join("?" for _ in ids)
+    try:
+        conn = connect_db()
+        try:
+            own = conn.execute(
+                f"SELECT linked_discord_id FROM user_provider_links WHERE linked_discord_id IS NOT NULL "
+                f"AND linked_discord_id <> '' AND (provider_user_id IN ({ph}) OR unified_user_id IN ({ph}))",
+                [*ids, *ids],
+            ).fetchall()
+            naming = conn.execute(
+                f"SELECT provider, provider_user_id, unified_user_id, username FROM user_provider_links "
+                f"WHERE linked_discord_id IN ({ph})",
+                list(ids),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:  # databases from before linked_discord_id existed
+        logger.debug("[ControlPanel] Patreon Discord link lookup skipped: %s", exc)
+        return None, []
+    hinted = next((str(r[0]) for r in own if _is_discord_snowflake(r[0])), None)
+    return hinted, [
+        {"provider": str(r[0] or "").lower(), "id": str(r[1] or ""), "unified_user_id": str(r[2] or ""), "username": r[3] or None}
+        for r in naming if r[1]
+    ]
+
+
 def _inspect_identity(user_id: str) -> dict:
     """Every ID behind what a mod typed (Discord, Twitch or Patreon ID, or a website account ID):
     the website account, its Discord ID (only a real Discord link or snowflake), and all aliases."""
@@ -3127,13 +3159,27 @@ def _inspect_identity(user_id: str) -> dict:
                 ids.add(str(acc["id"]))
                 linked.append({"provider": provider, "id": str(acc["id"]), "username": acc.get("username") or None})
     discord_link = next((a["id"] for a in linked if a["provider"] == "discord"), None)
+    # The Discord a patron connected on Patreon (stored on the Patreon link), both ways: a
+    # Patreon ID finds their Discord, a Discord ID finds the Patreon login that names it.
+    hinted, hinted_links = _patreon_discord_links(ids)
     discord_id = (
         discord_link
         or (str(account.get("discord_id")) if account and _is_discord_snowflake(account.get("discord_id")) else None)
         or (user_id if _is_discord_snowflake(user_id) else None)
+        or hinted
     )
     if discord_id:
         ids.add(discord_id)
+        if discord_id != user_id:
+            ids.update(str(i) for i in resolve_all_user_ids(discord_id) if i)
+        _hint, more = _patreon_discord_links({discord_id})
+        hinted_links += more
+    if discord_id and not any(a["provider"] == "discord" for a in linked):
+        linked.append({"provider": "discord", "id": discord_id, "username": None, "via": "patreon"})
+    for link in hinted_links:
+        ids.update({link["id"], link["unified_user_id"]})
+        if not any(a["provider"] == link["provider"] and a["id"] == link["id"] for a in linked):
+            linked.append({"provider": link["provider"], "id": link["id"], "username": link["username"]})
     ids.discard("")
     order = {"discord": 0, "twitch": 1, "patreon": 2}
     linked.sort(key=lambda a: order.get(a["provider"], 9))
