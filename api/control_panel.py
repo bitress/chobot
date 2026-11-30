@@ -3101,111 +3101,176 @@ def get_action_history():
         conn.close()
 
 
+def _is_discord_snowflake(value: Any) -> bool:
+    """Discord IDs are 17-20 digit snowflakes; Twitch / Patreon IDs are shorter numbers."""
+    v = str(value or "").strip()
+    return v.isdigit() and 17 <= len(v) <= 20
+
+
+def _inspect_identity(user_id: str) -> dict:
+    """Every ID behind what a mod typed (Discord, Twitch or Patreon ID, or a website account ID):
+    the website account, its Discord ID (only a real Discord link or snowflake), and all aliases."""
+    from utils.unified_auth import resolve_all_user_ids
+    from utils.website_identity import load_website_account
+
+    ids: set[str] = {user_id}
+    ids.update(str(i) for i in resolve_all_user_ids(user_id) if i)
+    account = load_website_account(user_id)
+    linked: list[dict] = []
+    if account:
+        unified = str(account.get("user_id") or "")
+        if unified:
+            ids.add(unified)
+            ids.update(str(i) for i in resolve_all_user_ids(unified) if i)
+        for provider, acc in (account.get("connected_accounts") or {}).items():
+            if isinstance(acc, dict) and acc.get("id"):
+                ids.add(str(acc["id"]))
+                linked.append({"provider": provider, "id": str(acc["id"]), "username": acc.get("username") or None})
+    discord_link = next((a["id"] for a in linked if a["provider"] == "discord"), None)
+    discord_id = (
+        discord_link
+        or (str(account.get("discord_id")) if account and _is_discord_snowflake(account.get("discord_id")) else None)
+        or (user_id if _is_discord_snowflake(user_id) else None)
+    )
+    if discord_id:
+        ids.add(discord_id)
+    ids.discard("")
+    order = {"discord": 0, "twitch": 1, "patreon": 2}
+    linked.sort(key=lambda a: order.get(a["provider"], 9))
+    return {"ids": sorted(ids), "account": account, "discord_id": discord_id, "linked": linked}
+
+
 @control_panel_bp.route("/user-inspect", methods=["GET"])
 @require_mod_auth
 def user_inspect():
-    """Deep inspect a user profile by user_id or character IGN."""
+    """Deep inspect a user by a Discord / Twitch / Patreon / website account ID, or by character IGN.
+
+    Any linked ID resolves to the same person: warnings, flights, characters and restrictions
+    are gathered across all of their linked accounts.
+    """
     user_id = request.args.get("user_id", "").strip()
     ign = request.args.get("ign", "").strip()
 
     if not user_id and not ign:
         return jsonify({"error": "user_id or ign query parameter is required"}), 400
 
+    identity = _inspect_identity(user_id) if user_id else {"ids": [], "account": None, "discord_id": None, "linked": []}
+    ids: list[str] = identity["ids"]
+    discord_id: str | None = identity["discord_id"]
+    account = identity["account"]
+    # IDs a website-side warning / flight verdict can carry (everything but numeric Discord IDs)
+    web_ids = [i for i in ids if not _is_discord_snowflake(i)]
+
     conn = connect_db()
     try:
-        # 1. Saved characters (supporting all linked aliases)
+        # 1. Saved characters (across every linked ID)
         chars = []
-        if user_id:
-            from utils.unified_auth import resolve_all_user_ids
-            cand_uids = resolve_all_user_ids(user_id)
-            if not cand_uids:
-                cand_uids = [str(user_id)]
-            placeholders = ",".join("?" for _ in cand_uids)
+        if ids:
+            ph = ",".join("?" for _ in ids)
             cur = conn.execute(
                 f"""
-                SELECT id, ign, island_name, icon, is_default, created_at 
-                FROM user_saved_characters 
-                WHERE user_id IN ({placeholders})
+                SELECT id, ign, island_name, icon, is_default, created_at
+                FROM user_saved_characters
+                WHERE user_id IN ({ph})
                 ORDER BY is_default DESC, created_at DESC
                 """,
-                cand_uids,
+                ids,
             )
-            for r in cur.fetchall():
-                chars.append({
-                    "id": r[0],
-                    "ign": r[1],
-                    "island_name": r[2],
-                    "icon": r[3],
-                    "is_default": bool(r[4]),
-                    "created_at": r[5],
-                })
-        elif ign:
+        else:
             cur = conn.execute(
                 """
-                SELECT id, ign, island_name, icon, is_default, created_at 
-                FROM user_saved_characters 
+                SELECT id, ign, island_name, icon, is_default, created_at
+                FROM user_saved_characters
                 WHERE LOWER(ign) = LOWER(?)
                 ORDER BY is_default DESC, created_at DESC
                 """,
                 (ign,),
             )
-            for r in cur.fetchall():
-                chars.append({
-                    "id": r[0],
-                    "ign": r[1],
-                    "island_name": r[2],
-                    "icon": r[3],
-                    "is_default": bool(r[4]),
-                    "created_at": r[5],
-                })
+        seen_chars: set[tuple[str, str]] = set()
+        for r in cur.fetchall():
+            key = (str(r[1] or "").lower(), str(r[2] or "").lower())
+            if key in seen_chars:
+                continue
+            seen_chars.add(key)
+            chars.append({
+                "id": r[0],
+                "ign": r[1],
+                "island_name": r[2],
+                "icon": r[3],
+                "is_default": bool(r[4]),
+                "created_at": r[5],
+            })
 
-        # 2. Warnings history
-        numeric_uid = int(user_id) if str(user_id).isdigit() else 0
-        # Website accounts outside Discord: warnings carry web_user_id, flights carry the
-        # account in their verdict (island_visits.user_id is a numeric Discord ID).
-        web_uid = user_id if user_id and not numeric_uid else ""
-        cur = conn.execute(
-            """
-            SELECT w.id, w.reason, w.mod_id, w.timestamp, w.action_type, w.mod_name
-            FROM warnings w
-            LEFT JOIN island_visits iv ON w.visit_id = iv.id
-            WHERE (w.user_id = ? AND ? > 0) OR (? <> '' AND w.web_user_id = ?) OR (? <> '' AND LOWER(iv.ign) = LOWER(?))
-            ORDER BY w.id DESC LIMIT 20
-            """,
-            (numeric_uid, numeric_uid, web_uid, web_uid, ign, ign),
-        )
-        warnings_list = [
-            {"id": r[0], "reason": r[1], "mod_id": r[2], "timestamp": r[3], "action_type": r[4], "mod_name": r[5]}
-            for r in cur.fetchall()
-        ]
-
-        # 3. Recent flights
-        cur = conn.execute(
-            """
-            SELECT id, ign, origin_island, destination, review_status, timestamp
-            FROM island_visits
-            WHERE ((? > 0 AND user_id = ?) OR (? <> '' AND logger_detail LIKE ?) OR LOWER(ign) = LOWER(?))
-            ORDER BY id DESC LIMIT 15
-            """,
-            (numeric_uid, numeric_uid, web_uid, f'%"id": "{web_uid}"%', ign or ""),
-        )
-        recent_flights = [
-            {"id": r[0], "ign": r[1], "origin_island": r[2], "destination": r[3], "review_status": r[4], "timestamp": r[5]}
-            for r in cur.fetchall()
-        ]
-
-        # 4. Active restrictions
-        active_restriction = check_user_active_restriction(user_id)
-
-        # 5. Live Discord membership (what the flight logger checks via member roles)
-        discord_member = None
+        # 2. Warnings: Discord rows carry the numeric Discord ID, website rows web_user_id
+        numeric_uid = int(discord_id) if discord_id else 0
+        conds, params = [], []
         if numeric_uid:
+            conds.append("w.user_id = ?")
+            params.append(numeric_uid)
+        if web_ids:
+            conds.append(f"w.web_user_id IN ({','.join('?' for _ in web_ids)})")
+            params.extend(web_ids)
+        if ign:
+            conds.append("LOWER(iv.ign) = LOWER(?)")
+            params.append(ign)
+        warnings_list = []
+        if conds:
+            cur = conn.execute(
+                f"""
+                SELECT w.id, w.reason, w.mod_id, w.timestamp, w.action_type, w.mod_name
+                FROM warnings w
+                LEFT JOIN island_visits iv ON w.visit_id = iv.id
+                WHERE {' OR '.join(conds)}
+                ORDER BY w.id DESC LIMIT 20
+                """,
+                params,
+            )
+            warnings_list = [
+                {"id": r[0], "reason": r[1], "mod_id": r[2], "timestamp": r[3], "action_type": r[4], "mod_name": r[5]}
+                for r in cur.fetchall()
+            ]
+
+        # 3. Recent flights: island_visits.user_id is the Discord ID; website travelers are
+        # stored in the verdict's member id (the unified account ID)
+        conds, params = [], []
+        if numeric_uid:
+            conds.append("user_id = ?")
+            params.append(numeric_uid)
+        for wid in web_ids:
+            if wid.startswith(("u_", "cp_usr_")):
+                conds.append("logger_detail LIKE ?")
+                params.append(f'%"id": "{wid}"%')
+        if ign:
+            conds.append("LOWER(ign) = LOWER(?)")
+            params.append(ign)
+        recent_flights = []
+        if conds:
+            cur = conn.execute(
+                f"""
+                SELECT id, ign, origin_island, destination, review_status, timestamp
+                FROM island_visits
+                WHERE {' OR '.join(conds)}
+                ORDER BY id DESC LIMIT 15
+                """,
+                params,
+            )
+            recent_flights = [
+                {"id": r[0], "ign": r[1], "origin_island": r[2], "destination": r[3], "review_status": r[4], "timestamp": r[5]}
+                for r in cur.fetchall()
+            ]
+
+        # 4. Active restrictions (any linked ID)
+        active_restriction = check_user_active_restriction(user_id, discord_id) if user_id else None
+
+        # 5. Live Discord membership, only for a real Discord ID (what the flight logger checks)
+        discord_member = None
+        if discord_id:
             from utils.discord_membership import (
                 DiscordNotGuildMember,
                 fetch_guild_member_snapshot,
             )
             try:
-                snap = fetch_guild_member_snapshot(str(numeric_uid))
+                snap = fetch_guild_member_snapshot(discord_id)
                 discord_member = {
                     "in_guild": True,
                     "display_name": snap.get("username"),
@@ -3217,24 +3282,25 @@ def user_inspect():
             except DiscordNotGuildMember:
                 discord_member = {"in_guild": False}
             except Exception as exc:
-                logger.debug("[ControlPanel] Discord lookup failed for %s: %s", numeric_uid, exc)
+                logger.debug("[ControlPanel] Discord lookup failed for %s: %s", discord_id, exc)
 
-        # 6. Website account for members outside Discord (what the logger checks instead of roles)
+        # 6. The website account and every login linked to it
         website_account = None
-        if web_uid:
-            from utils.website_identity import account_tiers, is_website_only, load_website_account, sign_in_providers
-            account = load_website_account(web_uid)
-            if account:
-                website_account = {
-                    "name": account_label(account),
-                    "providers": sign_in_providers(account),
-                    "tiers": account_tiers(account),
-                    "website_only": is_website_only(account),
-                }
+        if account:
+            from utils.website_identity import account_tiers, is_website_only, sign_in_providers
+            website_account = {
+                "user_id": str(account.get("user_id") or ""),
+                "name": account_label(account),
+                "providers": sign_in_providers(account),
+                "tiers": account_tiers(account),
+                "website_only": is_website_only(account),
+            }
 
         return jsonify({
             "user_id": user_id,
             "ign": ign,
+            "discord_id": discord_id,
+            "linked_accounts": identity["linked"],
             "characters": chars,
             "warnings": warnings_list,
             "recent_flights": recent_flights,
