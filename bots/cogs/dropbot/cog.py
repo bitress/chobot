@@ -681,15 +681,8 @@ class DropBotCog(commands.Cog, name="DropBot"):
         if " (" in clean_item and clean_item.endswith(")"):
             clean_item = clean_item.split(" (")[0].strip()
 
-        if quantity is None:
-            try:
-                catalog = ACNHCatalog.get_instance()
-                it_obj = catalog.get_item(clean_item)
-                quantity = min(int(it_obj.stack_size or 1), MAX_STACK) if it_obj else 1
-            except Exception:
-                quantity = 1
-
-        quantity = max(1, min(quantity, MAX_STACK))
+        # Each unit is one dropped item, and SysBot drops stackables as a full stack, so default to 1.
+        quantity = max(1, min(quantity or 1, MAX_STACK))
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         embed, _ = await _perform_drop(

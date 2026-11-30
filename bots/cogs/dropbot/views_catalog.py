@@ -322,7 +322,9 @@ class ItemDetailView(_OwnedView):
             lines.append(f"**Selected Color:** **{cur.body}**")
             if len(self.patterns) > 1:
                 lines.append(f"**Pattern:** **{cur.pattern or _NO_PATTERN_LABEL}**")
-        lines.append(f"**Quantity:** **×{self.qty}** (Stack size: {it.stack_size or 1})")
+        stack = it.stack_size or 1
+        each = f" — each drops a full stack of {stack}" if stack > 1 else ""
+        lines.append(f"**Quantity:** **×{self.qty}**{each}")
 
         hex_line = f"**Drop Hex:** `{self.drop_hex}`"
         if self.hex_override:
@@ -868,7 +870,8 @@ class CatalogSearchView(_OwnedView):
                 if key in self.cart or _cart_key(it) in self.cart:
                     bits.append("✅ In cart")
                 bits.append(str(it.category or "Item"))
-                bits.append(f"×{_default_qty(it)}")
+                if (it.stack_size or 1) > 1:
+                    bits.append(f"stack of {it.stack_size}")
                 n_colors = len(_item_variants(it))
                 if n_colors:
                     bits.append(f"🎨 {n_colors} colors")

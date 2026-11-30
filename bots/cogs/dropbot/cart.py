@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -154,7 +153,7 @@ def _cart_summary(cart: dict[str, _CartEntry]) -> tuple[str, list[str]]:
     if not cart:
         return "", []
     total = sum(e.qty for e in cart.values())
-    stacks = sum(math.ceil(e.qty / _stack_size(e.item)) for e in cart.values())
+    stacks = total   # every unit is its own dropped item (a full stack for stackables), so one slot each
     totals = f"📊 **{total}** item{'s' if total != 1 else ''} · ~**{stacks}** stack{'s' if stacks != 1 else ''}"
 
     warnings: list[str] = []
@@ -176,10 +175,9 @@ def _cart_summary(cart: dict[str, _CartEntry]) -> tuple[str, list[str]]:
 
 
 def _default_qty(it: CatalogItem) -> int:
-    try:
-        return max(1, min(int(it.stack_size or 1), MAX_STACK))
-    except (TypeError, ValueError):
-        return 1
+    """One drop. Each unit of quantity is a separate dropped item, and SysBot already drops a
+    stackable item as a full stack — defaulting to the stack size dropped e.g. 30 stacks of wood."""
+    return 1
 
 
 def _cart_key(it: CatalogItem) -> str:
