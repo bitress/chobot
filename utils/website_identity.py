@@ -126,11 +126,16 @@ def member_flight_flag(
     *,
     member: dict | None = None,
     flight_ts: int | None = None,
+    destination: str | None = None,
+    check_reveal: bool = False,
 ) -> tuple[str, dict] | None:
     """Flags that apply to any matched traveler (Discord member or website account), in order:
     - banned_identity: the IGN belongs to someone else's active ban;
     - restricted_member: they flew in during an active timeout or ban;
-    - island_unconfirmed: matched by a saved character's IGN only, the island differs.
+    - island_unconfirmed: matched by a saved character's IGN only, the island differs;
+    - dodo_not_revealed (check_reveal, for Discord members): their "IGN | Island" nickname
+      didn't match the flight (found by saved character or an earlier authorization) and
+      they didn't reveal this island's Dodo code themselves.
     None when none applies, so the usual subscription checks decide."""
     exclude = user_or_id
     try:
@@ -165,7 +170,28 @@ def member_flight_flag(
             "member": member,
             "found_via": found_via,
         }
+
+    if check_reveal and destination and found_via in NICKNAME_MISMATCH_SOURCES:
+        from utils.dodo_reveals import reveal_status
+        member_id = user_or_id.get("user_id") if isinstance(user_or_id, dict) else user_or_id
+        status = reveal_status(destination, flight_ts, member_id=member_id, ign=ign)
+        if status["checked"] and not status["by_traveler"]:
+            others = status["by_others"]
+            return "dodo_not_revealed", {
+                "reason": (
+                    f"{ign} from {origin} doesn't match their nickname and they didn't reveal "
+                    f"{destination}'s Dodo code"
+                    + (f"; revealed by {', '.join(o['name'] for o in others)}" if others else "")
+                ),
+                "member": member,
+                "found_via": found_via,
+                "dodo_reveal": status,
+            }
     return None
+
+
+# How a Discord member was matched when their "IGN | Island" nickname didn't match the flight
+NICKNAME_MISMATCH_SOURCES = ("saved_character", "recent_authorization")
 
 
 def website_traveler_account(user_id: Any) -> dict | None:

@@ -607,6 +607,8 @@ LOGGER_VERDICT_KIND = {
     "restricted_member": "flagged",
     # Saved character matched by IGN only: the flight's island isn't one they saved
     "island_unconfirmed": "flagged",
+    # Nickname didn't match and they didn't reveal the Dodo code themselves (utils/dodo_reveals.py)
+    "dodo_not_revealed": "flagged",
 }
 LOGGER_FLAG_VERDICTS = tuple(v for v, kind in LOGGER_VERDICT_KIND.items() if kind != "verified")
 
@@ -1362,6 +1364,7 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                     flagged = member_flight_flag(
                         user_id, flight["ign"], flight["origin_island"], detail.get("found_via"),
                         member=detail.get("member"), flight_ts=flight["timestamp"],
+                        destination=flight["destination"], check_reveal=True,
                     ) or _role_check_like_logger(user_id, flight["destination"])
                     if flagged:
                         verdict, extra = flagged

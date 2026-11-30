@@ -365,6 +365,7 @@ def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
             "island_unconfirmed": "Island Not Confirmed",
             "island_access_mismatch": "Island Access Mismatch",
             "identity_limit": "Too Many Identities",
+            "dodo_not_revealed": "Dodo Code Not Revealed",
         }.get(verdict, "Flagged Flight")
         heading, color = f"### {EMOJI_WARNING} {title}", COLOR_INVESTIGATION
         body = f"{detail.get('reason') or 'Flagged for review'}\nUse the buttons below to take action."
@@ -382,6 +383,18 @@ def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
             "value": "\n".join(_user_label(c.get("id"), c.get("name")) for c in detail["candidates"][:15]),
             "inline": False,
         })
+    # Who revealed the Dodo code: the traveler, someone whose name matches the IGN, or nobody
+    try:
+        from utils.dodo_reveals import reveal_line, reveal_status
+        member_id = (detail.get("member") or {}).get("id")
+        status = detail.get("dodo_reveal") or reveal_status(
+            visit["destination"], int(visit["timestamp"]), member_id=member_id, ign=visit["ign"],
+        )
+        line = reveal_line(status, traveler_known=bool(member_id))
+        if line:
+            fields.append({"name": "Dodo Code", "value": line[:1024], "inline": False})
+    except Exception as exc:
+        logger.debug("[FlightDiscord] Reveal line skipped for visit %s: %s", visit.get("id"), exc)
     fields += [
         {"name": "Detected", "value": f"<t:{int(visit['timestamp'])}:R>", "inline": True},
         {"name": "Status", "value": f"{EMOJI_INVESTIGATE} **PENDING REVIEW**", "inline": True},

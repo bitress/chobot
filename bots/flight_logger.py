@@ -792,6 +792,11 @@ def _flight_flag_headline(verdict: str, detail: dict, who: str, ign: str, island
             f"### {warn} Island Not Confirmed\n{who} by in-game name only: **{ign}** from **{island.title()}** "
             "isn't one of their saved characters. Check it's really them.\n"
         )
+    if verdict == "dodo_not_revealed":
+        return (
+            f"### {warn} Dodo Code Not Revealed\n{who}, but **{ign}** from **{island.title()}** doesn't match "
+            "their nickname and they didn't reveal the Dodo code themselves. Was it shared with them?\n"
+        )
     return f"### {warn} Flagged Flight\n{who}.\n{detail.get('reason') or ''}\n"
 
 
@@ -2745,6 +2750,7 @@ class FlightLoggerCog(commands.Cog):
                 alert_embed.add_field(name="Dodo Requested", value=dodo_req['channel'].mention, inline=True)
                 await self.note_dodo_request(visit_id, dodo_req)
 
+            await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
             alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
             await self.set_visit_alert(visit_id, alert_msg)
             
@@ -2864,6 +2870,7 @@ class FlightLoggerCog(commands.Cog):
                 await self.note_dodo_request(visit_id, dodo_req)
             alert_embed.set_image(url=Config.FOOTER_LINE)
             alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
+            await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
             alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
@@ -2972,6 +2979,7 @@ class FlightLoggerCog(commands.Cog):
                 await self.note_dodo_request(visit_id, dodo_req)
             alert_embed.set_image(url=Config.FOOTER_LINE)
             alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
+            await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
             alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
@@ -3017,6 +3025,25 @@ class FlightLoggerCog(commands.Cog):
 
             await xlog_channel.send(embed=xlog_embed, view=xlog_view)
 
+    async def _add_dodo_reveal_field(self, embed, destination, timestamp, ign, member_id=None,
+                                     visit_id=None, status=None) -> None:
+        """'Dodo Code' field: revealed by the traveler, by someone whose name matches the IGN, or
+        nobody (utils/dodo_reveals.py). Also saved on the visit for the dashboard."""
+        try:
+            from utils.dodo_reveals import reveal_line, reveal_status
+            ts = int(timestamp.timestamp()) if hasattr(timestamp, "timestamp") else int(timestamp or time.time())
+            if status is None:
+                status = await asyncio.to_thread(
+                    reveal_status, destination, ts, member_id=str(member_id) if member_id else None, ign=ign,
+                )
+            line = reveal_line(status, traveler_known=bool(member_id))
+            if line:
+                embed.add_field(name="Dodo Code", value=line[:1024], inline=False)
+            if visit_id and status.get("checked"):
+                await self.merge_visit_detail(visit_id, dodo_reveal=status)
+        except Exception as exc:
+            logger.debug(f"[FLIGHT] Dodo reveal field skipped for {ign}: {exc}")
+
     async def _trigger_member_flight_flag(self, ign, island, destination, member, visit_id, verdict, detail, message_url, timestamp):
         """Alert for the shared flight flags (utils/website_identity.member_flight_flag) on a
         Discord member: banned member's IGN, active timeout/ban, saved character by IGN only."""
@@ -3047,6 +3074,8 @@ class FlightLoggerCog(commands.Cog):
             alert_embed.add_field(name="Flight Log", value=f"[View]({message_url})", inline=True)
         alert_embed.set_image(url=Config.FOOTER_LINE)
         alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
+        await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id,
+                                          status=detail.get("dodo_reveal"))
         alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
         await self.set_visit_alert(visit_id, alert_msg)
 
@@ -3118,6 +3147,7 @@ class FlightLoggerCog(commands.Cog):
                 await self.note_dodo_request(visit_id, dodo_req)
             alert_embed.set_image(url=Config.FOOTER_LINE)
             alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
+            await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
             alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
@@ -3872,6 +3902,7 @@ class FlightLoggerCog(commands.Cog):
                     alert_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
                 alert_embed.set_image(url=Config.FOOTER_LINE)
                 alert_embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
+                await self._add_dodo_reveal_field(alert_embed, destination, now, ign, account.get("user_id"), visit_id)
                 alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
                 await self.set_visit_alert(visit_id, alert_msg)
 
@@ -3967,6 +3998,7 @@ class FlightLoggerCog(commands.Cog):
                 flagged = await asyncio.to_thread(
                     member_flight_flag, str(matched.id), ign, island, found_via,
                     member={"id": str(matched.id), "name": matched.display_name}, flight_ts=visit_ts,
+                    destination=destination, check_reveal=True,
                 )
             except Exception as exc:
                 logger.debug(f"[FLIGHT] Flight flag check failed for {ign}: {exc}")
@@ -4187,6 +4219,7 @@ class FlightLoggerCog(commands.Cog):
             # The access checks above run even without a verbose xlog channel; only the
             # verified-flight audit entry needs it.
             if xlog_channel:
+                await self._add_dodo_reveal_field(embed, destination, embed_timestamp, ign, member.id, visit_id)
                 await xlog_channel.send(embed=embed, view=flag_view)
         else:
             destination_link = self.get_island_channel_link(destination)
@@ -4436,6 +4469,7 @@ class FlightLoggerCog(commands.Cog):
                     guild      = self.bot.get_guild(Config.GUILD_ID)
                     guild_icon = guild.icon.url if guild and guild.icon else None
                     embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
+                    await self._add_dodo_reveal_field(embed, destination, alert_ts, ign, None, visit_id)
 
                     view = TravelerActionView(self.bot, ign, visit_id=visit_id)
                     sent_msg = await output_channel.send(embed=embed, view=view)
