@@ -33,7 +33,8 @@ from utils.acnh_catalog import ACNHCatalog
 from utils.nickname_format import is_valid_acnh_nickname, nickname_warning_for, NICKNAME_FORMAT_EXAMPLE
 from utils.chopaeng_ai import get_ai_answer, conversation_store, add_chat_message
 from utils.ops_status import create_sqlite_backup, get_maintenance_settings
-from utils.ota_update import UPDATE_ALLOWED_USER_IDS, find_git_executable, run_git_pull
+from utils.ota_update import UPDATE_ALLOWED_USER_IDS, find_git_executable
+from utils.ota_update import run_update as run_ota_update, venv_python as ota_venv_python
 from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
 from utils.sysbot_telemetry import get_cached_island_telemetry
 from bots.cogs.drop_bot_cog import DropBotCog
@@ -5502,41 +5503,88 @@ class DiscordCommandCog(commands.Cog):
     @commands.hybrid_command(name="update")
     @is_update_authorized()
     async def update(self, ctx):
-        """OTA update: pull latest code from git and restart the bot (authorized users only, works in DMs)"""
+        """OTA update: git pull, pip install requirements.txt into .venv, restart (authorized users only, works in DMs)"""
         logger.info("[DISCORD] /update requested by %s (%s) in %s", ctx.author, ctx.author.id, "DM" if ctx.guild is None else ctx.guild.name)
-        await ctx.reply("Fetching latest changes from git...")
+        loop = asyncio.get_running_loop()
+        py = ota_venv_python()
+        steps: dict[str, tuple[str, str]] = {
+            "Backup": ("⏳", "Backing up the database…"),
+            "Git pull": ("⏸️", "Waiting"),
+            "Requirements": ("⏸️", "Waiting"),
+        }
+
+        def build(title: str, color: discord.Color, footer: str | None = None) -> discord.Embed:
+            embed = discord.Embed(title=title, color=color)
+            for name, (icon, text) in steps.items():
+                embed.add_field(name=f"{icon} {name}", value=text[:1024] or "—", inline=False)
+            embed.set_footer(text=footer or f"Python: {'.venv' if py else 'system (no .venv found)'} · requested by {ctx.author}")
+            return embed
+
+        msg = await ctx.reply(embed=build("🔄 Updating ChoBot", discord.Color.blurple()))
+
+        async def show(title: str = "🔄 Updating ChoBot", color: discord.Color = discord.Color.blurple(), footer: str | None = None):
+            try:
+                await msg.edit(embed=build(title, color, footer))
+            except discord.HTTPException as exc:
+                logger.debug("[DISCORD] Could not edit /update status: %s", exc)
+
         try:
-            backup = create_sqlite_backup("pre_update")
-            if backup.get("ok"):
-                await ctx.reply(f"Database backup created: `{backup.get('file')}`")
+            backup = await loop.run_in_executor(None, create_sqlite_backup, "pre_update")
+            steps["Backup"] = ("✅", f"`{backup.get('file')}`") if backup.get("ok") else (
+                "➖", f"Skipped ({backup.get('backend') or 'non-SQLite'} database: back it up on the database host)")
         except Exception as exc:
             logger.warning("[DISCORD] Pre-update backup failed: %s", exc)
+            steps["Backup"] = ("⚠️", f"Failed: `{exc}`")
 
-        result = await asyncio.get_running_loop().run_in_executor(None, run_git_pull)
-        if result["returncode"] is None:
-            if "not found" in (result["error"] or ""):
-                await ctx.reply(
-                    "❌ **Git executable not found**: `git` is not installed or not in PATH on the server running ChoBot.\n"
-                    "Please install Git on the host (e.g. `sudo apt update && sudo apt install -y git` on Linux) to use `/update`."
-                )
-            else:
-                await ctx.reply(f"Git pull failed: `{result['error']}`")
+        def progress(stage: str) -> None:
+            if stage == "git pull":
+                steps["Git pull"] = ("⏳", "Pulling the latest code…")
+            elif stage == "pip install":
+                steps["Requirements"] = ("⏳", "`pip install -r requirements.txt` in .venv… (can take a few minutes)")
+            asyncio.run_coroutine_threadsafe(show(), loop)
+
+        result = await loop.run_in_executor(None, run_ota_update, progress)
+        pull, pip = result["pull"], result["pip"]
+
+        # Git pull
+        if pull["returncode"] is None and "not found" in (pull["error"] or ""):
+            steps["Git pull"] = ("❌", "`git` is not installed or not in PATH on the server running ChoBot. "
+                                       "Install Git on the host to use `/update`.")
+        elif not pull["ok"]:
+            steps["Git pull"] = ("❌", f"{pull['error']}\n```\n{pull['output'][:700]}\n```")
+        elif not pull["updated"]:
+            steps["Git pull"] = ("✅", "Already up to date.")
+        else:
+            commits = pull.get("commits") or []
+            lines = [f"`{c[:7]}` {c[8:][:80]}" for c in commits[:10]]
+            if len(commits) > 10:
+                lines.append(f"…and {len(commits) - 10} more")
+            steps["Git pull"] = ("✅", f"Pulled **{len(commits) or 'new'}** commit{'s' if len(commits) != 1 else ''}"
+                                       + (" (requirements.txt changed)" if pull.get("requirements_changed") else "")
+                                       + ("\n" + "\n".join(lines) if lines else f"\n```\n{pull['output'][:600]}\n```"))
+        if not pull["ok"]:
+            steps["Requirements"] = ("➖", "Skipped: git pull failed")
+            await show("❌ Update failed", discord.Color.red(), "Nothing was restarted.")
             return
 
-        await ctx.reply(f"```\n{result['output'][:GIT_OUTPUT_MAX_LENGTH]}\n```")
+        # Requirements
+        if pip is None or pip.get("skipped"):
+            steps["Requirements"] = ("➖", "No requirements.txt: skipped")
+        elif pip["ok"]:
+            installed = pip.get("installed") or []
+            steps["Requirements"] = ("✅", (f"Installed/upgraded **{len(installed)}**: " + ", ".join(f"`{p}`" for p in installed))[:1000]
+                                     if installed else "All requirements already satisfied.")
+        else:
+            steps["Requirements"] = ("⚠️", f"{pip['error']}. It will be retried when the bot restarts, before packages load "
+                                            f"(Windows can't replace a package that is in use).\n```\n{pip['output'][-600:]}\n```")
 
-        if not result["ok"]:
-            await ctx.reply(
-                f"Git pull failed (exit code {result['returncode']}). Not restarting."
-            )
+        if not result["restart_needed"]:
+            await show("✅ Already up to date", discord.Color.green(), "No restart needed.")
             return
 
-        if not result["updated"]:
-            await ctx.reply("Already up to date. No restart needed.")
-            return
-
-        await ctx.reply("Update pulled! Restarting bot now...")
-        logger.info("[DISCORD] OTA update pulled new code. Restarting process...")
+        await show("♻️ Update installed: restarting", discord.Color.gold(), "The bot will be back in a few seconds.")
+        logger.info("[DISCORD] OTA update installed (pulled=%s, pip changed=%s). Restarting process...",
+                    pull["updated"], bool(pip and pip.get("changed")))
 
         # Signal main() to call os.execv() from the main thread once the event
         # loop has fully shut down.  This prevents a race where the background

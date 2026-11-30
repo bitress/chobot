@@ -31,8 +31,47 @@ import logging
 import traceback
 import signal
 import contextlib
-import discord
+import subprocess
 from typing import Optional, Set
+
+
+def _install_pending_requirements() -> None:
+    """Finish a requirements install that /update couldn't complete while the bot was running
+    (Windows locks loaded .pyd files). Runs before any third-party package is imported, with
+    the .venv's Python, as if `.venv/Scripts/activate` had been run. One attempt per update."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    marker = os.path.join(root, ".pending_requirements")
+    requirements = os.path.join(root, "requirements.txt")
+    if not os.path.isfile(marker):
+        return
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+    if not os.path.isfile(requirements):
+        return
+    py = next((p for p in (os.path.join(root, ".venv", "Scripts", "python.exe"),
+                           os.path.join(root, ".venv", "bin", "python")) if os.path.isfile(p)), sys.executable)
+    env = {**os.environ}
+    if py != sys.executable or os.path.isdir(os.path.join(root, ".venv")):
+        env["VIRTUAL_ENV"] = os.path.join(root, ".venv")
+        env["PATH"] = os.path.dirname(py) + os.pathsep + env.get("PATH", "")
+        env.pop("PYTHONHOME", None)
+    print(f"[MAIN] Installing requirements.txt left pending by /update ({py})...", flush=True)
+    time.sleep(2)  # let the previous process finish exiting so its files are unlocked
+    try:
+        code = subprocess.call(
+            [py, "-m", "pip", "install", "-r", requirements, "--disable-pip-version-check", "--no-input"],
+            cwd=root, env=env, timeout=900,
+        )
+        print(f"[MAIN] Pending requirements install finished (exit code {code}).", flush=True)
+    except Exception as exc:
+        print(f"[MAIN] Pending requirements install failed: {exc}", flush=True)
+
+
+_install_pending_requirements()
+
+import discord  # noqa: E402
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -707,7 +746,10 @@ def main():
         # Release the PID lock so the exec'd process (which re-acquires it
         # immediately) doesn't see our own PID and try to kill itself.
         release_pid_lock()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        # Into the .venv's Python (what .venv/Scripts/activate would give), so packages
+        # /update just installed there are the ones loaded.
+        python = ota_update.restart_executable()
+        os.execv(python, [python] + sys.argv)
 
     # Clean shutdown (no restart) — remove the PID lock file.
     release_pid_lock()

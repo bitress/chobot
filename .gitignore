@@ -22,3 +22,4 @@ backups/
 tests/
 chobot.db-shm
 chobot.db-wal
+.pending_requirements

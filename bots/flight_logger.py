@@ -865,8 +865,8 @@ def _website_candidates_for_visit(visit_id: int, query: str | None = None) -> li
         out.append((member, why))
 
     if query:
-        for _label, uid in _search_website_accounts(query):
-            add(uid, "search result", require_traveler=False)
+        for label, uid in _search_website_accounts(query):
+            add(uid, label.split(" · ")[0] if label.startswith("IGN ") else "search result", require_traveler=False)
         return out
     try:
         with connect_db() as conn:
@@ -898,6 +898,252 @@ def _likely_website_traveler(candidates: list[tuple[dict, str]]) -> tuple[dict, 
     return revealers[0] if len(revealers) == 1 else None
 
 
+def _fetch_investigation(visit_id: int, mod_id: str, mod_name: str) -> dict:
+    """Everything the dashboard's Investigate panel shows for one flight. Blocking: run it in a thread.
+
+    The website check, timeline and member lookups come from the dashboard API (the same
+    endpoints the web panel calls), so Discord and the web never disagree."""
+    from utils.database import connect_db
+
+    out: dict = {"visit": None, "detail": {}, "investigation": None, "inspect": None,
+                 "ign_history": None, "user_id": "", "error": None}
+    try:
+        with connect_db() as conn:
+            row = conn.execute(
+                "SELECT ign, origin_island, destination, timestamp, logger_detail FROM island_visits WHERE id = ?",
+                (visit_id,),
+            ).fetchone()
+    except Exception as exc:
+        out["error"] = f"Couldn't read flight #{visit_id}: {exc}"
+        return out
+    if not row:
+        out["error"] = f"Flight #{visit_id} is not in the database."
+        return out
+    out["visit"] = {"ign": row[0] or "", "origin": row[1] or "", "destination": row[2] or "", "timestamp": int(row[3] or 0)}
+    try:
+        out["detail"] = json.loads(row[4]) if row[4] else {}
+    except (TypeError, ValueError):
+        out["detail"] = {}
+    if not getattr(Config, "DASHBOARD_SECRET", ""):
+        out["error"] = "The website check needs DASHBOARD_SECRET: open the dashboard for the full investigation."
+        return out
+
+    ok, inv = _dashboard_api("GET", f"/flight/{visit_id}/investigate", mod_id, mod_name)
+    if ok:
+        out["investigation"] = inv
+    else:
+        out["error"] = inv.get("error") or "The website check failed."
+    ign = out["visit"]["ign"]
+    member = (out["detail"].get("member") or {}) if isinstance(out["detail"], dict) else {}
+    primary = ((inv or {}).get("website_check") or {}).get("primary_candidate") or {} if ok else {}
+    user_id = str(member.get("id") or primary.get("user_id") or "")
+    out["user_id"] = user_id
+    params = {"user_id": user_id} if user_id else {"ign": ign}
+    ok, data = _dashboard_api("GET", "/user-inspect", mod_id, mod_name, params=params)
+    if ok:
+        out["inspect"] = data
+    if user_id and ign:
+        # The flight history is for the IGN, whoever flew under it
+        ok, data = _dashboard_api("GET", "/user-inspect", mod_id, mod_name, params={"ign": ign})
+        if ok:
+            out["ign_history"] = data
+    return out
+
+
+def _clip(text: str, limit: int = 1000) -> str:
+    """Fit an embed value, dropping whole lines first so markdown links are never cut in half."""
+    text = (text or "").strip() or "—"
+    if len(text) <= limit:
+        return text
+    lines, kept = text.split("\n"), []
+    for line in lines:
+        if len("\n".join([*kept, line])) > limit - 2:
+            break
+        kept.append(line)
+    if kept:
+        return "\n".join(kept) + "\n…"
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _mins(seconds: int | float) -> str:
+    m = max(1, round(abs(seconds) / 60))
+    return f"{m}m" if m < 60 else f"{m // 60}h{m % 60:02d}m"
+
+
+def _investigation_embed(visit_id: int, data: dict, claim_note: str | None = None) -> discord.Embed:
+    """The dashboard's Investigate panel as one Discord embed (kept under the 6000-char limit)."""
+    visit = data.get("visit") or {}
+    detail = data.get("detail") or {}
+    ign = visit.get("ign") or "?"
+    ts = int(visit.get("timestamp") or 0)
+    embed = discord.Embed(
+        title=f"Investigation · {ign}",
+        description=(
+            f"**{ign}** from **{visit.get('origin') or '?'}** → **{visit.get('destination') or '?'}**"
+            + (f" · <t:{ts}:f> (<t:{ts}:R>)" if ts else "")
+            + f"\nFlight #{visit_id}"
+            + (f"\n{claim_note}" if claim_note else "")
+        ),
+        color=COLOR_INVESTIGATION,
+    )
+
+    # Flight logger verdict
+    lines = [detail.get("reason") or "No verdict stored."]
+    if detail.get("subs") is not None:
+        lines.append(f"Subscriptions: {', '.join(detail.get('subs') or []) or 'none'}")
+    if detail.get("required_roles") is not None:
+        lines.append(f"Island needs: {', '.join(detail.get('required_roles') or []) or 'unknown'}")
+    if detail.get("identities") is not None:
+        lines.append(f"Identities in nickname: {detail.get('identities')} · allowed: {detail.get('allowed', '?')}")
+    for ev in (detail.get("identity_events") or [])[:3]:
+        if ev.get("type") == "nickname_change":
+            lines.append(f"Nickname `{ev.get('old') or '?'}` → `{ev.get('new') or '?'}` <t:{int(ev.get('at') or 0)}:R>")
+        elif ev.get("type") == "member_join":
+            lines.append(f"Joined the server <t:{int(ev.get('at') or 0)}:R>")
+    reveal = detail.get("dodo_reveal") or {}
+    if reveal.get("checked"):
+        if reveal.get("by_traveler"):
+            lines.append(f"Dodo code: revealed by them <t:{int(reveal['by_traveler'].get('created_at') or 0)}:t>")
+        elif reveal.get("by_others"):
+            names = ", ".join(o.get("name") or "?" for o in reveal["by_others"])
+            lines.append(f"Dodo code: {'not revealed by them; ' if detail.get('member') else ''}revealed by {names} (shared?)")
+        else:
+            lines.append("Dodo code: " + ("not revealed by them" if detail.get("member") else "no reveal matches this IGN"))
+    embed.add_field(name="Flight logger", value=_clip("\n".join(lines), 800), inline=False)
+
+    inv = data.get("investigation") or {}
+    website = inv.get("website_check") or {}
+    if inv:
+        c = website.get("primary_candidate")
+        if not c:
+            text = "No Dodo reveal or saved character matches this traveler."
+        else:
+            name = c.get("nickname") or c.get("username") or c.get("user_id") or "Unknown member"
+            char = c.get("matched_character") or c.get("active_character")
+            mark = lambda ok: "✅" if ok else "❌"  # noqa: E731
+            whose = ("active character" if char.get("is_default") else "saved character") if char else ""
+            text = f"**{name}**" + (f" (<@{c['user_id']}>)" if str(c.get("user_id") or "").isdigit() else "")
+            if char:
+                text += (f"\n{whose.capitalize()}: IGN `{char.get('ign') or '?'}` {mark(c.get('ign_match'))}"
+                         f" · island `{char.get('island_name') or '?'}` {mark(c.get('island_match'))}"
+                         f"\nArrived as: IGN `{ign}` · island `{visit.get('origin') or '?'}`")
+            else:
+                text += "\nNo saved character"
+            if c.get("revealed_at"):
+                diff = ts - int(c["revealed_at"])
+                text += f"\n{website.get('match_score', '?')}% match · Dodo revealed {_mins(diff)} {'before' if diff >= 0 else 'after'} arrival"
+            else:
+                text += f"\n{website.get('match_score', '?')}% match · No Dodo reveal logged"
+            if c.get("message_url"):
+                text += f" · [reveal]({c['message_url']})"
+        if website.get("is_flagged") and website.get("flag_message"):
+            text += f"\n⚠️ {website['flag_message']}"
+        embed.add_field(name="Website check (Dodo reveal + saved character)", value=_clip(text, 800), inline=False)
+
+        reveals = website.get("reveals")
+        if reveals is not None:
+            rlines = []
+            for r in reveals[:7]:
+                secs = r.get("seconds_before_arrival")
+                when = f"{_mins(secs)} {'before' if secs >= 0 else 'after'}" if secs is not None else "?"
+                who = f"[{r.get('name') or '?'}]({r['message_url']})" if r.get("message_url") else (r.get("name") or "?")
+                bits = [f"`{when}` **{who}**" + (f" · {r['source']}" if r.get("source") else "")]
+                if r.get("name_matches"):
+                    bits.append("name ≈ IGN")
+                chars = r.get("characters") or []
+                if chars:
+                    bits.append(", ".join(f"{ch.get('ign')}{' ✅' if ch.get('matches') else ''}" for ch in chars[:3]))
+                if r.get("strikes"):
+                    bits.append(f"{r['strikes']} strike{'s' if r['strikes'] != 1 else ''}")
+                if r.get("restriction"):
+                    bits.append(f"**{r['restriction'].get('action_type')}**")
+                rlines.append(" · ".join(bits))
+            if len(reveals) > 7:
+                rlines.append(f"…and {len(reveals) - 7} more on the dashboard")
+            embed.add_field(
+                name=f"Who revealed the {visit.get('destination') or ''} Dodo ({len(reveals)}) · 40 min before → 5 min after",
+                value=_clip("\n".join(rlines) or "Nobody revealed it in that window.", 900),
+                inline=False,
+            )
+
+        timeline = inv.get("timeline") or []
+        if timeline:
+            tlines = [
+                f"<t:{int(e.get('at') or 0)}:t> `{e.get('source')}` **{e.get('action')}**"
+                + (f" by {e['actor']}" if e.get("actor") else "")
+                + (f" — {_clip(e['text'], 120)}" if e.get("text") else "")
+                for e in timeline[-8:]
+            ]
+            if len(timeline) > 8:
+                tlines.insert(0, f"…{len(timeline) - 8} earlier")
+            embed.add_field(name="Timeline", value=_clip("\n".join(tlines), 900), inline=False)
+
+    d = data.get("inspect")
+    if d:
+        uid = data.get("user_id") or ""
+        mlines = []
+        if uid:
+            mlines.append(f"<@{uid}> (`{uid}`)" if uid.isdigit() else f"Website account `{uid}`")
+        dm = d.get("discord_member")
+        if dm:
+            if dm.get("in_guild"):
+                mlines.append(f"In server · Island Access: {'✅' if dm.get('has_island_access') else '❌'}"
+                              + (f" · joined <t:{int(dm['joined_at'])}:R>" if str(dm.get("joined_at") or "").isdigit() else ""))
+            else:
+                mlines.append("Not in the server")
+        wa = d.get("website_account")
+        if wa:
+            mlines.append(f"🌐 {wa.get('name') or '?'} · {' / '.join(p.title() for p in wa.get('providers') or []) or 'website'}"
+                          + (f" · {', '.join(wa.get('tiers') or [])}" if wa.get("tiers") else ""))
+        chars = d.get("characters") or []
+        if chars:
+            mlines.append("Characters: " + ", ".join(
+                f"{c.get('ign')} ({c.get('island_name') or '?'}){' ★' if c.get('is_default') else ''}" for c in chars[:5]))
+        r = d.get("active_restriction")
+        if r:
+            ends = f" until <t:{int(r['expires_at'])}:f>" if r.get("expires_at") else " (permanent)"
+            mlines.append(f"🚫 **{r.get('action_type')}**{ends}: {_clip(r.get('reason') or '', 120)}")
+        warnings = d.get("warnings") or []
+        mlines.append(f"**{len(warnings)}{'+' if len(warnings) >= 20 else ''}** record{'s' if len(warnings) != 1 else ''}")
+        for w in warnings[:5]:
+            mlines.append(f"• <t:{int(w.get('timestamp') or 0)}:d> **{w.get('action_type')}**"
+                          + (f" by {w['mod_name']}" if w.get("mod_name") else "")
+                          + f" — {_clip(w.get('reason') or '', 90)}")
+        embed.add_field(name="Member", value=_clip("\n".join(mlines), 900), inline=False)
+
+    history = (data.get("ign_history") or d or {}).get("recent_flights") or []
+    if history:
+        hlines = [
+            f"<t:{int(f.get('timestamp') or 0)}:d> {f.get('origin_island') or '?'} → **{f.get('destination') or '?'}**"
+            f" · {f.get('review_status') or '?'}" + (" ← this flight" if f.get("id") == visit_id else "")
+            for f in history[:6]
+        ]
+        embed.add_field(name=f"Flight history · {ign}", value=_clip("\n".join(hlines), 700), inline=False)
+
+    if data.get("error"):
+        embed.add_field(name="⚠️ Incomplete", value=_clip(data["error"], 300), inline=False)
+    embed.set_footer(text="Only you can see this · same data as the dashboard's Investigate panel")
+    return embed
+
+
+class InvestigationReportView(View):
+    """Refresh / open-in-dashboard buttons under an ephemeral investigation report."""
+
+    def __init__(self, visit_id: int, claim_note: str | None = None):
+        super().__init__(timeout=900)
+        self.visit_id = visit_id
+        self.claim_note = claim_note
+        self.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL,
+                                        style=discord.ButtonStyle.link, row=0))
+
+    @button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=0)
+    async def refresh(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await interaction.response.defer()
+        data = await asyncio.to_thread(_fetch_investigation, self.visit_id, str(interaction.user.id),
+                                       interaction.user.display_name)
+        await interaction.edit_original_response(embed=_investigation_embed(self.visit_id, data, self.claim_note), view=self)
+
+
 def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str]]:
     """(label, account id) of Patreon / Twitch accounts matching a name or ID, for autocomplete."""
     from utils.database import connect_db
@@ -919,6 +1165,106 @@ def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str
     for uid, name, provider in rows:
         label = f"{name or uid} · {str(provider).title()} ({uid})"
         out.append((label[:100], str(uid)[:100]))
+    # Also the in-game names / islands on their passports: mods usually know the IGN, not the login
+    seen = {uid for _label, uid in out}
+    for uid, ign, island in _website_character_rows(f"%{q}%", limit) if q else []:
+        if len(out) >= limit or uid in seen:
+            continue
+        seen.add(uid)
+        out.append((f"IGN {ign} ({island or '?'}) · {uid}"[:100], uid[:100]))
+    return out
+
+
+# Saved characters on accounts with a Patreon / Twitch login (the accounts the website acts on)
+_WEBSITE_CHARACTERS_SQL = (
+    "SELECT user_id, ign, island_name FROM user_saved_characters WHERE "
+    "(user_id IN (SELECT unified_user_id FROM user_provider_links WHERE provider IN ('patreon', 'twitch')) "
+    "OR user_id IN (SELECT provider_user_id FROM user_provider_links WHERE provider IN ('patreon', 'twitch')))"
+)
+
+
+def _website_character_rows(like: str | None = None, limit: int = 2000) -> list[tuple[str, str, str]]:
+    """(account id, ign, island) of saved characters on Patreon / Twitch accounts, optionally
+    where the IGN or island matches a LIKE pattern. Blocking."""
+    from utils.database import connect_db
+
+    sql, params = _WEBSITE_CHARACTERS_SQL, []
+    if like:
+        sql += " AND (LOWER(ign) LIKE ? OR LOWER(island_name) LIKE ?)"
+        params += [like, like]
+    try:
+        with connect_db() as conn:
+            rows = conn.execute(f"{sql} LIMIT ?", (*params, limit)).fetchall()
+    except Exception as exc:
+        logger.debug(f"[FLIGHT] Website character lookup failed: {exc}")
+        return []
+    return [(str(r[0]), r[1] or "", r[2] or "") for r in rows if r[0]]
+
+
+def _website_suggestions(visit_id: int, exclude: set[str] | None = None, limit: int = 25) -> list[tuple[dict, str]]:
+    """Website accounts worth suggesting for an unknown traveler, best first: a saved character
+    close to the flight's IGN or from its island, someone who revealed another island's code
+    around the arrival, or a login name close to the IGN. Blocking: run it in a thread."""
+    from rapidfuzz import fuzz
+    from utils.database import connect_db
+    from utils.unified_auth import PAID_PROVIDERS
+    from utils.website_identity import is_website_only, load_website_account, website_member
+
+    try:
+        with connect_db() as conn:
+            visit = conn.execute(
+                "SELECT ign, origin_island, destination, timestamp FROM island_visits WHERE id = ?", (visit_id,),
+            ).fetchone()
+            if not visit:
+                return []
+            ign, origin, destination, ts = visit[0] or "", visit[1] or "", visit[2] or "", int(visit[3] or 0)
+            other_reveals = conn.execute(
+                "SELECT user_id, island_clean, created_at FROM dodo_reveal_messages "
+                "WHERE created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 100",
+                (ts - 7200, ts + 120),
+            ).fetchall()
+            logins = conn.execute(
+                "SELECT unified_user_id, username FROM user_provider_links WHERE provider IN ('patreon', 'twitch')"
+            ).fetchall()
+    except Exception as exc:
+        logger.debug(f"[FLIGHT] Website suggestions for visit #{visit_id} failed: {exc}")
+        return []
+
+    ign_c, origin_c, dest_c = clean_text(ign).lower(), clean_text(origin).lower(), clean_text(destination).lower()
+    scored: list[tuple[float, str, str]] = []  # (score, account id, why)
+    for uid, c_ign, c_island in _website_character_rows():
+        ign_score = fuzz.ratio(ign_c, clean_text(c_ign).lower()) if ign_c else 0
+        same_island = bool(origin_c) and clean_text(c_island).lower() == origin_c
+        if ign_score >= 70 or same_island:
+            why = f"character {c_ign} ({c_island or '?'})"
+            why += f" · IGN {round(ign_score)}% like {ign}" if ign_score >= 70 else f" · same island as {origin}"
+            scored.append((ign_score + (60 if same_island else 0), uid, why))
+    for uid, island, created_at in other_reveals:
+        if uid and clean_text(island or "").lower() != dest_c:
+            mins = abs(ts - int(created_at or ts)) // 60
+            scored.append((55, str(uid), f"revealed {island}'s code {mins} min {'before' if ts >= int(created_at or ts) else 'after'}"))
+    for uid, username in logins:
+        score = fuzz.partial_ratio(ign_c, clean_text(username or "").lower()) if ign_c and username else 0
+        if score >= 80:
+            scored.append((score - 20, str(uid), f"login {username} ≈ {ign}"))
+
+    out: list[tuple[dict, str]] = []
+    seen = set(exclude or ())
+    for _score, uid, why in sorted(scored, key=lambda s: -s[0]):
+        if len(out) >= limit:
+            break
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        account = load_website_account(uid)
+        linked = {str(p).lower() for p in (account or {}).get("connected_providers") or []}
+        if not account or not (is_website_only(account) or linked & set(PAID_PROVIDERS)):
+            continue
+        member = website_member(account)
+        if member["id"] in seen and member["id"] != uid:
+            continue
+        seen.add(member["id"])
+        out.append((member, why))
     return out
 
 
@@ -984,14 +1330,52 @@ class WebsiteAccountSelect(discord.ui.Select):
 
 
 class WebsiteAccountSearchModal(discord.ui.Modal, title="Find a website account"):
-    query = discord.ui.TextInput(label="Name or account ID", placeholder="e.g. junk, or u_patreon_123",
-                                 min_length=2, max_length=60)
+    """Pick a suggested account (from the database) or search by name, account ID, IGN or island."""
 
-    def __init__(self, picker: "WebsiteTargetPickView"):
+    def __init__(self, picker: "WebsiteTargetPickView", suggestions: list[tuple[dict, str]] | None = None):
         super().__init__()
         self.picker = picker
+        self.suggestions = suggestions or []
+        self.suggestion: discord.ui.Select | None = None
+        if self.suggestions:
+            self.suggestion = discord.ui.Select(
+                placeholder="Pick a suggested account…",
+                required=False,
+                options=[
+                    discord.SelectOption(
+                        label=(m.get("name") or m["id"])[:100],
+                        value=m["id"][:100],
+                        description=f"{' / '.join(p.title() for p in m.get('providers') or []) or 'Website'} · {why}"[:100],
+                        emoji="🌐",
+                    )
+                    for m, why in self.suggestions[:25]
+                ],
+            )
+            self.add_item(discord.ui.Label(
+                text="Suggestions",
+                description="Similar IGN, same island, or revealed a code around the arrival",
+                component=self.suggestion,
+            ))
+        self.query = discord.ui.TextInput(
+            placeholder="e.g. junk, u_patreon_123, or an IGN / island", max_length=60,
+            required=not self.suggestions,
+        )
+        self.add_item(discord.ui.Label(
+            text="Or search" if self.suggestions else "Search",
+            description="Login name, account ID, or a saved character's IGN / island",
+            component=self.query,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
+        picked = self.suggestion.values[0] if self.suggestion and self.suggestion.values else None
+        if picked:
+            member = next((m for m, _ in self.suggestions if m["id"] == picked), None)
+            if member:
+                return await self.picker.open_builder(interaction, member)
+        if len(str(self.query.value or "").strip()) < 2:
+            return await interaction.response.send_message(
+                "Pick a suggestion or type at least 2 characters to search.", ephemeral=True,
+            )
         found = await asyncio.to_thread(_website_candidates_for_visit, self.picker.visit_id, str(self.query.value))
         if not found:
             return await interaction.response.send_message(
@@ -1014,6 +1398,13 @@ class WebsiteTargetPickView(discord.ui.View):
         self.log_message = log_message
         self.visit_id = visit_id
         self.candidates = candidates
+        # Look the search modal's suggestions up now: a modal has to open within 3 seconds
+        listed = {m["id"] for m, _ in candidates}
+        try:
+            self._suggestions = asyncio.get_running_loop().create_task(
+                asyncio.to_thread(_website_suggestions, visit_id, listed))
+        except RuntimeError:
+            self._suggestions = None
         self.rebuild()
 
     def prompt(self) -> str:
@@ -1036,7 +1427,16 @@ class WebsiteTargetPickView(discord.ui.View):
         self.add_item(discord_btn)
 
     async def _search(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(WebsiteAccountSearchModal(self))
+        # A modal must be sent within 3s: wait briefly for the lookup started with the picker
+        suggestions: list[tuple[dict, str]] = []
+        if self._suggestions is not None:
+            try:
+                suggestions = await asyncio.wait_for(asyncio.shield(self._suggestions), timeout=2.0)
+            except Exception as exc:
+                logger.debug(f"[FLIGHT] Suggestions for visit #{self.visit_id} skipped: {exc}")
+        listed = {m["id"] for m, _ in self.candidates}  # a search may have replaced the list
+        suggestions = [(m, why) for m, why in suggestions if m["id"] not in listed]
+        await interaction.response.send_modal(WebsiteAccountSearchModal(self, suggestions))
 
     async def _discord_member(self, interaction: discord.Interaction):
         view = PunishmentBuilderView(self.action_type, self.original_view, log_message=self.log_message)
@@ -1613,13 +2013,19 @@ class TravelerActionView(discord.ui.View):
         except (discord.NotFound, discord.HTTPException):
             return  # Stale or already-acknowledged interaction, silently ignore
 
-        ign = self.ign or self._get_ign_from_embed(interaction.message.embeds[0])
         mod = interaction.user
         timestamp = int(discord.utils.utcnow().timestamp())
 
         try:
             message_to_edit = interaction.message
             embed = message_to_edit.embeds[0]
+            visit_id = self.visit_id or self._get_visit_id_from_embed(embed)
+
+            # Already claimed: anyone may still open the report, but the claim stays with the first mod
+            claimed = next((f.value for f in embed.fields if f.name.endswith("Investigating")), None)
+            if claimed:
+                await self._send_investigation_report(interaction, visit_id, f"🔍 Already claimed: {claimed}")
+                return
 
             # Update color to amber/yellow
             embed.color = COLOR_INVESTIGATION
@@ -1645,22 +2051,33 @@ class TravelerActionView(discord.ui.View):
                 inline=False
             )
 
-            # Disable only the Investigate button
-            button.disabled = True
-
-            await message_to_edit.edit(embed=embed, view=self)
+            # The button stays enabled so other mods can open the report too
+            await message_to_edit.edit(embed=embed)
             # Mirror the claim so the web radar shows who is looking into this
-            visit_id = self.visit_id or self._get_visit_id_from_embed(embed)
             cog = self.bot.get_cog("FlightLoggerCog") if self.bot else None
             if cog and visit_id:
                 try:
                     await cog.set_visit_investigating(visit_id, f"{mod.display_name} (Discord)")
                 except Exception as exc:
                     logger.warning(f"[FLIGHT] Could not record investigation for visit #{visit_id}: {exc}")
-            await interaction.followup.send("<:Cho_Investigate:1474310726381338666> Marked as under investigation.", ephemeral=True)
+            await self._send_investigation_report(
+                interaction, visit_id, "<:Cho_Investigate:1474310726381338666> Marked as under investigation by you.")
         except Exception as e:
             logger.error(f"Error marking as under investigation: {e}", exc_info=True)
             await interaction.followup.send(f"Error: {e}", ephemeral=True)
+
+    async def _send_investigation_report(self, interaction: discord.Interaction, visit_id: int | None, note: str) -> None:
+        """Ephemeral version of the dashboard's Investigate panel for this flight."""
+        if not visit_id:
+            await interaction.followup.send(f"{note}\nThis alert has no flight ID, so there is nothing to look up.", ephemeral=True)
+            return
+        data = await asyncio.to_thread(_fetch_investigation, int(visit_id), str(interaction.user.id),
+                                       interaction.user.display_name)
+        await interaction.followup.send(
+            embed=_investigation_embed(int(visit_id), data, note),
+            view=InvestigationReportView(int(visit_id), note),
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="Admit", style=discord.ButtonStyle.success, emoji="<:Cho_Check:1456715827213504593>", custom_id="fl_admit", row=0)
     async def confirm_action(self, interaction: discord.Interaction, button: discord.ui.Button):

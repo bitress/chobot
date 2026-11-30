@@ -3150,16 +3150,21 @@ def api_ota_update():
     except Exception as exc:
         logger.warning("Pre-update backup failed: %s", exc)
 
-    result = ota_update.run_git_pull()
-    restarting = bool(result["updated"] and want_restart and ota_update.request_restart(delay_seconds=1.5))
+    update = ota_update.run_update()
+    result, pip = update["pull"], update["pip"] or {}
+    restarting = bool(update["restart_needed"] and want_restart and ota_update.request_restart(delay_seconds=1.5))
 
     _record_audit_event(
         "ota_update",
-        "git pull",
+        "git pull + pip install",
         {"ok": result["ok"], "updated": result["updated"], "restarting": restarting,
-         "returncode": result["returncode"], "output": result["output"][:2000]},
+         "returncode": result["returncode"], "output": result["output"][:2000],
+         "commits": (result.get("commits") or [])[:50],
+         "pip_ok": pip.get("ok"), "pip_installed": pip.get("installed") or [],
+         "pip_pending": update["pip_pending"]},
     )
-    logger.info("[OTA] Website update: ok=%s updated=%s restarting=%s", result["ok"], result["updated"], restarting)
+    logger.info("[OTA] Website update: ok=%s updated=%s pip_installed=%d restarting=%s",
+                result["ok"], result["updated"], len(pip.get("installed") or []), restarting)
 
     if result["returncode"] is None and result["error"] == "Another update is already running.":
         status = 409
@@ -3173,11 +3178,20 @@ def api_ota_update():
         "restarting": restarting,
         "output": result["output"],
         "error": result["error"],
+        "commits": result.get("commits") or [],
+        "requirements": {
+            "ok": pip.get("ok"),
+            "skipped": pip.get("skipped"),
+            "installed": pip.get("installed") or [],
+            "output": pip.get("output") or "",
+            "error": pip.get("error"),
+            "retry_on_restart": update["pip_pending"],
+        } if pip else None,
         "backup": (backup or {}).get("file") if (backup or {}).get("ok") else None,
         "message": (
             result["error"] if not result["ok"]
-            else "Update pulled. Restarting now." if restarting
-            else "Update pulled. Restart skipped." if result["updated"]
+            else "Update installed. Restarting now." if restarting
+            else "Update installed. Restart skipped." if update["restart_needed"]
             else "Already up to date. No restart needed."
         ),
     }), status
