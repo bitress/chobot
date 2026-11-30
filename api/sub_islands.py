@@ -439,17 +439,16 @@ def unlink_account(provider: str):
 
     user_id = str(auth_user.get("user_id") or "")
 
-    from utils.unified_auth import PAID_PROVIDERS, get_account_links
+    from utils.unified_auth import PAID_PROVIDERS, get_account_links, unlink_blocker
     links = get_account_links(user_id)
     link = next((l for l in links if str(l.get("provider") or "").lower() == provider), None)
+    if unlink_blocker(links, provider) == "last_sign_in":
+        return jsonify({
+            "success": False,
+            "error": "This is the only way you sign in. Link Discord or another account first.",
+            "code": "last_sign_in",
+        }), 400
     if provider in PAID_PROVIDERS and link:
-        sign_ins = {str(l.get("provider") or "").lower() for l in links} & {"discord", *PAID_PROVIDERS}
-        if sign_ins <= {provider}:
-            return jsonify({
-                "success": False,
-                "error": "This is the only way you sign in. Link Discord or another account first.",
-                "code": "last_sign_in",
-            }), 400
         from utils.provider_auth import delete_refresh_token
         delete_refresh_token(provider, str(link.get("provider_user_id") or ""))
 

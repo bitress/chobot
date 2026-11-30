@@ -306,6 +306,8 @@ from api.provider_login import provider_login_bp
 app.register_blueprint(provider_login_bp)
 from api.control_panel import control_panel_bp, init_control_panel_db
 app.register_blueprint(control_panel_bp)
+from api.admin_users import admin_users_bp
+app.register_blueprint(admin_users_bp)
 init_dashboard_db()
 init_control_panel_db()
 record_service_status("flask", mode="api", status="running")

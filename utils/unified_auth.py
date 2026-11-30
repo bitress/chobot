@@ -574,6 +574,20 @@ def provision_or_link_unified_account(
         conn.close()
 
 
+def unlink_blocker(links: List[Dict[str, Any]], provider: str) -> Optional[str]:
+    """Why `provider` can't be unlinked from an account with these links: "discord"
+    (Discord is the primary login) or "last_sign_in". None when it can be."""
+    provider = (provider or "").lower()
+    if provider == "discord":
+        return "discord"
+    has_link = any(str(l.get("provider") or "").lower() == provider for l in links)
+    if provider in PAID_PROVIDERS and has_link:
+        sign_ins = {str(l.get("provider") or "").lower() for l in links} & {"discord", *PAID_PROVIDERS}
+        if sign_ins <= {provider}:
+            return "last_sign_in"
+    return None
+
+
 def unlink_provider_from_unified_account(unified_user_id: str, provider: str) -> Optional[Dict[str, Any]]:
     """Unlink a specific provider from the unified account."""
     if not unified_user_id or not provider:
