@@ -1971,6 +1971,14 @@ class FlightLoggerCog(commands.Cog):
                             f"{ign} from {origin}: nickname names a different identity."
                         )
                         continue
+                    if member and origin is not None:
+                        from utils.website_identity import saved_characters_contradict
+                        if await asyncio.to_thread(saved_characters_contradict, str(uid), ign, origin):
+                            logger.info(
+                                f"[FLIGHT] Dodo reveal by {member.id} not linked to {ign} from {origin}: "
+                                "saved characters differ."
+                            )
+                            continue
                     if member:
                         return member, message_url or None
                 except Exception:
@@ -2028,8 +2036,13 @@ class FlightLoggerCog(commands.Cog):
         except Exception as exc:
             logger.warning(f"[FLIGHT] dodo_reveal_messages website lookup failed: {exc}")
             return None
+        from utils.website_identity import saved_characters_contradict
         for user_id, message_url, username, nickname in rows:
             if ign_matches_dodo_reveal(ign, username, nickname):
+                # "junk" ~ "junkie" by name, but saved character "junk from Junk" says it's someone else
+                if await asyncio.to_thread(saved_characters_contradict, user_id, ign, origin):
+                    logger.info(f"[FLIGHT] Dodo reveal by {user_id} not linked to {ign} from {origin}: saved characters differ.")
+                    continue
                 account = await asyncio.to_thread(website_traveler_account, user_id)
                 if account:
                     return account, "dodo_reveal", message_url or None

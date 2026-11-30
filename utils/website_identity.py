@@ -70,6 +70,27 @@ def website_only_account(user_id: Any) -> dict | None:
     return account if is_website_only(account) else None
 
 
+def _saved_character_pairs(user_or_id: Any) -> list[tuple[str, str]] | None:
+    """(ign, island) of every saved character on the account (all linked IDs), cleaned.
+    None when the lookup failed."""
+    try:
+        from utils.database import connect_db
+        from utils.unified_auth import resolve_all_user_ids
+
+        ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        with connect_db() as conn:
+            rows = conn.execute(
+                f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({ph})", ids,
+            ).fetchall()
+    except Exception as exc:
+        logger.debug("Saved character lookup failed for %s: %s", user_or_id, exc)
+        return None
+    return [(clean_text(r[0]), clean_text(r[1])) for r in rows]
+
+
 def saved_island_confirmed(user_or_id: Any, ign: str, origin: str) -> bool:
     """Whether one of the account's saved characters has this IGN *and* this island.
 
@@ -79,22 +100,25 @@ def saved_island_confirmed(user_or_id: Any, ign: str, origin: str) -> bool:
     ign_clean, origin_clean = clean_text(ign), clean_text(origin)
     if not ign_clean or not origin_clean:
         return True  # nothing to compare against
-    try:
-        from utils.database import connect_db
-        from utils.unified_auth import resolve_all_user_ids
-
-        ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
-        if not ids:
-            return False
-        ph = ",".join("?" for _ in ids)
-        with connect_db() as conn:
-            rows = conn.execute(
-                f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({ph})", ids,
-            ).fetchall()
-    except Exception as exc:
-        logger.debug("Saved island check failed for %s: %s", user_or_id, exc)
+    pairs = _saved_character_pairs(user_or_id)
+    if pairs is None:
         return True  # don't flag on a lookup failure
-    return any(clean_text(r[0]) == ign_clean and clean_text(r[1]) == origin_clean for r in rows)
+    return (ign_clean, origin_clean) in pairs
+
+
+def saved_characters_contradict(user_or_id: Any, ign: str, origin: str) -> bool:
+    """True when the account has saved characters and none is this IGN from this island.
+
+    A Dodo reveal is matched to a flight by a loose name check ("junk" ~ "junkie"); an account
+    whose saved characters name someone else ("junk from Junk") didn't make this flight.
+    No saved characters, or a failed lookup, says nothing."""
+    ign_clean, origin_clean = clean_text(ign), clean_text(origin)
+    if not ign_clean or not origin_clean:
+        return False
+    pairs = _saved_character_pairs(user_or_id)
+    if not pairs:
+        return False
+    return (ign_clean, origin_clean) not in pairs
 
 
 def flight_restriction(user_or_id: Any, flight_ts: int | None = None) -> dict | None:

@@ -1168,9 +1168,15 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
             "WHERE island_clean = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 40",
             (clean_text(dest), ts - 7200, ts + 300),
         ).fetchall()
+        from utils.website_identity import saved_characters_contradict
         for uid, username, nickname in rows:
-            # A reveal by someone whose "IGN | Island" nickname is a different identity is not them.
-            if ign_matches_dodo_reveal(ign, username, nickname) and not nickname_contradicts_flight(nickname, ign, origin):
+            # A reveal by someone whose "IGN | Island" nickname or saved characters name a
+            # different identity is not them ("junk" ~ "junkie" by name only).
+            if (
+                ign_matches_dodo_reveal(ign, username, nickname)
+                and not nickname_contradicts_flight(nickname, ign, origin)
+                and not saved_characters_contradict(uid, ign, origin)
+            ):
                 found, found_via = [{"id": str(uid), "name": nickname or username or str(uid)}], "dodo_reveal"
                 break
 

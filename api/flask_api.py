@@ -1350,7 +1350,8 @@ def _fire_dodo_webhook(
         char_ign=char_ign,
         char_island=char_island,
         repeat_count=repeat_count,
-        nickname_warning=bool(nickname_warning_for(nickname)),
+        # Only server members have a Discord nickname to put in the ACNH format
+        nickname_warning=bool(mention_id) and bool(nickname_warning_for(nickname)),
     )
 
     payload = json.dumps({"embeds": [embed]}).encode()
@@ -2777,7 +2778,8 @@ def reveal_dodo(name):
         daemon=True,
     ).start()
 
-    warning = nickname_warning_for(user.get("nickname"))
+    # Patreon / Twitch accounts without Discord have no server nickname to fix
+    warning = nickname_warning_for(user.get("nickname")) if discord_id.isdigit() else None
     response_payload = {"island": target, "dodo_code": dodo_code}
     if warning:
         response_payload["warning"] = warning
