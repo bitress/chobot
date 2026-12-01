@@ -2268,18 +2268,6 @@ def stream_stats():
 KICK_AS_TIMEOUT_HOURS = 24
 
 
-def _moderation_notice(action: str, reason: str, expires_at: int | None, converted_from: str | None) -> tuple[str, str]:
-    """Bell notice (title, body) for a member who can't get the Discord DM."""
-    from utils.helpers import discord_to_plain_text
-    reason = discord_to_plain_text(reason) or "No reason given"
-    if action == "warn":
-        return "You received an official warning", f"Reason: {reason}"
-    if action == "timeout":
-        hours = max(1, round(((expires_at or 0) - time.time()) / 3600))
-        title = "You were removed from the island" if converted_from == "kick" else "Your island access is paused"
-        return title, f"You can't fly to ChoPaeng islands for {hours} hour{'s' if hours != 1 else ''}. Reason: {reason}"
-    return "You are banned from ChoPaeng islands", f"Reason: {reason}. Contact the moderators if you think this is a mistake."
-
 
 @control_panel_bp.route("/action", methods=["POST"])
 @require_mod_auth
@@ -2639,18 +2627,14 @@ def execute_action():
         # Members outside the server get no DM; the case log and alert name their website account
         web_account = website_only_account(web_user_id) if web_user_id and not target_discord_id else None
 
-        # ...so they hear about it on the site instead (the bell syncs user_in_app_notifications)
-        if action in ("warn", "timeout", "ban") and (web_account or converted_from or not target_discord_id):
-            try:
-                from utils.ban_identifiers import notify_account
-                from utils.website_identity import load_website_account
-                acc = web_account or load_website_account(user_id or target_discord_id)
-                notice_uid = (acc or {}).get("user_id") or (user_id if user_id and user_id != flight_ign else "")
-                if notice_uid:
-                    title, body = _moderation_notice(action, reason, expires_at, converted_from)
-                    notify_account(notice_uid, title, body)
-            except Exception as notice_err:
-                logger.warning("[ControlPanel] Could not add on-site notice for visit #%s: %s", visit_id, notice_err)
+        # Everyone punished also gets it in their website bell: the only notice for website-only
+        # accounts, and a copy Discord members can find again after the DM.
+        from utils.member_notices import notify_action
+        notify_action(
+            (web_account or {}).get("user_id"), target_discord_id,
+            user_id if user_id and user_id != flight_ign else None,
+            action=action, reason=reason, expires_at=expires_at, converted_from=converted_from,
+        )
         threading.Thread(
             target=_sync_action_to_discord,
             kwargs={
@@ -2991,20 +2975,11 @@ def undo_action():
     })
 
 
-def _notify_website_member(target: Any, title: str, body: str) -> bool:
-    """Bell notice for a member without Discord (Patreon / Twitch login): the website is the
-    only place they hear about it. Discord members get the DM / see Discord instead."""
-    if not target:
-        return False
-    try:
-        from utils.ban_identifiers import notify_account
-        from utils.website_identity import is_website_only, load_website_account
-        account = load_website_account(target)
-        if account and is_website_only(account):
-            return notify_account(account.get("user_id"), title, body)
-    except Exception as exc:
-        logger.warning("[ControlPanel] Could not add website notice for %s: %s", target, exc)
-    return False
+def _notify_member_pardon(*targets: Any, title: str, body: str) -> bool:
+    """Bell notice that a punishment was reversed or lifted, for every member (Discord members
+    also get a DM where one is sent)."""
+    from utils.member_notices import PARDON, notify_member
+    return notify_member(*targets, title=title, body=body, ntype=PARDON)
 
 
 def _reverse_punishment_effects(punishment: dict, mod_name: str, visit_id, ign, destination, origin) -> None:
@@ -3054,12 +3029,11 @@ def _reverse_punishment_effects(punishment: dict, mod_name: str, visit_id, ign, 
             _record_discord_sync(visit_id, "undo", case_id, dm_status, None, None, None)
         except Exception as exc:
             logger.warning("[ControlPanel] Failed to DM undo to %s: %s", discord_id, exc)
-    else:
-        what = {"warn": "warning", "timeout": "timeout", "ban": "ban"}.get(str(punishment.get("action")), "action")
-        _notify_website_member(
-            discord_id, f"Your {what} was reversed",
-            "A moderator reversed it" + (": your island access is back." if restored else "."),
-        )
+    what = {"warn": "warning", "timeout": "timeout", "ban": "ban"}.get(str(punishment.get("action")), "action")
+    _notify_member_pardon(
+        discord_id, title=f"Your {what} was reversed",
+        body="A moderator reversed it" + (": your island access is back." if restored else "."),
+    )
 
 
 @control_panel_bp.route("/history", methods=["GET"])
@@ -3472,9 +3446,9 @@ def pardon_sanction():
         logger.warning("[ControlPanel] Failed to dispatch pardon XLog sync: %s", exc)
 
     kind = "ban" if str(action_type).upper() == "BAN" else "timeout"
-    _notify_website_member(
-        target_user, f"Your {kind} was lifted",
-        f"A moderator lifted your {kind}. You can fly to ChoPaeng islands again"
+    _notify_member_pardon(
+        target_user, target_discord, title=f"Your {kind} was lifted",
+        body=f"A moderator lifted your {kind}. You can fly to ChoPaeng islands again"
         + (" once you accept the sub rules." if kind == "ban" else "."),
     )
 
@@ -3939,7 +3913,7 @@ def revoke_warning(warning_id: int):
         logger.warning("[ControlPanel] Failed to dispatch revoke XLog sync: %s", exc)
 
     if action_type == "WARN":
-        _notify_website_member(target_user, "A warning was removed",
-                               "A moderator removed a warning from your account.")
+        _notify_member_pardon(target_user, title="A warning was removed",
+                              body="A moderator removed a warning from your account.")
 
     return jsonify({"success": True, "warning_id": warning_id})

@@ -9476,6 +9476,21 @@ def api_user_tracker(tracker):
         conn.close()
 
 
+def _notification_owner_ids(auth_user: dict, user_id: str) -> list[str]:
+    """Every ID a member's bell notices can be stored under: the account ID plus linked logins.
+
+    Moderation notices (utils/member_notices.py) go under the Discord ID when the member had no
+    website account yet, so the bell reads all of them.
+    """
+    ids = [user_id]
+    try:
+        from utils.unified_auth import resolve_all_user_ids
+        ids += [str(i).strip() for i in resolve_all_user_ids(auth_user) if str(i or "").strip()]
+    except Exception as exc:
+        logger.debug("Could not resolve linked IDs for notifications: %s", exc)
+    return list(dict.fromkeys(ids))[:20]
+
+
 @app.route("/api/user/notifications", methods=["GET", "POST", "DELETE"])
 @app.route("/api/profile/notifications", methods=["GET", "POST", "DELETE"])
 def api_user_notifications():
@@ -9488,12 +9503,15 @@ def api_user_notifications():
     if not user_id:
         return jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401
 
+    owner_ids = _notification_owner_ids(auth_user, user_id)
+    in_owners = ",".join("?" for _ in owner_ids)
     conn = get_db()
     try:
         if request.method == "GET":
             rows = conn.execute(
-                "SELECT id, title, body, type, is_read, timestamp FROM user_in_app_notifications WHERE user_id = ? ORDER BY timestamp DESC LIMIT 50",
-                (user_id,)
+                f"SELECT id, title, body, type, is_read, timestamp FROM user_in_app_notifications "
+                f"WHERE user_id IN ({in_owners}) ORDER BY timestamp DESC LIMIT 50",
+                owner_ids,
             ).fetchall()
             notifs = []
             for r in rows:
@@ -9513,7 +9531,7 @@ def api_user_notifications():
             })
 
         if request.method == "DELETE":
-            conn.execute("DELETE FROM user_in_app_notifications WHERE user_id = ?", (user_id,))
+            conn.execute(f"DELETE FROM user_in_app_notifications WHERE user_id IN ({in_owners})", owner_ids)
             conn.commit()
             return jsonify({"ok": True, "success": True, "notifications": []})
 
@@ -9563,9 +9581,13 @@ def api_user_notifications_read():
     if not user_id:
         return jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401
 
+    owner_ids = _notification_owner_ids(auth_user, user_id)
     conn = get_db()
     try:
-        conn.execute("UPDATE user_in_app_notifications SET is_read = 1 WHERE user_id = ?", (user_id,))
+        conn.execute(
+            f"UPDATE user_in_app_notifications SET is_read = 1 WHERE user_id IN ({','.join('?' for _ in owner_ids)})",
+            owner_ids,
+        )
         conn.commit()
         return jsonify({"ok": True, "success": True})
     except Exception as exc:

@@ -2805,6 +2805,14 @@ class FlightLoggerCog(commands.Cog):
                 logger.debug(f"[FLIGHT] Could not sync BAN to user_moderation_status for {user_id}: {exc}")
 
 
+        # The member's website bell gets a copy of the DM (utils/member_notices.py)
+        if action_type in ('WARN', 'R1', 'TIMEOUT', 'BAN', 'KICK') and user_id:
+            try:
+                from utils.member_notices import notify_action
+                await asyncio.to_thread(notify_action, user_id, action=action_type, reason=reason)
+            except Exception as exc:
+                logger.warning(f"[FLIGHT] Could not add bell notice for {user_id}: {exc}")
+
         # If user got warned, delete their user_sub_rules_accepted and remove Discord role 1077997850165772398
         if action_type in ('WARN', 'R1', 'TIMEOUT', 'BAN') and user_id:
             revoked_access = None
@@ -4356,6 +4364,12 @@ class FlightLoggerCog(commands.Cog):
                     await asyncio.to_thread(revoke_sub_rules_acceptance, after.id)
                 except Exception as exc:
                     logger.warning(f"[FLIGHT] Could not remove Island Access for timed-out {after.id}: {exc}")
+                try:
+                    from utils.member_notices import notify_action
+                    await asyncio.to_thread(notify_action, after.id, action="timeout",
+                                            reason=reason or "Timed out in Discord", expires_at=until)
+                except Exception as exc:
+                    logger.warning(f"[FLIGHT] Could not add bell notice for timed-out {after.id}: {exc}")
             logger.info(f"[FLIGHT] Discord timeout for {after.id} until {until} by {getattr(actor, 'id', '?')} (new={is_new})")
         elif before.is_timed_out():
             actor, _reason = await self._timeout_audit_entry(after)
@@ -4363,6 +4377,12 @@ class FlightLoggerCog(commands.Cog):
                 closed = await asyncio.to_thread(
                     end_discord_timeout, after.id, f"{getattr(actor, 'display_name', None) or 'Discord'} (Discord)",
                 )
+                if closed:
+                    from utils.member_notices import PARDON, notify_member
+                    await asyncio.to_thread(
+                        notify_member, after.id, title="Your timeout was lifted",
+                        body="A moderator lifted your timeout. You can fly to ChoPaeng islands again.", ntype=PARDON,
+                    )
                 logger.info(f"[FLIGHT] Discord timeout lifted for {after.id}: closed {closed} record(s)")
             except Exception as exc:
                 logger.warning(f"[FLIGHT] Could not close Discord timeout for {after.id}: {exc}")
@@ -5820,6 +5840,17 @@ class FlightLoggerCog(commands.Cog):
         # Generate case ID
         now = discord.utils.utcnow()
         case_id = f"FL-{now.strftime('%y%m')}-{hex(int(now.timestamp()))[2:][-4:].upper()}"
+
+        try:
+            from utils.member_notices import PARDON, notify_member
+            removed_text = "A warning was" if removed_count == 1 else f"{removed_count} warnings were"
+            await asyncio.to_thread(
+                notify_member, user.id, title=f"{removed_text} removed",
+                body=f"A moderator removed {'a warning' if removed_count == 1 else 'warnings'} from your account. Reason: {reason}",
+                ntype=PARDON,
+            )
+        except Exception as exc:
+            logger.warning(f"[FLIGHT] Could not add bell notice for unwarned {user.id}: {exc}")
 
         # DM the user
         try:
