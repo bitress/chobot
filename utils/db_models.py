@@ -534,6 +534,16 @@ class UserInAppNotification(Base):
     )
 
 
+class UserPrivacySettings(Base):
+    """Per-account privacy choices from the website's Account settings."""
+    __tablename__ = "user_privacy_settings"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # 1 = list this member in Who's online only as an anonymous resident
+    hide_presence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+
 class UserModerationStatus(Base):
     __tablename__ = "user_moderation_status"
 

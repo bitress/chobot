@@ -8007,6 +8007,11 @@ def api_presence_heartbeat():
         # 1. Prune expired sessions (throttled, not on every beat)
         _prune_presence(conn, now)
 
+        # Opted out of Who's online (Account settings): listed only as an anonymous resident
+        hidden = _presence_hidden(conn, auth_user)
+        if hidden:
+            auth_user = None
+
         # 2. Extract identity
         tier_role_id, staff_role_id = _presence_role_ids(auth_user)
         if auth_user:
@@ -8078,7 +8083,9 @@ def api_presence_heartbeat():
             if not session_id:
                 session_id = f"guest_{ip_hash}_{now}"
             user_id = None
-            short_id = session_id[-4:] if len(session_id) >= 4 else "0001"
+            # A hidden member's session id is usr_<account id>: label them from the opaque id instead
+            label_source = _public_presence_id(session_id) if hidden else session_id
+            short_id = label_source[-4:] if len(label_source) >= 4 else "0001"
             username = f"Resident #{short_id}"
             display_name = username
             avatar_url = "https://acnhcdn.com/latest/NpcIcon/der00.png"
@@ -9471,6 +9478,96 @@ def api_user_tracker(tracker):
         return jsonify({"ok": True, "success": True, "applied": True, "updated_at": incoming_ts})
     except Exception as exc:
         logger.warning("Error in user trackers API: %s", exc)
+        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
+    finally:
+        conn.close()
+
+
+# Who's online opt-out: hidden members' heartbeats are recorded as an anonymous resident.
+_PRIVACY_CACHE_SECONDS = 30
+_privacy_cache: dict[str, tuple[float, bool]] = {}
+_privacy_cache_lock = threading.Lock()
+
+
+def _ensure_privacy_table(conn) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS user_privacy_settings ("
+        "user_id VARCHAR(64) PRIMARY KEY, hide_presence INTEGER NOT NULL DEFAULT 0, "
+        "updated_at BIGINT NOT NULL DEFAULT 0)"
+    )
+
+
+def _privacy_user_id(auth_user: dict | None) -> str:
+    if not auth_user:
+        return ""
+    return str(auth_user.get("user_id") or auth_user.get("discord_id") or auth_user.get("id") or "").strip()
+
+
+def _presence_hidden(conn, auth_user: dict | None) -> bool:
+    """True when the signed-in member chose not to appear in Who's online (cached briefly: every beat asks)."""
+    uid = _privacy_user_id(auth_user)
+    if not uid:
+        return False
+    now = time.time()
+    with _privacy_cache_lock:
+        hit = _privacy_cache.get(uid)
+        if hit and now - hit[0] < _PRIVACY_CACHE_SECONDS:
+            return hit[1]
+    try:
+        row = conn.execute("SELECT hide_presence FROM user_privacy_settings WHERE user_id = ?", (uid,)).fetchone()
+        hidden = bool(row and int(row[0] or 0))
+    except Exception:
+        # Table not created yet: nobody has opted out
+        hidden = False
+    with _privacy_cache_lock:
+        if len(_privacy_cache) > 5000:
+            _privacy_cache.clear()
+        _privacy_cache[uid] = (now, hidden)
+    return hidden
+
+
+@app.route("/api/user/privacy", methods=["GET", "PUT"])
+def api_user_privacy():
+    """The signed-in member's privacy settings: {"hide_presence": bool}."""
+    auth_user = _current_auth_user()
+    uid = _privacy_user_id(auth_user)
+    if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+
+    conn = get_db()
+    try:
+        _ensure_privacy_table(conn)
+        if request.method == "GET":
+            row = conn.execute("SELECT hide_presence FROM user_privacy_settings WHERE user_id = ?", (uid,)).fetchone()
+            return jsonify({"ok": True, "hide_presence": bool(row and int(row[0] or 0))})
+
+        if not request.is_json:
+            return jsonify({"ok": False, "error": "JSON body required"}), 415
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data.get("hide_presence"), bool):
+            return jsonify({"ok": False, "error": "hide_presence must be true or false"}), 400
+        hide = data["hide_presence"]
+        conn.execute(
+            "INSERT INTO user_privacy_settings (user_id, hide_presence, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET hide_presence = excluded.hide_presence, updated_at = excluded.updated_at",
+            (uid, 1 if hide else 0, int(time.time())),
+        )
+        if hide:
+            # Take them off the roster now; their next beat comes back as an anonymous resident.
+            try:
+                _ensure_presence_table(conn)
+                conn.execute("DELETE FROM user_online_presence WHERE user_id = ?", (uid,))
+            except Exception as exc:
+                logger.warning("[Presence] Could not clear presence for %s: %s", uid, exc)
+        conn.commit()
+        with _privacy_cache_lock:
+            _privacy_cache[uid] = (time.time(), hide)
+        if hide:
+            _invalidate_presence_cache()
+            presence_hub.broadcast_radar(_build_radar_payload)
+        return jsonify({"ok": True, "hide_presence": hide})
+    except Exception as exc:
+        logger.warning("Error in user privacy API: %s", exc)
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
     finally:
         conn.close()
