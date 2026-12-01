@@ -4646,23 +4646,37 @@ def api_analytics_trend():
         ).fetchall()
     except Exception as exc:
         logger.exception("Failed to build analytics trend")
+        db.close()
         return jsonify({"ok": False, "error": str(exc)}), 500
+    try:
+        # Website visits per day (flask_api._record_site_visit: a browser that shows up after 90s+ away).
+        # Its days are Philippine days, the same as GMT+8 here. Not split by island type.
+        visit_rows = db.execute(
+            "SELECT day, visits FROM site_visit_daily WHERE day >= ? AND day <= ?",
+            (start.isoformat(), end.isoformat()),
+        ).fetchall()
+    except Exception as exc:
+        # The table appears with the first visit; a fresh install has none yet
+        logger.debug("Site visits unavailable for the trend: %s", exc)
+        visit_rows = []
     finally:
         db.close()
 
     # str() covers a driver that still hands back a date object
     counts = {str(r["day"])[:10]: int(r["count"] or 0) for r in rows}
+    visits = {str(r["day"])[:10]: int(r["visits"] or 0) for r in visit_rows}
     span = (end - start).days + 1
     series = []
     for i in range(span):
         key = (start + timedelta(days=i)).isoformat()
-        series.append({"day": key, "count": counts.get(key, 0)})
+        series.append({"day": key, "count": counts.get(key, 0), "visits": visits.get(key, 0)})
     return jsonify({
         "ok": True,
         "from": start.isoformat(),
         "to": end.isoformat(),
         "days": series,
         "total": sum(d["count"] for d in series),
+        "visits_total": sum(d["visits"] for d in series),
     })
 
 
