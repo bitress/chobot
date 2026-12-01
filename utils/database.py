@@ -547,6 +547,9 @@ def _adapt_mysql_upsert(sql: str) -> str:
 def _quote_settings_key(sql: str) -> str:
     if not re.search(r"\b(settings|control_panel_idempotency)\b", sql, re.I):
         return sql
+    # `key` is reserved in MySQL. Only rewrite it after these keywords so PRIMARY KEY and
+    # ON DUPLICATE KEY UPDATE (already produced by _adapt_mysql_upsert) are left alone.
+    sql = re.sub(r"\b(SELECT|WHERE|AND|OR|ORDER\s+BY)\s+key\b", r"\1 `key`", sql, flags=re.I)
     sql = re.sub(r"\bWHERE\s+key\s*=", "WHERE `key` =", sql, flags=re.I)
     sql = re.sub(r"\bON\s+CONFLICT\s*\(\s*`?key`?\s*\)", "ON CONFLICT(`key`)", sql, flags=re.I)
     sql = re.sub(r"\(\s*key\s*,", "(`key`,", sql, flags=re.I)

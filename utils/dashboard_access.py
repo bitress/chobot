@@ -28,6 +28,8 @@ LIMITED_SECTIONS = ("flights", "xlog", "bundles")
 # /dashboard/api endpoints a limited user may call (everything under /api/control-panel is
 # Flights / XLog and stays open to them)
 LIMITED_DASHBOARD_ENDPOINTS = frozenset({"dashboard.api_bundle_stats"})
+# Discord IDs allowed into Settings (raw settings-table editor). Separate from the OTA list.
+SETTINGS_OWNER_IDS = frozenset({"712983261684432897"})
 
 GRANTS_TTL = 30
 _grants_cache: dict[str, str] = {}
@@ -117,6 +119,17 @@ def clear_grants_cache() -> None:
 
 def higher_access(a: Optional[str], b: Optional[str]) -> Optional[str]:
     return a if _RANK.get(a, 0) >= _RANK.get(b, 0) else b
+
+
+def can_manage_settings(user: Optional[dict]) -> bool:
+    """Only these Discord accounts may edit the raw `settings` table (Mod Console > Settings).
+
+    Roles, staff grants and the bot secret never count: a bot-relayed user (via_bot) names
+    whatever ID the caller sent, so it is refused even when that ID is on the list.
+    """
+    if not user or user.get("via_bot"):
+        return False
+    return user_discord_id(user) in SETTINGS_OWNER_IDS
 
 
 def dashboard_access(user: Optional[dict]) -> Optional[str]:

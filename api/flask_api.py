@@ -311,6 +311,8 @@ app.register_blueprint(admin_users_bp)
 from api.announcements import admin_announcements_bp, public_announcements_bp
 app.register_blueprint(public_announcements_bp)
 app.register_blueprint(admin_announcements_bp)
+from api.admin_settings import admin_settings_bp
+app.register_blueprint(admin_settings_bp)
 init_dashboard_db()
 init_control_panel_db()
 record_service_status("flask", mode="api", status="running")
@@ -2159,6 +2161,11 @@ def _dashboard_access(user: dict) -> Optional[str]:
     return dashboard_access(user)
 
 
+def _can_manage_settings(user: dict) -> bool:
+    from utils.dashboard_access import can_manage_settings
+    return can_manage_settings(user)
+
+
 @app.route("/api/auth/me")
 def auth_me():
     """Return the current authenticated user's info.
@@ -2255,6 +2262,8 @@ def auth_me():
         "is_mod":     user.get("is_mod", False),
         # Mod Console: "full" (Islander / Baby Islander), "limited" (Senior Mod) or null
         "dashboard_access": _dashboard_access(user),
+        # Mod Console > Settings (raw settings table): one owner account only
+        "can_manage_settings": _can_manage_settings(user),
         "sub_tier":   get_user_sub_tier(user),
         "connected_providers": connected,
         "connected_accounts": user.get("connected_accounts", {}),
