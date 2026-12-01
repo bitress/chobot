@@ -308,6 +308,9 @@ from api.control_panel import control_panel_bp, init_control_panel_db
 app.register_blueprint(control_panel_bp)
 from api.admin_users import admin_users_bp
 app.register_blueprint(admin_users_bp)
+from api.announcements import admin_announcements_bp, public_announcements_bp
+app.register_blueprint(public_announcements_bp)
+app.register_blueprint(admin_announcements_bp)
 init_dashboard_db()
 init_control_panel_db()
 record_service_status("flask", mode="api", status="running")

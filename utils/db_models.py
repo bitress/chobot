@@ -97,7 +97,8 @@ class IslandVisit(Base):
         nullable=False,
         default="pending",
         server_default="pending",
-        index=True,
+        # Indexed by ix_island_visits_review_status below. index=True here would generate the same
+        # name again, and a fresh database fails with "index already exists".
     )
     handled_by: Mapped[str | None] = mapped_column(String(255))
     handled_at: Mapped[int | None] = mapped_column(BigInteger)
@@ -427,6 +428,23 @@ class IncidentWorkflow(Base):
     assigned_to: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     resolved_at: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class FeatureAnnouncement(Base):
+    """A "What's New" entry on the website (api/announcements.py). Display fields live in `content` (JSON)."""
+
+    __tablename__ = "feature_announcements"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # draft: staff only; live: listed and can pop the spotlight; archived: listed as history
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft", index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    added_at: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD
+    content: Mapped[str] = mapped_column(LongText, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(64))
+    updated_by_name: Mapped[str | None] = mapped_column(String(255))
 
 
 class WebsiteLoginEvent(Base):
