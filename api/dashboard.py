@@ -63,6 +63,7 @@ from utils.ops_status import (
 )
 from utils.helpers import clean_text
 from utils import island_access, ota_update
+from utils.dashboard_access import can_manage_settings
 
 logger = logging.getLogger("Dashboard")
 
@@ -912,6 +913,32 @@ def api_auth_required(f):
             return jsonify({"error": "Forbidden: Islander role required", "code": "forbidden"}), 403
         return f(*args, **kwargs)
     return _decorated
+
+
+def ops_owner_required(allow_secret: bool = False):
+    """Ops endpoints (deploy, restart, backups, DB cleanup, maintenance switches): the settings
+    owner's website login only (utils.dashboard_access.SETTINGS_OWNER_IDS).
+
+    Roles, staff grants and the legacy Flask session don't count. `allow_secret` also accepts
+    the bare DASHBOARD_SECRET (kept for /api/update, which always took it). Writes must be
+    JSON: a cross-site form can't send that without a CORS preflight, which the API refuses.
+    """
+    def wrap(f):
+        @wraps(f)
+        def _decorated(*args, **kwargs):
+            if not (allow_secret and _check_bearer()):
+                user = _dashboard_bearer_user()
+                if not user:
+                    return jsonify({"ok": False, "error": "Unauthorized"}), 401
+                if not can_manage_settings(user):
+                    logger.warning("Ops access refused for user_id=%s on %s", user.get("user_id"), request.endpoint)
+                    return jsonify({"ok": False, "error": "Forbidden", "code": "forbidden"}), 403
+                # A login can ride on the session cookie; the secret is a header a form can't send
+                if request.method not in ("GET", "HEAD") and not request.is_json:
+                    return jsonify({"ok": False, "error": "Send a JSON body", "code": "json_required"}), 415
+            return f(*args, **kwargs)
+        return _decorated
+    return wrap
 
 
 def _csrf_token() -> str:
@@ -2908,7 +2935,7 @@ def _mariadb_settings_payload() -> dict:
 
 
 @dashboard.route("/api/mariadb-migration/status", methods=["GET"])
-@api_auth_required
+@ops_owner_required()
 def api_mariadb_migration_status():
     """Return SQLite source counts and MariaDB migration configuration status."""
     try:
@@ -2933,7 +2960,7 @@ def api_mariadb_migration_status():
 
 
 @dashboard.route("/api/mariadb-migration", methods=["POST"])
-@api_auth_required
+@ops_owner_required()
 def api_mariadb_migration_run():
     """Copy existing SQLite data into MariaDB without changing the running SQLite flow."""
     global _mariadb_migration_last_result
@@ -3029,7 +3056,7 @@ def api_mariadb_migration_run():
 
 
 @dashboard.route("/api/database/maintenance", methods=["POST"])
-@api_auth_required
+@ops_owner_required()
 def api_database_maintenance():
     """Prune volatile and stale operational rows."""
     data = request.get_json(silent=True) or {}
@@ -3091,7 +3118,7 @@ def api_database_maintenance():
 
 
 @dashboard.route("/api/runtime-status", methods=["GET"])
-@api_auth_required
+@ops_owner_required()
 def api_runtime_status():
     """Return authenticated operational health and integration details."""
     return jsonify(build_health_payload(
@@ -3101,7 +3128,7 @@ def api_runtime_status():
 
 
 @dashboard.route("/api/backups", methods=["GET"])
-@api_auth_required
+@ops_owner_required()
 def api_backups():
     """Return recent SQLite database backups without exposing filesystem paths."""
     limit = min(max(request.args.get("limit", 25, type=int), 1), 100)
@@ -3109,7 +3136,7 @@ def api_backups():
 
 
 @dashboard.route("/api/backups/<filename>", methods=["GET"])
-@api_auth_required
+@ops_owner_required()
 def api_backup_download(filename):
     """Download a named backup file from the configured backup directory."""
     safe_name = os.path.basename(filename)
@@ -3123,24 +3150,13 @@ def api_backup_download(filename):
 
 
 @dashboard.route("/api/update", methods=["POST"])
+@ops_owner_required(allow_secret=True)
 def api_ota_update():
     """OTA update, like Discord /update: git pull, then restart the process if code changed.
 
-    Bearer auth only (DASHBOARD_SECRET, or the website token of a UPDATE_ALLOWED_USER_IDS
-    user): /dashboard/api/* POSTs skip the CSRF check, so a cookie session is not accepted.
-    Body (optional): {"restart": false} pulls without restarting.
+    The Ops page owner, or DASHBOARD_SECRET. (Discord /update keeps its own allowlist.)
+    Body (JSON): {"restart": false} pulls without restarting.
     """
-    if not _check_bearer():
-        user = _dashboard_bearer_user()
-        if not user:
-            return jsonify({"ok": False, "error": "Unauthorized"}), 401
-        if not any(
-            ota_update.is_update_allowed_user(user.get(key))
-            for key in ("discord_id", "user_id", "id")
-        ):
-            logger.warning("Unauthorized OTA update attempt by user_id=%s", user.get("user_id"))
-            return jsonify({"ok": False, "error": "Forbidden"}), 403
-
     data = request.get_json(silent=True) or {}
     want_restart = data.get("restart", True) is not False
 
@@ -3198,7 +3214,7 @@ def api_ota_update():
 
 
 @dashboard.route("/api/maintenance-mode", methods=["POST"])
-@api_auth_required
+@ops_owner_required()
 def api_maintenance_mode():
     """Update maintenance-mode switches stored in the settings table."""
     data = request.get_json(silent=True) or {}
@@ -3221,6 +3237,69 @@ def api_maintenance_mode():
         },
     )
     return jsonify({"ok": True, "maintenance": settings})
+
+
+# Audit actions shown as "Recent ops activity" on the Ops page
+OPS_AUDIT_ACTIONS = (
+    "ota_update", "ops_restart", "backup_download", "database_maintenance", "maintenance_mode_update",
+    "mariadb_migration_dry_run", "mariadb_migration_run",
+    "SETTING_CREATE", "SETTING_UPDATE", "SETTING_DELETE",
+)
+
+
+@dashboard.route("/api/ops/overview", methods=["GET"])
+@ops_owner_required()
+def api_ops_overview():
+    """Everything the Ops page shows on load: health, deployed version, backups, recent ops activity."""
+    activity = []
+    db = get_db()
+    try:
+        marks = ", ".join("?" for _ in OPS_AUDIT_ACTIONS)
+        rows = db.execute(
+            f"SELECT actor_name, action, target, details, created_at FROM dashboard_audit_events "
+            f"WHERE action IN ({marks}) ORDER BY created_at DESC, id DESC LIMIT 20",
+            OPS_AUDIT_ACTIONS,
+        ).fetchall()
+        for r in rows:
+            item = dict(r)
+            try:
+                item["details"] = json.loads(item.get("details") or "{}")
+            except (TypeError, ValueError):
+                item["details"] = {}
+            activity.append(item)
+    except Exception as exc:
+        logger.warning("Ops activity query failed: %s", exc)
+    finally:
+        db.close()
+
+    return jsonify({
+        "ok": True,
+        "health": build_health_payload(data_manager=get_active_data_manager(), include_private=True),
+        "version": ota_update.current_version(),
+        "restart_supported": ota_update.restart_supported(),
+        "backups": list_backups(limit=15),
+        "activity": activity,
+    })
+
+
+@dashboard.route("/api/ops/check-updates", methods=["POST"])
+@ops_owner_required()
+def api_ops_check_updates():
+    """git fetch and list what an update would pull. Changes no files."""
+    result = ota_update.check_for_updates()
+    return jsonify(result), 200 if result["ok"] else 502
+
+
+@dashboard.route("/api/ops/restart", methods=["POST"])
+@ops_owner_required()
+def api_ops_restart():
+    """Restart every service in place (no git pull). The API is down for a few seconds."""
+    if not ota_update.restart_supported():
+        return jsonify({"ok": False, "error": "This process can't restart itself (not started from main.py)."}), 409
+    _record_audit_event("ops_restart", "process", {})
+    logger.info("[OPS] Restart requested from the Ops page")
+    ota_update.request_restart(delay_seconds=1.5)
+    return jsonify({"ok": True, "message": "Restarting now. The console reconnects in a few seconds."})
 
 
 @dashboard.route("/api/audit-events", methods=["GET"])

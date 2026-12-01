@@ -213,6 +213,55 @@ def run_git_pull() -> dict:
         _update_lock.release()
 
 
+def current_version() -> dict:
+    """The commit this process's checkout is on: {ok, branch, sha, short, subject, committed_at}."""
+    git_bin = find_git_executable()
+    if not git_bin:
+        return {"ok": False, "error": "Git executable not found on the server."}
+    line = _git(git_bin, "log", "-1", "--format=%H%x1f%h%x1f%s%x1f%cI")
+    parts = line.split("\x1f")
+    if len(parts) != 4:
+        return {"ok": False, "error": "Could not read the current commit."}
+    sha, short, subject, committed_at = parts
+    return {"ok": True, "branch": _git(git_bin, "rev-parse", "--abbrev-ref", "HEAD") or None,
+            "sha": sha, "short": short, "subject": subject, "committed_at": committed_at}
+
+
+def check_for_updates() -> dict:
+    """`git fetch`, then list the upstream commits an update would pull. Changes no files.
+
+    Returns {ok, behind, ahead, commits, upstream, error}. Refused while an update runs.
+    """
+    if not _update_lock.acquire(blocking=False):
+        return {"ok": False, "error": "An update is running. Try again when it finishes."}
+    try:
+        git_bin = find_git_executable()
+        if not git_bin:
+            return {"ok": False, "error": "Git executable not found on the server."}
+        try:
+            r = subprocess.run([git_bin, "fetch", "--quiet"], capture_output=True, text=True,
+                               timeout=GIT_PULL_TIMEOUT_SECONDS, cwd=str(PROJECT_ROOT),
+                               env={**os.environ, "LANG": "C", "LC_ALL": "C"})
+        except Exception as exc:
+            return {"ok": False, "error": f"git fetch failed: {exc}"}
+        if r.returncode != 0:
+            return {"ok": False, "error": (r.stderr.strip() or f"git fetch exited with code {r.returncode}")[:500]}
+        upstream = _git(git_bin, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        if not upstream:
+            return {"ok": False, "error": "This branch has no upstream to update from."}
+        counts = _git(git_bin, "rev-list", "--left-right", "--count", "HEAD...@{u}").split()
+        ahead, behind = (int(counts[0]), int(counts[1])) if len(counts) == 2 else (0, 0)
+        commits = [ln for ln in _git(git_bin, "log", "--oneline", "--no-decorate", "-n", "50", "HEAD..@{u}").splitlines() if ln]
+        return {"ok": True, "upstream": upstream, "behind": behind, "ahead": ahead, "commits": commits, "error": None}
+    finally:
+        _update_lock.release()
+
+
+def restart_supported() -> bool:
+    """Whether main() registered a stop hook, i.e. request_restart() can actually restart."""
+    return _stop_hook is not None
+
+
 _pip_lock = threading.Lock()
 
 

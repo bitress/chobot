@@ -1,0 +1,119 @@
+"""Ops page endpoints (/dashboard/api/ops/*) and the owner gate on the older ops endpoints."""
+
+import pytest
+from flask import Flask
+
+from utils import database, ops_status, ota_update
+from utils.config import Config
+
+OWNER = {"user_id": "712983261684432897", "username": "bitress", "is_admin": True}
+OTHER_ADMIN = {"user_id": "660198924946243609", "username": "other", "is_admin": True}
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
+    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
+    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
+    monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
+    database.get_engine.cache_clear()
+    monkeypatch.setattr(database, "_schema_ready", False)
+
+    from api import dashboard as dash
+
+    dash.init_dashboard_db()
+    who = {"user": OWNER}
+    monkeypatch.setattr(dash, "_dashboard_bearer_user", lambda: who["user"])
+    # No real git, pip or restarts in tests
+    calls = []
+    monkeypatch.setattr(ota_update, "current_version", lambda: {"ok": True, "short": "abc1234", "subject": "test"})
+    monkeypatch.setattr(ota_update, "check_for_updates", lambda: {"ok": True, "behind": 2, "ahead": 0,
+                                                                  "commits": ["b2 two", "b1 one"], "upstream": "origin/master", "error": None})
+    monkeypatch.setattr(ota_update, "restart_supported", lambda: True)
+    monkeypatch.setattr(ota_update, "request_restart", lambda delay_seconds=0: calls.append(("restart", delay_seconds)) or True)
+
+    app = Flask(__name__)
+    app.secret_key = "test"
+    app.register_blueprint(dash.dashboard, url_prefix="/dashboard")
+    c = app.test_client()
+    c.who, c.calls = who, calls
+    yield c
+    database.get_engine.cache_clear()
+
+
+OWNER_ONLY = [
+    ("get", "/dashboard/api/ops/overview"),
+    ("post", "/dashboard/api/ops/check-updates"),
+    ("post", "/dashboard/api/ops/restart"),
+    ("get", "/dashboard/api/runtime-status"),
+    ("get", "/dashboard/api/backups"),
+    ("get", "/dashboard/api/backups/x.db"),
+    ("post", "/dashboard/api/database/maintenance"),
+    ("post", "/dashboard/api/maintenance-mode"),
+    ("get", "/dashboard/api/mariadb-migration/status"),
+    ("post", "/dashboard/api/mariadb-migration"),
+    ("post", "/dashboard/api/update"),
+]
+
+
+@pytest.mark.parametrize("method,path", OWNER_ONLY)
+def test_other_full_admin_is_refused(client, method, path):
+    client.who["user"] = OTHER_ADMIN
+    r = getattr(client, method)(path, json={})
+    assert r.status_code == 403
+
+
+@pytest.mark.parametrize("method,path", OWNER_ONLY)
+def test_anonymous_is_refused(client, method, path):
+    client.who["user"] = None
+    assert getattr(client, method)(path, json={}).status_code == 401
+
+
+def test_secret_only_opens_update(client, monkeypatch):
+    client.who["user"] = None
+    monkeypatch.setattr(ota_update, "run_update", lambda: {
+        "pull": {"ok": True, "updated": False, "returncode": 0, "output": "Already up to date.", "error": None, "commits": []},
+        "pip": None, "restart_needed": False, "pip_pending": False})
+    auth = {"Authorization": "Bearer s3cret"}
+    assert client.post("/dashboard/api/update", headers=auth).status_code == 200   # no JSON needed with the secret
+    assert client.get("/dashboard/api/ops/overview", headers=auth).status_code == 401
+    assert client.post("/dashboard/api/maintenance-mode", headers=auth, json={}).status_code == 401
+
+
+def test_owner_writes_must_be_json(client):
+    r = client.post("/dashboard/api/ops/restart", data="x", content_type="text/plain")
+    assert r.status_code == 415
+    assert client.calls == []
+
+
+def test_overview(client):
+    data = client.get("/dashboard/api/ops/overview").get_json()
+    assert data["ok"] is True
+    assert data["version"]["short"] == "abc1234"
+    assert data["restart_supported"] is True
+    assert data["health"]["database"]["status"] == "ok"
+    assert "services" in data["health"] and "entries" in data["backups"]
+
+
+def test_check_updates(client):
+    data = client.post("/dashboard/api/ops/check-updates", json={}).get_json()
+    assert data["behind"] == 2 and data["commits"] == ["b2 two", "b1 one"]
+
+
+def test_restart_is_audited_and_shows_in_activity(client):
+    r = client.post("/dashboard/api/ops/restart", json={})
+    assert r.status_code == 200 and client.calls == [("restart", 1.5)]
+    activity = client.get("/dashboard/api/ops/overview").get_json()["activity"]
+    assert activity[0]["action"] == "ops_restart" and activity[0]["actor_name"] == "bitress"
+
+
+def test_maintenance_toggle_is_partial(client):
+    ops_status.set_island_notices(["island1"], {"status": "offline", "message": "brb"})
+    r = client.post("/dashboard/api/maintenance-mode", json={"disable_ads": True})
+    m = r.get_json()["maintenance"]
+    assert m["disable_ads"] is True
+    assert m["maintenance_mode"] is False
+    assert m["islands"]["island1"]["status"] == "offline"   # the notice survived
+
+    m = client.post("/dashboard/api/maintenance-mode", json={"message": "Back soon"}).get_json()["maintenance"]
+    assert m["disable_ads"] is True and m["message"] == "Back soon"

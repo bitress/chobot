@@ -173,6 +173,9 @@ def get_ad_config() -> dict[str, str]:
 
 
 def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    """Save the maintenance switches. Fields missing from `payload` keep their current value,
+    so flipping one switch can't wipe island notices set in the meantime."""
+    payload = {**get_maintenance_settings(), **{k: v for k, v in (payload or {}).items() if v is not None}}
     updates = {
         "maintenance_mode": "true" if _bool_from_setting(payload.get("maintenance_mode")) else "false",
         "maintenance_disable_dodo_reveals": "true"
