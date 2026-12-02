@@ -480,6 +480,25 @@ class WebsiteLoginEvent(Base):
     )
 
 
+class AccountNote(Base):
+    """A private moderator note on a website account (Mod Console > Users). Soft-deleted."""
+
+    __tablename__ = "account_notes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    author_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    author_name: Mapped[str | None] = mapped_column(String(255))
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deleted_at: Mapped[int | None] = mapped_column(BigInteger)
+    deleted_by: Mapped[str | None] = mapped_column(String(255))
+
+    __table_args__ = (
+        Index("ix_account_notes_account", "account_id", "created_at"),
+    )
+
+
 class UserCollectionItem(Base):
     __tablename__ = "user_collection_items"
 

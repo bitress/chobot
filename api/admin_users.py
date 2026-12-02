@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from flask import Blueprint, jsonify, request
@@ -407,6 +407,271 @@ def _flight_summary(conn, where: str, params: list) -> dict:
         "destinations": destinations,
         "igns": igns,
     }
+
+
+REVEAL_FLIGHT_WINDOW = 2400  # a reveal "leads to" a flight that lands within 40 minutes
+
+
+def _in(ids: list[str]) -> str:
+    return ",".join("?" for _ in ids)
+
+
+@admin_users_bp.route("/<uid>/moderation", methods=["GET"])
+@require_admin_auth
+def user_moderation(uid: str):
+    """Sanctions (bans / timeouts with their state, plus warnings) and Dodo reveals for one account,
+    across every linked ID. Each reveal says whether they flew into that island afterwards."""
+    from utils.helpers import clean_text
+
+    loaded = _load(uid)
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, links = loaded
+    ids = _all_ids(uid, links)
+    did = _discord_id(links) or (uid if uid.isdigit() else None)
+    web_ids = [i for i in ids if not i.isdigit()]
+    now = int(time.time())
+    try:
+        # Bans and timeouts, newest first, active or not
+        restrictions = []
+        for r in conn.execute(
+            f"SELECT * FROM user_moderation_status WHERE user_id IN ({_in(ids)}) "
+            f"OR (discord_id IS NOT NULL AND discord_id IN ({_in(ids)})) ORDER BY created_at DESC LIMIT 50",
+            (*ids, *ids),
+        ).fetchall():
+            row = dict(r)
+            expires = row.get("expires_at")
+            if row.get("reverted_at") or not row.get("is_active"):
+                state = "pardoned" if row.get("reverted_at") else "lifted"
+            elif expires and int(expires) <= now:
+                state = "expired"
+            else:
+                state = "active"
+            restrictions.append({
+                "id": row["id"], "action_type": str(row.get("action_type") or "").upper(), "reason": row.get("reason") or "",
+                "mod_name": row.get("mod_name") or None, "created_at": int(row.get("created_at") or 0),
+                "expires_at": int(expires) if expires else None, "state": state,
+                "reverted_at": row.get("reverted_at"), "reverted_by": row.get("reverted_by"),
+            })
+
+        # Warnings, notes and other logged actions: Discord rows by ID, website rows by web_user_id
+        conds, params = [], []
+        if did:
+            conds.append("w.user_id = ?")
+            params.append(int(did))
+        if web_ids:
+            conds.append(f"w.web_user_id IN ({_in(web_ids)})")
+            params += web_ids
+        warnings = []
+        if conds:
+            # w.* : mod_name is added by a runtime migration, so older tables may not have it
+            for r in conn.execute(
+                "SELECT w.*, iv.ign AS flight_ign, iv.destination AS flight_destination "
+                f"FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id WHERE {' OR '.join(conds)} "
+                "ORDER BY w.id DESC LIMIT 50",
+                params,
+            ).fetchall():
+                w = dict(r)
+                warnings.append({
+                    "id": w["id"], "reason": w.get("reason") or "", "timestamp": int(w.get("timestamp") or 0),
+                    "action_type": str(w.get("action_type") or "WARN").upper(), "mod_name": w.get("mod_name"),
+                    "visit_id": w.get("visit_id"),
+                    "flight": {"ign": w["flight_ign"], "destination": w.get("flight_destination")} if w.get("flight_ign") else None,
+                })
+
+        # Dodo reveals and what happened next
+        reveal_total = conn.execute(
+            f"SELECT COUNT(*) FROM dodo_reveal_messages WHERE user_id IN ({_in(ids)})", ids,
+        ).fetchone()[0]
+        reveal_rows = conn.execute(
+            f"SELECT id, island_clean, source, message_url, created_at FROM dodo_reveal_messages "
+            f"WHERE user_id IN ({_in(ids)}) ORDER BY created_at DESC LIMIT 30",
+            ids,
+        ).fetchall()
+        reveals = []
+        match = _flight_match(uid, links)
+        if reveal_rows:
+            lo = min(int(r[4]) for r in reveal_rows) - 60
+            hi = max(int(r[4]) for r in reveal_rows) + REVEAL_FLIGHT_WINDOW
+            arrivals = conn.execute(
+                "SELECT id, ign, destination, timestamp FROM island_visits WHERE timestamp BETWEEN ? AND ?", (lo, hi),
+            ).fetchall()
+            mine: set[int] = set()
+            if match:
+                where, mparams = match
+                mine = {int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM island_visits WHERE {where} AND timestamp BETWEEN ? AND ?", (*mparams, lo, hi),
+                ).fetchall()}
+            for rid, island, source, url, created in reveal_rows:
+                created = int(created)
+                key = clean_text(island or "").lower()
+                window = sorted(
+                    (a for a in arrivals if clean_text(a[2] or "").lower() == key and created - 60 <= int(a[3]) <= created + REVEAL_FLIGHT_WINDOW),
+                    key=lambda a: a[3],
+                )
+                own = next((a for a in window if int(a[0]) in mine), None)
+                reveals.append({
+                    "id": rid, "island": island, "source": source, "message_url": url, "created_at": created,
+                    "flew": {"visit_id": own[0], "ign": own[1], "timestamp": int(own[3])} if own else None,
+                    "others_after": sum(1 for a in window if int(a[0]) not in mine),
+                })
+    except Exception as exc:
+        logger.warning("[AdminUsers] Moderation summary for %s failed: %s", uid, exc)
+        return jsonify({"error": "Couldn't load moderation history"}), 500
+    finally:
+        conn.close()
+
+    active = next((r for r in restrictions if r["state"] == "active"), None)
+    return jsonify({
+        "active_restriction": active,
+        "restrictions": restrictions,
+        "warnings": warnings,
+        "reveals": reveals,
+        "reveal_total": int(reveal_total or 0),
+    })
+
+
+def _login_ts(row: dict) -> int:
+    """website_login_events time as epoch seconds: an ISO string (created_at) or an int (logged_in_at)."""
+    for key in ("logged_in_at", "created_at"):
+        value = row.get(key)
+        if value in (None, ""):
+            continue
+        if isinstance(value, (int, float)):
+            return int(value)
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            try:
+                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    return 0
+
+
+def _device(ua: str) -> str:
+    """'Chrome on Windows'-style label from a User-Agent."""
+    ua = ua or ""
+    browser = next((name for token, name in (
+        ("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser", "Samsung Internet"), ("Firefox/", "Firefox"),
+        ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+    ) if token in ua), "")
+    system = next((name for token, name in (
+        ("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"),
+        ("Mac OS X", "Mac"), ("CrOS", "ChromeOS"), ("Linux", "Linux"),
+    ) if token in ua), "")
+    if browser and system:
+        return f"{browser} on {system}"
+    return browser or system or ("Unknown device" if ua else "")
+
+
+@admin_users_bp.route("/<uid>/sign-ins", methods=["GET"])
+@require_admin_auth
+def user_sign_ins(uid: str):
+    """Website sign-ins for this account, newest first, with which login was used.
+    IP addresses only go to the console owner; everyone else gets how many distinct IPs there were."""
+    from utils.dashboard_access import can_manage_settings
+
+    loaded = _load(uid)
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, links = loaded
+    ids = _all_ids(uid, links)
+    try:
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT * FROM website_login_events WHERE user_id IN ({_in(ids)}) ORDER BY id DESC LIMIT 50", ids,
+        ).fetchall()]
+    except Exception as exc:
+        logger.warning("[AdminUsers] Sign-in history for %s failed: %s", uid, exc)
+        return jsonify({"error": "Couldn't load sign-in history"}), 500
+    finally:
+        conn.close()
+
+    show_ip = can_manage_settings(_get_current_user())
+    sign_ins = []
+    for row in rows:
+        account_name = str(row.get("account_name") or "")
+        provider = account_name.split(":", 1)[0] if ":" in account_name else "discord"
+        item = {
+            "id": row["id"], "at": _login_ts(row), "provider": provider if provider in SIGN_IN_PROVIDERS else "discord",
+            "device": _device(row.get("user_agent") or ""),
+        }
+        if show_ip:
+            item["ip_address"] = row.get("ip_address") or None
+        sign_ins.append(item)
+    return jsonify({
+        "sign_ins": sign_ins,
+        "distinct_ips": len({r.get("ip_address") for r in rows if r.get("ip_address")}),
+        "distinct_devices": len({s["device"] for s in sign_ins if s["device"]}),
+        "shows_ip": show_ip,
+    })
+
+
+NOTE_MAX = 2000
+
+
+def _note_out(row) -> dict:
+    r = dict(row)
+    return {"id": r["id"], "author_id": r["author_id"], "author_name": r.get("author_name"), "body": r["body"],
+            "created_at": int(r["created_at"])}
+
+
+@admin_users_bp.route("/<uid>/notes", methods=["GET", "POST"])
+@require_admin_auth
+def user_notes(uid: str):
+    """Private moderator notes on this account. POST {body} adds one."""
+    loaded = _load(uid)
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, _links = loaded
+    try:
+        if request.method == "POST":
+            body = str((request.get_json(silent=True) or {}).get("body") or "").strip()
+            if not body:
+                return jsonify({"error": "Write something first", "code": "empty"}), 400
+            if len(body) > NOTE_MAX:
+                return jsonify({"error": f"Notes are up to {NOTE_MAX} characters", "code": "too_long"}), 400
+            actor_id, actor_name = _actor()
+            conn.execute(
+                "INSERT INTO account_notes (account_id, author_id, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (uid, actor_id, actor_name, body, int(time.time())),
+            )
+            _audit(conn, "ADMIN_USER_NOTE_ADD", uid, {"length": len(body)})
+            conn.commit()
+        rows = conn.execute(
+            "SELECT * FROM account_notes WHERE account_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 100",
+            (uid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return jsonify({"notes": [_note_out(r) for r in rows]}), (201 if request.method == "POST" else 200)
+
+
+@admin_users_bp.route("/<uid>/notes/<int:nid>", methods=["DELETE"])
+@require_admin_auth
+def delete_user_note(uid: str, nid: int):
+    """Remove a note: its author, or the console owner."""
+    from utils.dashboard_access import can_manage_settings
+
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM account_notes WHERE id = ? AND account_id = ? AND deleted_at IS NULL", (nid, uid),
+        ).fetchone()
+        if not row:
+            return jsonify({"error": "Note not found", "code": "not_found"}), 404
+        actor_id, actor_name = _actor()
+        if dict(row)["author_id"] != actor_id and not can_manage_settings(_get_current_user()):
+            return jsonify({"error": "Only the note's author can remove it", "code": "forbidden"}), 403
+        conn.execute("UPDATE account_notes SET deleted_at = ?, deleted_by = ? WHERE id = ?", (int(time.time()), actor_name, nid))
+        _audit(conn, "ADMIN_USER_NOTE_DELETE", uid, {"note_id": nid})
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
 
 
 # -----------------------------------------------------------------------------
