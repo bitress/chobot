@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import BigInteger, Float, Integer, String, Text, Index
+from sqlalchemy import BigInteger, Float, Integer, String, Text, Index, UniqueConstraint
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -418,16 +418,28 @@ class PocketBundle(Base):
 
 
 class IncidentWorkflow(Base):
+    """Moderator triage state for a Mod Console incident (api/dashboard.py /api/incidents).
+
+    One row per derived signal: (source_kind, source_id) names it, e.g. ("unknown_traveler", visit id).
+    """
+
     __tablename__ = "incident_workflow"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    incident_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    island_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    reason: Mapped[str | None] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(String(64), nullable=False, default="open", index=True)
-    assigned_to: Mapped[str | None] = mapped_column(String(64))
-    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
-    resolved_at: Mapped[int | None] = mapped_column(BigInteger)
+    source_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open", index=True)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False, default="attention")
+    assigned_to: Mapped[str | None] = mapped_column(String(80))
+    note: Mapped[str | None] = mapped_column(Text)
+    actor_user_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("source_kind", "source_id", name="uq_incident_workflow_source"),
+    )
 
 
 class FeatureAnnouncement(Base):

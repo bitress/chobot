@@ -609,6 +609,9 @@ LOGGER_VERDICT_KIND = {
     "island_unconfirmed": "flagged",
     # Nickname didn't match and they didn't reveal the Dodo code themselves (utils/dodo_reveals.py)
     "dodo_not_revealed": "flagged",
+    # Matched by a fallback, but the nickname isn't "IGN | Island" / names someone else
+    "nickname_format": "flagged",
+    "nickname_mismatch": "flagged",
 }
 LOGGER_FLAG_VERDICTS = tuple(v for v, kind in LOGGER_VERDICT_KIND.items() if kind != "verified")
 
@@ -1180,10 +1183,12 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
                 found, found_via = [{"id": str(uid), "name": nickname or username or str(uid)}], "dodo_reveal"
                 break
 
-    # 4. Recent authorization of this IGN (24h), also used to settle ambiguous matches
+    # 4. Recent authorization of this IGN (24h), also used to settle ambiguous matches.
+    # Flagged visits keep authorized = 1, so only ones actually cleared count.
     prior = conn.execute(
         "SELECT id, user_id FROM island_visits WHERE ign = ? AND timestamp > ? AND timestamp <= ? "
-        "AND authorized = 1 AND user_id IS NOT NULL AND id <> ? ORDER BY timestamp DESC LIMIT 1",
+        "AND authorized = 1 AND user_id IS NOT NULL AND review_status = 'authorised' AND id <> ? "
+        "ORDER BY timestamp DESC LIMIT 1",
         (ign, ts - 86400, ts, flight["id"]),
     ).fetchone()
 
@@ -1211,9 +1216,12 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
         }, found[0]["id"]
 
     if prior:
-        return "authorized_followup", {
-            "reason": f"Previously verified traveler (matched from visit #{prior[0]})",
+        # Like the logger: the earlier authorization only links the member; their nickname
+        # and roles are still checked by the caller.
+        return "verified", {
+            "reason": f"Linked by previous authorization #{prior[0]}",
             "member": {"id": str(prior[1])},
+            "found_via": "recent_authorization",
             "matched_from": prior[0],
             "checked_by": "web",
         }, str(prior[1])
@@ -1224,11 +1232,18 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
     }, None
 
 
-def _role_check_like_logger(member_id: str, destination: str) -> tuple[str, dict] | None:
-    """The flight logger's role flags for a matched member, using live Discord roles.
+def _role_check_like_logger(
+    member_id: str,
+    destination: str,
+    *,
+    found_via: str | None = None,
+    ign: str = "",
+    origin: str = "",
+) -> tuple[str, dict] | None:
+    """The flight logger's role and nickname flags for a matched member, using live Discord roles.
 
     Returns (verdict, detail) when the member should be flagged, else None. The
-    logger's third flag (recent nickname change) needs gateway events and is bot-only.
+    logger's recent-nickname-change flag needs gateway events and is bot-only.
     """
     from datetime import datetime
 
@@ -1281,7 +1296,27 @@ def _role_check_like_logger(member_id: str, destination: str) -> tuple[str, dict
             "subs": have,
             "required_roles": need,
         }
+
+    # 3. Matched by a fallback (saved character, Dodo reveal, earlier authorization): the
+    # nickname must still name this exact "IGN | Island", every flight.
+    if found_via in FALLBACK_MATCH_SOURCES and not snap.get("is_mod"):
+        from utils.flight_matching import nickname_matches_flight, parse_member_nick
+
+        if not nickname_matches_flight(display_name, ign, origin):
+            ign_opts, island_opts = parse_member_nick(display_name)
+            if ign_opts and island_opts:
+                return "nickname_mismatch", {
+                    "reason": f"Nickname does not match {ign} | {origin.title()} (matched via {found_via})",
+                    "member": member,
+                }
+            return "nickname_format", {
+                "reason": f"Nickname not in IGN | Island format (matched via {found_via})",
+                "member": member,
+            }
     return None
+
+
+FALLBACK_MATCH_SOURCES = ("saved_character", "dodo_reveal", "recent_authorization")
 
 
 def _announce_web_verdict(conn, flight: dict, verdict: str, detail: dict, user_id: str | None) -> None:
@@ -1371,7 +1406,11 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                         user_id, flight["ign"], flight["origin_island"], detail.get("found_via"),
                         member=detail.get("member"), flight_ts=flight["timestamp"],
                         destination=flight["destination"], check_reveal=True,
-                    ) or _role_check_like_logger(user_id, flight["destination"])
+                    ) or _role_check_like_logger(
+                        user_id, flight["destination"],
+                        found_via=None if verdict == "ambiguous_resolved" else detail.get("found_via"),
+                        ign=flight["ign"], origin=flight["origin_island"],
+                    )
                     if flagged:
                         verdict, extra = flagged
                         detail = {**detail, **extra, "found_via": detail.get("found_via")}

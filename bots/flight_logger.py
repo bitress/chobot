@@ -29,6 +29,7 @@ from utils.flight_matching import (
     ign_matches_dodo_reveal,
     is_strict_nick_match,
     nickname_contradicts_flight,
+    nickname_matches_flight,
     normalize_identity_text,
     parse_member_nick,
     split_options,
@@ -2956,7 +2957,10 @@ class FlightLoggerCog(commands.Cog):
             return row[0] if row else None
 
     async def _get_recent_authorized_target(self, ign: str, hours: int = 24, guild_id: int | None = None) -> dict | None:
-        """Return the recent authorized visit for this IGN when it has a linked target user."""
+        """Return the recent authorized visit for this IGN when it has a linked target user.
+
+        Only visits that were actually cleared count (review_status 'authorised'): a matched
+        flight that was then flagged keeps authorized = 1, but must not clear later flights."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(hours=hours)).timestamp())
         guild_clause = "AND guild_id = ?" if guild_id is not None else ""
         params = [ign, cutoff]
@@ -2966,7 +2970,8 @@ class FlightLoggerCog(commands.Cog):
             cursor = await db.execute(
                 f"""SELECT id, user_id, guild_id, destination, timestamp
                    FROM island_visits
-                   WHERE ign = ? AND timestamp > ? AND authorized = 1 AND user_id IS NOT NULL {guild_clause}
+                   WHERE ign = ? AND timestamp > ? AND authorized = 1 AND user_id IS NOT NULL
+                     AND review_status = 'authorised' {guild_clause}
                    ORDER BY timestamp DESC LIMIT 1""",
                 params,
             )
@@ -3071,13 +3076,6 @@ class FlightLoggerCog(commands.Cog):
                 }
                 for row in rows
             ]
-
-    async def record_authorized_followup_visit(self, ign: str, origin_island: str, destination: str, user_id: int, guild_id: int | None, timestamp: int, island_type: str = 'sub') -> int | None:
-        """Record an authorized follow-up visit linked to a previously identified traveler."""
-        async with connect_async_db() as db:
-            return await self._write_visit(
-                db, ign, origin_island, destination, user_id, guild_id, 1, timestamp, island_type, 0, 'authorised'
-            )
 
     async def get_island_visits(self, user_id: int, guild_id: int, days: int = 30):
         """Get all island visits for a user within the specified number of days."""
@@ -3638,7 +3636,8 @@ class FlightLoggerCog(commands.Cog):
         timestamp,
     ):
         """Flag a member linked by a fallback (Dodo reveal, saved character, ...) whose
-        nickname is not in the required "IGN | Island" format, so it was never checked."""
+        nickname does not name this flight's "IGN | Island": either it is not in that
+        format at all, or it names a different IGN or island."""
         guild = self.bot.get_guild(Config.GUILD_ID)
         if guild is None:
             logger.error(f"[FLIGHT] Guild {Config.GUILD_ID} unavailable, aborting nickname-format flag for {ign}")
@@ -3646,10 +3645,19 @@ class FlightLoggerCog(commands.Cog):
         guild_icon = guild.icon.url if guild.icon else None
         destination_link = self.get_island_channel_link(destination)
         source_label = MATCH_SOURCE_LABELS.get(match_source, match_source or "unknown")
-        reason_text = f"Nickname not in IGN | Island format (matched via {source_label})"
+        ign_opts, island_opts = self.parse_member_nick(member.display_name)
+        bad_format = not (ign_opts and island_opts)
+        if bad_format:
+            reason_text = f"Nickname not in IGN | Island format (matched via {source_label})"
+            title = "Invalid Nickname Format"
+            problem = "their nickname is not `IGN | Island`, so it could not be checked"
+        else:
+            reason_text = f"Nickname does not match {ign} | {island.title()} (matched via {source_label})"
+            title = "Nickname Doesn't Match Flight"
+            problem = f"their nickname does not name `{ign} | {island.title()}`"
         await self.set_visit_verdict(
             visit_id,
-            "nickname_format",
+            "nickname_format" if bad_format else "nickname_mismatch",
             {
                 "reason": reason_text,
                 "member": {"id": str(member.id), "name": member.display_name},
@@ -3664,10 +3672,9 @@ class FlightLoggerCog(commands.Cog):
         if output_channel:
             alert_embed = discord.Embed(
                 description=(
-                    f"### <a:CampWarning:1172346431542140961> Invalid Nickname Format\n"
+                    f"### <a:CampWarning:1172346431542140961> {title}\n"
                     f"Member {_format_user_for_embed(member)} was linked to this flight for "
-                    f"**{destination_link}** via {source_label}, but their nickname is not "
-                    f"`IGN | Island`, so it could not be checked.\n"
+                    f"**{destination_link}** via {source_label}, but {problem}.\n"
                     # A code span shows text literally: only a backtick could break it.
                     f"**Nickname:** `{member.display_name.replace('`', 'ˋ')}`\n"
                     f"Use the buttons below to take action."
@@ -4884,11 +4891,12 @@ class FlightLoggerCog(commands.Cog):
                 return
 
             # A fallback match (Dodo reveal, saved character, prior authorization) never
-            # checked the nickname; one not in "IGN | Island" format must be reviewed.
+            # checked the nickname: unless it names this exact IGN and island, a mod reviews
+            # it, on every flight. A previous admit does not excuse a wrong nickname.
             if (
                 match_source in MATCH_SOURCE_LABELS
                 and resolved_authorized_target is None
-                and not (ign_opts and island_opts)
+                and not nickname_matches_flight(member.display_name, ign, island)
                 and not is_staff
             ):
                 await self._trigger_nickname_format_flag(
@@ -4994,6 +5002,22 @@ class FlightLoggerCog(commands.Cog):
                 await self._add_dodo_reveal_field(embed, destination, embed_timestamp, ign, member.id, visit_id)
                 await xlog_channel.send(embed=embed, view=flag_view)
         else:
+            # An earlier authorization of this IGN only links the member: log the flight as
+            # theirs so the nickname and role checks still run, and a nickname that still
+            # doesn't match is flagged again. A member who can't be found gets a normal alert.
+            if not ambiguous_members:
+                authorized_target = await self._get_recent_authorized_target(ign, guild_id=guild_id)
+                linked = (
+                    await self._resolve_member(guild, int(authorized_target["user_id"]))
+                    if authorized_target else None
+                )
+                if linked is not None:
+                    await self.log_result(
+                        [linked], status, ign, island, destination, timestamp=timestamp,
+                        island_type=island_type, message_url=message_url,
+                        message_content=message_content, match_source="recent_authorization",
+                    )
+                    return
             destination_link = self.get_island_channel_link(destination)
             alert_ts = int(embed_timestamp.timestamp()) if hasattr(embed_timestamp, 'timestamp') else int(discord.utils.utcnow().timestamp())
 
@@ -5008,84 +5032,6 @@ class FlightLoggerCog(commands.Cog):
                 return
             self._creating_alerts.add(alert_key)
             try:
-                # If this IGN was already authorized and has a linked target within the last 24 hours,
-                # keep the verbose audit trail but do not create a new manual-review alert.
-                authorized_target = await self._get_recent_authorized_target(ign, guild_id=guild_id)
-                if authorized_target:
-                    user_id = int(authorized_target["user_id"])
-                    visit_id = await self.record_authorized_followup_visit(
-                        ign,
-                        island,
-                        destination,
-                        user_id,
-                        guild_id,
-                        alert_ts,
-                        island_type=island_type,
-                    )
-                    await self.set_visit_verdict(
-                        visit_id,
-                        "authorized_followup",
-                        {
-                            "reason": f"Previously verified traveler (matched from visit #{authorized_target['id']})",
-                            "member": {"id": str(user_id)},
-                            "matched_from": authorized_target["id"],
-                        },
-                    )
-                    xlog_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
-                    if xlog_channel:
-                        guild_icon = guild.icon.url if guild and guild.icon else None
-                        member_label = _format_user_for_embed(user_id=user_id)
-                        try:
-                            if guild:
-                                member = await guild.fetch_member(user_id)
-                                member_label = _format_user_for_embed(member)
-                        except Exception:
-                            pass
-
-                        xlog_embed = discord.Embed(
-                            title="<:Cho_Check:1456715827213504593> Authorized Flight",
-                            description=(
-                                f"Previously verified traveler detected for **{destination_link}**.\n"
-                                "No new alert was created."
-                            ),
-                            color=COLOR_SUCCESS,
-                            timestamp=embed_timestamp,
-                        )
-                        xlog_embed.add_field(name="Member Linked", value=member_label, inline=False)
-                        xlog_embed.add_field(
-                            name="Visitor",
-                            value=f"```yaml\n{ign} from {island.title()}```",
-                            inline=True,
-                        )
-                        xlog_embed.add_field(name="Target", value=member_label, inline=True)
-                        xlog_embed.add_field(name="Cleared By", value="Previous authorization", inline=True)
-                        xlog_embed.add_field(name="IGN",           value=f"```yaml\n{ign}```",           inline=True)
-                        xlog_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
-                        xlog_embed.add_field(name="Destination",   value=destination_link,               inline=True)
-                        if visit_id is not None:
-                            xlog_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
-                        xlog_embed.add_field(name="Matched From", value=f"`#{authorized_target['id']}`", inline=True)
-                        xlog_embed.set_image(url=Config.FOOTER_LINE)
-                        xlog_embed.set_footer(text="Chopaeng Camp™ • Match Log", icon_url=guild_icon)
-
-                        xlog_view = VerifiedFlightFlagView(
-                            bot=self.bot,
-                            ign=ign,
-                            visit_id=visit_id,
-                            message_url=message_url,
-                        )
-                        if message_url:
-                            xlog_view.add_item(discord.ui.Button(label="View Flight Standing", url=message_url, style=discord.ButtonStyle.link))
-                        dodo_req = self.pop_pending_dodo_request(user_id)
-                        if dodo_req is not None and dodo_req.get('reply_msg'):
-                            xlog_embed.add_field(name="Dodo Requested", value=dodo_req['channel'].mention, inline=True)
-                            await self.note_dodo_request(visit_id, dodo_req)
-                            xlog_view.add_item(discord.ui.Button(label="View Dodo Request", url=dodo_req['reply_msg'].jump_url, style=discord.ButtonStyle.link))
-                        await xlog_channel.send(embed=xlog_embed, view=xlog_view)
-
-                    logger.info(f"[FLIGHT] Logged authorized follow-up xlog for {ign} linked to user_id={user_id}.")
-                    return
-
                 visit_id = await self.record_island_visit(ign, island, destination, [], guild_id, alert_ts, island_type=island_type)
                 if ambiguous_members:
                     await self.set_visit_verdict(
@@ -5591,7 +5537,7 @@ class FlightLoggerCog(commands.Cog):
             dest = random.choice(options)
 
         # A fresh name every run: a fixed one gets merged into its last alert (30 min) or
-        # skipped as already authorized (24 h), so the test would show nothing new.
+        # linked to whoever it was admitted as (24 h), so the test would show nothing new.
         test_ign = (ign or f"FlightTest{random.randint(1000, 9999)}").strip()
         test_origin = (origin or "Test Island").strip()
         if is_ignored_flight_player(test_ign):

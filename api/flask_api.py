@@ -5840,6 +5840,22 @@ def order_drop():
     return jsonify(result), code
 
 
+def _drop_log_ts(value) -> int | None:
+    """island_drops_log.created_at as epoch seconds: a datetime (MySQL) or 'YYYY-MM-DD HH:MM:SS' text (SQLite), both UTC."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
 @app.route("/api/islands/<name>/drops/logs", methods=["GET"])
 @app.route("/api/drops/logs", methods=["GET"])
 def api_island_drops_logs(name=None):
@@ -5871,7 +5887,21 @@ def api_island_drops_logs(name=None):
             params.append(limit)
             rows = conn.execute(query, params).fetchall()
             logs = [dict(r) for r in rows]
-            return jsonify({"success": True, "logs": logs, "count": len(logs)})
+            for log in logs:
+                log["created_ts"] = _drop_log_ts(log.get("created_at"))
+            # Last 24h, for the failure-rate figure (created_at is UTC CURRENT_TIMESTAMP)
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+            sum_query = (
+                "SELECT COUNT(*) AS total, SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed "
+                "FROM island_drops_log WHERE created_at >= ?"
+            )
+            sum_params = [cutoff]
+            if name:
+                sum_query += " AND LOWER(island_name) = LOWER(?)"
+                sum_params.append(name.strip())
+            totals = conn.execute(sum_query, sum_params).fetchone()
+            summary = {"hours": 24, "total": int(totals["total"] or 0), "failed": int(totals["failed"] or 0)}
+            return jsonify({"success": True, "logs": logs, "count": len(logs), "summary": summary})
     except Exception as exc:
         return jsonify({"success": False, "error": _safe_error(exc)}), 500
 

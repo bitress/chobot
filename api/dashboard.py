@@ -3305,30 +3305,84 @@ def api_ops_restart():
 @dashboard.route("/api/audit-events", methods=["GET"])
 @api_auth_required
 def api_audit_events():
-    """Return recent dashboard/system audit entries."""
-    limit = min(max(request.args.get("limit", 25, type=int), 1), 100)
+    """Dashboard/system audit entries, newest first (admins only: rows name every admin action).
+
+    Filters: action (exact), actor (name or Discord id), q (target or details text),
+    before (id cursor for the next page). IP addresses are only returned to the console owner.
+    """
+    user = _audit_viewer()
+    if user is False:
+        return jsonify({"ok": False, "error": "Forbidden: admins only", "code": "forbidden"}), 403
+    show_ip = user is None or can_manage_settings(user)
+
+    limit = min(max(request.args.get("limit", 50, type=int), 1), 200)
+    action = (request.args.get("action") or "").strip()
+    actor = (request.args.get("actor") or "").strip()
+    q = (request.args.get("q") or "").strip()
+    before = request.args.get("before", type=int)
+
+    clauses, params = [], []
+    if action:
+        clauses.append("action = ?")
+        params.append(action)
+    if actor:
+        clauses.append("(actor_user_id = ? OR LOWER(actor_name) LIKE ?)")
+        params += [actor, f"%{actor.lower()}%"]
+    if q:
+        clauses.append("(LOWER(target) LIKE ? OR LOWER(details) LIKE ?)")
+        params += [f"%{q.lower()}%", f"%{q.lower()}%"]
+    if before:
+        clauses.append("id < ?")
+        params.append(before)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
     db = get_db()
     try:
         rows = db.execute(
-            "SELECT * FROM dashboard_audit_events ORDER BY created_at DESC, id DESC LIMIT ?",
-            (limit,),
+            f"SELECT * FROM dashboard_audit_events{where} ORDER BY id DESC LIMIT ?",
+            (*params, limit + 1),
+        ).fetchall()
+        actions = db.execute(
+            "SELECT action, COUNT(*) AS n FROM dashboard_audit_events GROUP BY action ORDER BY n DESC LIMIT 200"
         ).fetchall()
     except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc), "entries": []}), 500
+        logger.warning("Audit log query failed: %s", exc)
+        return jsonify({"ok": False, "error": "Couldn't read the audit log", "entries": []}), 500
     finally:
         db.close()
 
+    has_more = len(rows) > limit
     entries = []
-    for row in rows:
+    for row in rows[:limit]:
         item = dict(row)
         try:
             item["details"] = json.loads(item.get("details") or "{}")
         except (TypeError, ValueError):
-            item["details"] = {}
-        item["created_at_text"] = _ts_to_str(item.get("created_at"))
+            item["details"] = {"text": item.get("details")}
+        if not show_ip:
+            item.pop("ip_address", None)
+        item["created_at"] = int(item.get("created_at") or 0)
         entries.append(item)
 
-    return jsonify({"ok": True, "entries": entries})
+    return jsonify({
+        "ok": True,
+        "entries": entries,
+        "next_before": entries[-1]["id"] if has_more and entries else None,
+        "actions": [{"action": r["action"], "count": int(r["n"])} for r in actions],
+    })
+
+
+def _audit_viewer():
+    """None for the dashboard secret / legacy admin session, the user dict for an admin
+    login, False for anyone else (full-access non-admins included)."""
+    if _check_bearer():
+        return None
+    if _check_session() and _get_session_role() == "admin":
+        return None
+    user = _dashboard_bearer_user()
+    if user and user.get("is_admin"):
+        return user
+    return False
 
 
 @dashboard.route("/api/incidents", methods=["GET", "POST", "PATCH"])
@@ -3394,16 +3448,19 @@ def api_incidents():
                     (source_kind, source_id, title, status_value or "open", severity, assigned_to, note, actor_user_id, now, now),
                 )
             else:
+                # PATCH only touches the fields it was sent: "resolve" must not wipe the
+                # assignee, note or severity someone set earlier.
+                sets, values = ["actor_user_id = ?", "updated_at = ?"], [actor_user_id, now]
+                if status_value:
+                    sets.append("status = ?")
+                    values.append(status_value)
+                for key, value in (("severity", severity), ("assigned_to", assigned_to), ("note", note)):
+                    if key in data:
+                        sets.append(f"{key} = ?")
+                        values.append(value)
                 db.execute(
-                    """UPDATE incident_workflow
-                       SET status = COALESCE(NULLIF(?, ''), status),
-                           severity = ?,
-                           assigned_to = ?,
-                           note = ?,
-                           actor_user_id = ?,
-                           updated_at = ?
-                       WHERE source_kind = ? AND source_id = ?""",
-                    (status_value, severity, assigned_to, note, actor_user_id, now, source_kind, source_id),
+                    f"UPDATE incident_workflow SET {', '.join(sets)} WHERE source_kind = ? AND source_id = ?",
+                    (*values, source_kind, source_id),
                 )
         db.commit()
         row = db.execute(
@@ -3643,57 +3700,96 @@ def api_status_summary():
 @dashboard.route("/api/island-health", methods=["GET"])
 @api_auth_required
 def api_island_health():
-    """Return per-island operational health signals."""
-    stale_minutes = max(request.args.get("stale_minutes", 15, type=int), 1)
-    stale_cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)
-    db = get_db()
-    try:
-        rows = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
-        db_islands = _merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows])
-        bot_status = _load_bot_status_map(db)
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc), "islands": []}), 500
-    finally:
-        db.close()
+    """Per-island health from live SysBot telemetry: what a moderator should look at, worst first.
 
+    Built from the same island list as /api/islands. Each warning is {code, tone, label}:
+    tone "bad" = the island isn't serving people, "warn" = degraded or misconfigured.
+    An island with a member-facing notice is intentionally offline and isn't flagged for it.
+    `stale_minutes` (default 3) is how long telemetry may go without an update.
+    """
+    stale_minutes = min(max(request.args.get("stale_minutes", 3, type=int), 1), 1440)
+    islands, telemetry = _dashboard_islands_with_telemetry()
+    now = time.time()
     items = []
-    for island in db_islands:
-        updated_raw = island.get("updated_at") or ""
-        updated_dt = None
-        if updated_raw:
-            with contextlib.suppress(Exception):
-                updated_dt = datetime.fromisoformat(str(updated_raw).replace("Z", "+00:00"))
-                if updated_dt.tzinfo is None:
-                    updated_dt = updated_dt.replace(tzinfo=timezone.utc)
-        warnings = []
-        status = _effective_status(island)
-        bot_online = bot_status.get(island.get("id", ""))
-        if status == STATUS_OFFLINE:
-            warnings.append("offline")
-        if bot_online is False:
-            warnings.append("bot_offline")
-        if updated_dt and updated_dt < stale_cutoff:
-            warnings.append("stale_update")
-        access_status = _island_access_status(island)
-        warnings.extend(access_status["warnings"])
+    for isl in islands:
+        live = telemetry.get(isl["id"]) or {}
+        warnings = _island_health_warnings(isl, live, now=now, stale_seconds=stale_minutes * 60)
+        tone = "bad" if any(w["tone"] == "bad" for w in warnings) else ("warn" if warnings else "ok")
         items.append({
-            "id": island.get("id", ""),
-            "name": island.get("name", ""),
-            "status": status,
-            "visitors": island.get("visitors") or 0,
-            "discord_bot_online": bot_online,
-            "updated_at": updated_raw,
-            "access_source": access_status["access_source"],
-            "warnings": warnings,
+            "id": isl["id"],
+            "name": isl["name"],
+            "display_name": isl.get("display_name"),
+            "cat": isl.get("cat"),
+            "is_visible": isl.get("is_visible", True),
+            "status": isl.get("status"),
+            "has_notice": bool(isl.get("notice")),
+            "visitors": isl.get("visitors") or 0,
+            "queue_count": int(live.get("queue_count") or 0),
+            "latency_ms": isl.get("latency_ms"),
+            "consecutive_errors": int(live.get("consecutive_errors") or 0),
+            "discord_bot_online": isl.get("discord_bot_online"),
+            "last_updated": isl.get("last_updated"),
+            "tone": tone,
             "ok": not warnings,
+            "warnings": warnings,
         })
 
+    rank = {"bad": 0, "warn": 1, "ok": 2}
+    items.sort(key=lambda i: (rank[i["tone"]], str(i.get("display_name") or i["name"]).lower()))
+    visible = [i for i in items if i["is_visible"] is not False]
     return jsonify({
         "ok": True,
         "stale_minutes": stale_minutes,
-        "problem_count": sum(1 for item in items if item["warnings"]),
+        "problem_count": sum(1 for i in visible if i["warnings"]),
+        "bad_count": sum(1 for i in visible if i["tone"] == "bad"),
         "islands": items,
     })
+
+
+HEALTH_LATENCY_WARN_MS = 1500
+HEALTH_QUEUE_WARN = 8
+_ACCESS_WARNING_LABELS = {
+    "missing_channel_id": "No Discord channel",
+    "no_view_roles": "No roles can see it",
+    "using_database_fallback": "Roles not synced",
+}
+
+
+def _island_health_warnings(isl: dict, live: dict, *, now: float, stale_seconds: int) -> list[dict]:
+    """Health warnings for one dashboard island dict and its raw telemetry entry."""
+    out: list[dict] = []
+
+    def add(code: str, tone: str, label: str) -> None:
+        out.append({"code": code, "tone": tone, "label": label})
+
+    status = str(isl.get("status") or "").upper()
+    has_notice = bool(isl.get("notice"))
+    if status == "OFFLINE":
+        if not has_notice:
+            add("offline", "bad", "Offline")
+    else:
+        if int(live.get("consecutive_errors") or 0) > 2:
+            add("connection_errors", "bad", f"{int(live['consecutive_errors'])} failed polls")
+        if status == "ONLINE" and not isl.get("dodo_code") and isl.get("cat") != "order":
+            add("no_dodo", "warn", "No Dodo code")
+        latency = isl.get("latency_ms")
+        if latency is not None and latency >= HEALTH_LATENCY_WARN_MS:
+            add("high_latency", "warn", f"Slow ({int(latency)} ms)")
+        queue = int(live.get("queue_count") or 0)
+        if queue >= HEALTH_QUEUE_WARN:
+            add("long_queue", "warn", f"{queue} in queue")
+        if isl.get("discord_bot_online") is False:
+            add("bot_offline", "warn", "Discord bot offline")
+
+    last = isl.get("last_updated")
+    if last and now - float(last) > stale_seconds:
+        add("stale_telemetry", "warn", f"No telemetry for {int((now - float(last)) // 60)}m")
+
+    if isl.get("cat") == "member":
+        with contextlib.suppress(Exception):
+            for code in _island_access_status(isl)["warnings"]:
+                add(code, "warn", _ACCESS_WARNING_LABELS.get(code, code.replace("_", " ")))
+    return out
 
 
 @dashboard.route("/api/user-trust-profile", methods=["GET"])
@@ -3954,6 +4050,12 @@ def api_islands_list():
     as the Flights radar. Status, Dodo code and visitors are live SysBot telemetry;
     display name, theme, map, etc. are the stored metadata.
     """
+    islands, _telemetry = _dashboard_islands_with_telemetry()
+    return jsonify(islands)
+
+
+def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
+    """The dashboard island list plus the raw telemetry entries it was built from (by lower name)."""
     from api.control_panel import get_sub_island_names
     from utils.sysbot_telemetry import get_all_cached_telemetry, start_telemetry_worker
 
@@ -4041,7 +4143,7 @@ def api_islands_list():
             "access_source": access_info.access_source,
             "notice": _dashboard_notice_for(notice_map.get(clean_text(raw_name))),
         })
-    return jsonify(result)
+    return result, telemetry
 
 
 def _dashboard_notice_for(entry) -> dict | None:
