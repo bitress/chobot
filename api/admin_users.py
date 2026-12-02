@@ -282,6 +282,133 @@ def get_user(uid: str):
     })
 
 
+FLIGHT_STATUSES = ("pending", "unchecked", "authorised", "actioned", "dismissed")
+
+
+def _flight_match(uid: str, links: list[dict]) -> tuple[str, list] | None:
+    """WHERE clause for this account's island visits: island_visits.user_id is the Discord ID;
+    a website traveler without Discord is only named in the logger's verdict (logger_detail).
+    IGN alone isn't used: other players can share it."""
+    conds, params = [], []
+    did = _discord_id(links) or (uid if uid.isdigit() else None)
+    if did:
+        conds.append("user_id = ?")
+        params.append(int(did))
+    for wid in _all_ids(uid, links):
+        if wid.startswith(("u_", "cp_usr_")):
+            conds.append("(user_id IS NULL AND logger_detail LIKE ?)")
+            params.append(f'%"id": "{wid}"%')
+    if not conds:
+        return None
+    return f"({' OR '.join(conds)})", params
+
+
+@admin_users_bp.route("/<uid>/flights", methods=["GET"])
+@require_admin_auth
+def user_flights(uid: str):
+    """This account's island flights, newest first. `before` (a visit id) pages back;
+    `status` keeps one review status. The first page also carries an all-time summary."""
+    limit = min(max(request.args.get("limit", 25, type=int), 1), 100)
+    before = request.args.get("before", type=int)
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in FLIGHT_STATUSES:
+        return jsonify({"error": f"status must be one of {', '.join(FLIGHT_STATUSES)}", "code": "bad_status"}), 400
+
+    loaded = _load(uid)
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, links = loaded
+    try:
+        match = _flight_match(uid, links)
+        if match is None:
+            return jsonify({"flights": [], "next_before": None, "summary": _empty_flight_summary()})
+        where, params = match
+
+        page_where, page_params = where, list(params)
+        if status:
+            page_where += " AND review_status = ?"
+            page_params.append(status)
+        if before:
+            page_where += " AND id < ?"
+            page_params.append(before)
+        rows = conn.execute(
+            "SELECT id, ign, origin_island, destination, island_type, timestamp, review_status, "
+            "handled_by, handled_at, logger_verdict "
+            f"FROM island_visits WHERE {page_where} ORDER BY id DESC LIMIT ?",
+            (*page_params, limit + 1),
+        ).fetchall()
+        flights = [{
+            "id": r[0], "ign": r[1], "origin_island": r[2], "destination": r[3], "island_type": r[4],
+            "timestamp": int(r[5] or 0), "review_status": r[6] or "pending", "handled_by": r[7],
+            "handled_at": r[8], "logger_verdict": r[9],
+        } for r in rows[:limit]]
+
+        # Sanctions issued on these flights
+        if flights:
+            ph = ",".join("?" for _ in flights)
+            actions: dict[int, list[str]] = {}
+            for visit_id, action in conn.execute(
+                f"SELECT visit_id, action_type FROM warnings WHERE visit_id IN ({ph})",
+                [f["id"] for f in flights],
+            ).fetchall():
+                actions.setdefault(int(visit_id), []).append(str(action or "WARN").upper())
+            for f in flights:
+                f["actions"] = actions.get(f["id"], [])
+
+        summary = None
+        if not before:
+            summary = _flight_summary(conn, where, params)
+    except Exception as exc:
+        logger.warning("[AdminUsers] Flight history for %s failed: %s", uid, exc)
+        return jsonify({"error": "Couldn't load flight history"}), 500
+    finally:
+        conn.close()
+
+    return jsonify({
+        "flights": flights,
+        "next_before": flights[-1]["id"] if len(rows) > limit and flights else None,
+        "summary": summary,
+    })
+
+
+def _empty_flight_summary() -> dict:
+    return {"total": 0, "by_status": {}, "first_at": None, "last_at": None, "destinations": [], "igns": []}
+
+
+def _flight_summary(conn, where: str, params: list) -> dict:
+    total, first_at, last_at = conn.execute(
+        f"SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM island_visits WHERE {where}", params,
+    ).fetchone()
+    by_status = {
+        str(s or "pending"): int(n)
+        for s, n in conn.execute(
+            f"SELECT review_status, COUNT(*) FROM island_visits WHERE {where} GROUP BY review_status", params,
+        ).fetchall()
+    }
+    destinations = [
+        {"destination": d, "count": int(n)}
+        for d, n in conn.execute(
+            f"SELECT destination, COUNT(*) AS n FROM island_visits WHERE {where} "
+            "GROUP BY destination ORDER BY n DESC LIMIT 5", params,
+        ).fetchall()
+    ]
+    igns = [
+        {"ign": i, "origin_island": o, "count": int(n), "last_at": int(last or 0)}
+        for i, o, n, last in conn.execute(
+            f"SELECT ign, origin_island, COUNT(*) AS n, MAX(timestamp) AS last_at FROM island_visits WHERE {where} "
+            "GROUP BY ign, origin_island ORDER BY last_at DESC LIMIT 10", params,
+        ).fetchall()
+    ]
+    return {
+        "total": int(total or 0),
+        "by_status": by_status,
+        "first_at": int(first_at) if first_at else None,
+        "last_at": int(last_at) if last_at else None,
+        "destinations": destinations,
+        "igns": igns,
+    }
+
+
 # -----------------------------------------------------------------------------
 # Account actions
 # -----------------------------------------------------------------------------
