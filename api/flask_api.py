@@ -5179,15 +5179,11 @@ _BOT_STATUS_PRIVATE_KEYS = ("dodo_code", "dodo", "visitors", "visitor_names", "p
 # ── Submit Order ─────────────────────────────────────────────────────────────
 
 # ── Guest orders (no login) ──────────────────────────────────────────────────
-# A signed-out visitor can order with their IGN and island name. Without an account to hold them
-# to the rules, guests get one open order at a time and a few per hour, keyed to a salted hash of
-# their IP (the IP itself is never stored). Each guest order gets a private token, returned once,
-# which is the only way to read its status (and Dodo code) or cancel it.
+# A signed-out visitor can order with their IGN and island name. Their orders are keyed to a salted
+# hash of their IP (the IP itself is never stored). Each guest order gets a private token, returned
+# once, which is the only way to read its status (and Dodo code) or cancel it.
 
-GUEST_ORDER_MAX_PER_HOUR = 3
-GUEST_OPEN_ORDER_WINDOW_S = 2 * 3600  # an order the bot hasn't touched in 2h no longer blocks a new one
 GUEST_NAME_MAX = 10  # ACNH's own limit for player and island names
-_OPEN_ORDER_STATUSES = ("queued", "preparing", "ready")
 _guest_column_ready = False
 
 
@@ -5275,37 +5271,6 @@ def _order_access_ok(order_id: str, auth_user: dict | None) -> bool:
     return str(row["user_id"]) in set(resolve_all_user_ids(auth_user))
 
 
-def _guest_order_block(guest_key: str):
-    """A (response, status) refusing this guest's order, or None when they may order."""
-    now = int(time.time())
-    db = get_db()
-    try:
-        open_count = db.execute(
-            f"""SELECT COUNT(*) FROM order_bot_queue
-                WHERE user_id = ? AND status IN ({",".join("?" for _ in _OPEN_ORDER_STATUSES)}) AND updated_at > ?""",
-            (guest_key, *_OPEN_ORDER_STATUSES, now - GUEST_OPEN_ORDER_WINDOW_S),
-        ).fetchone()[0]
-        hour_count = db.execute(
-            "SELECT COUNT(*) FROM order_bot_queue WHERE user_id = ? AND created_at > ?",
-            (guest_key, now - 3600),
-        ).fetchone()[0]
-    finally:
-        db.close()
-    if open_count:
-        return jsonify({
-            "success": False,
-            "error": "You already have an order in the queue. Wait for it to finish, or sign in with Discord.",
-            "code": "GUEST_ORDER_ACTIVE",
-        }), 429
-    if hour_count >= GUEST_ORDER_MAX_PER_HOUR:
-        return jsonify({
-            "success": False,
-            "error": f"Guests can place {GUEST_ORDER_MAX_PER_HOUR} orders an hour. Sign in with Discord to order more.",
-            "code": "GUEST_RATE_LIMITED",
-        }), 429
-    return None
-
-
 @app.route("/api/order/submit", methods=["POST"])
 def submit_order_to_bot():
     """
@@ -5353,9 +5318,6 @@ def submit_order_to_bot():
                 "requires_order_rules": True,
             }), 403
         guest_key = _guest_key()
-        blocked = _guest_order_block(guest_key)
-        if blocked:
-            return blocked
         username = f"{guest_ign} | {guest_island}"
         user_id = guest_key
         guest_token = _secrets.token_urlsafe(24)
