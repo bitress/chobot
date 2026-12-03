@@ -324,15 +324,21 @@ def cache_health(data_manager=None, fallback_loader=None) -> dict[str, Any]:
         age_seconds = max(int(time.time() - last_update.timestamp()), 0)
 
     max_age = int(getattr(Config, "HEALTH_CACHE_MAX_AGE_SECONDS", 7200) or 7200)
+    # NHL mode builds the cache from the island map files and only rebuilds it on a map sync or a
+    # manual refresh: DataManager.auto_refresh_loop exits on purpose. Its age says nothing about
+    # health there, so only a timed refresh (Google Sheets) can go stale.
+    fixed = str(getattr(Config, "ITEM_DATA_SOURCE", "nhl") or "nhl").strip().lower() == "nhl"
+    if fixed:
+        refresh_interval_seconds = None
     status = "ok"
     reasons = []
     if item_count <= 0:
         status = "error"
         reasons.append("item cache is empty")
-    elif age_seconds is not None and age_seconds > max_age:
+    elif not fixed and age_seconds is not None and age_seconds > max_age:
         status = "degraded"
         reasons.append("item cache is stale")
-    elif last_update is None:
+    elif not fixed and last_update is None:
         status = "degraded"
         reasons.append("cache has no refresh timestamp")
 
@@ -343,6 +349,7 @@ def cache_health(data_manager=None, fallback_loader=None) -> dict[str, Any]:
         "age_seconds": age_seconds,
         "max_age_seconds": max_age,
         "refresh_interval_seconds": refresh_interval_seconds,
+        "refresh_mode": "on_map_sync" if fixed else "scheduled",
         "source": source,
         "data_manager_initialised": manager_initialised,
         "last_refresh_attempt": refresh_attempt.isoformat() if refresh_attempt else None,

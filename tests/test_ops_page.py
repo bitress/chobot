@@ -117,3 +117,36 @@ def test_maintenance_toggle_is_partial(client):
 
     m = client.post("/dashboard/api/maintenance-mode", json={"message": "Back soon"}).get_json()["maintenance"]
     assert m["disable_ads"] is True and m["message"] == "Back soon"
+
+
+class _FakeDM:
+    """Just enough of DataManager for cache_health."""
+
+    def __init__(self, age_seconds):
+        import threading
+        from datetime import datetime, timedelta
+
+        self.lock = threading.Lock()
+        self.cache = {"apple": {}, "pear": {}}
+        self.last_update = datetime.now() - timedelta(seconds=age_seconds)
+        self.cache_refresh_hours = 1
+        self.last_refresh_attempt = None
+        self.last_refresh_status = "not_started"
+        self.last_refresh_error = None
+
+
+@pytest.mark.parametrize("mode,expected", [("nhl", "ok"), ("sheets", "degraded")])
+def test_old_cache_is_only_stale_when_it_refreshes_on_a_timer(monkeypatch, mode, expected):
+    monkeypatch.setattr(Config, "ITEM_DATA_SOURCE", mode, raising=False)
+    monkeypatch.setattr(Config, "HEALTH_CACHE_MAX_AGE_SECONDS", 7200, raising=False)
+    health = ops_status.cache_health(_FakeDM(age_seconds=12087))
+    assert health["status"] == expected
+    assert health["refresh_mode"] == ("on_map_sync" if mode == "nhl" else "scheduled")
+    assert ("item cache is stale" in health["reasons"]) == (expected == "degraded")
+
+
+def test_empty_cache_is_still_an_error_in_nhl_mode(monkeypatch):
+    monkeypatch.setattr(Config, "ITEM_DATA_SOURCE", "nhl", raising=False)
+    dm = _FakeDM(age_seconds=10)
+    dm.cache = {}
+    assert ops_status.cache_health(dm)["status"] == "error"
