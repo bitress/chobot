@@ -381,27 +381,38 @@ def _upgrade_mysql_text_columns(engine) -> None:
         pass
 
 
-def _retire_legacy_incident_workflow(engine) -> None:
-    """An older model created incident_workflow with columns nothing used (incident_id,
-    island_name, reason), so the dashboard's writes all failed. Move it aside so
-    create_all builds the table the incident center reads and writes."""
+# Tables an older model created with columns the code never used, so every write to them failed.
+# (table, a column only the current layout has, why). Retired before create_all builds them again.
+_LEGACY_LAYOUTS = (
+    ("incident_workflow", "source_kind", "incident_id/island_name/reason layout; the incident center writes source_kind/source_id"),
+    ("website_login_events", "account_name", "logged_in_at/session_id layout; sign-ins are written with created_at/account_name"),
+)
+
+
+def _retire_legacy_tables(engine) -> None:
+    """Move a table with a dead layout aside: dropped when empty, renamed to <table>_legacy when not."""
     from sqlalchemy import inspect, text
 
     try:
         insp = inspect(engine)
-        if not insp.has_table("incident_workflow"):
-            return
-        if "source_kind" in {c["name"] for c in insp.get_columns("incident_workflow")}:
-            return
-        with engine.begin() as conn:
-            rows = conn.execute(text("SELECT COUNT(*) FROM incident_workflow")).scalar() or 0
-            if rows:
-                conn.execute(text("ALTER TABLE incident_workflow RENAME TO incident_workflow_legacy"))
-            else:
-                conn.execute(text("DROP TABLE incident_workflow"))
-        logger.info("Retired the legacy incident_workflow table (%s rows kept)", rows)
     except Exception as exc:
-        logger.warning("Could not migrate incident_workflow: %s", exc)
+        logger.warning("Could not inspect the schema for legacy tables: %s", exc)
+        return
+    for table, marker, why in _LEGACY_LAYOUTS:
+        try:
+            if not insp.has_table(table):
+                continue
+            if marker in {c["name"] for c in insp.get_columns(table)}:
+                continue
+            with engine.begin() as conn:
+                rows = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 0
+                if rows:
+                    conn.execute(text(f"ALTER TABLE {table} RENAME TO {table}_legacy"))
+                else:
+                    conn.execute(text(f"DROP TABLE {table}"))
+            logger.info("Retired legacy %s table (%s rows kept): %s", table, rows, why)
+        except Exception as exc:
+            logger.warning("Could not migrate legacy %s table: %s", table, exc)
 
 
 def ensure_schema() -> None:
@@ -414,7 +425,7 @@ def ensure_schema() -> None:
         from utils.db_models import Base
 
         engine = get_engine()
-        _retire_legacy_incident_workflow(engine)
+        _retire_legacy_tables(engine)
         Base.metadata.create_all(engine)
         if get_backend() == "mysql":
             _upgrade_mysql_text_columns(engine)

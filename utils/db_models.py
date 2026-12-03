@@ -460,23 +460,33 @@ class FeatureAnnouncement(Base):
 
 
 class WebsiteLoginEvent(Base):
+    """One website sign-in (api/flask_api.py _record_website_login). Matches api/dashboard.py's DDL:
+    created_at is ISO-8601 UTC text, account_name is "provider:username" for Patreon/Twitch logins."""
+
     __tablename__ = "website_login_events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     username: Mapped[str | None] = mapped_column(String(255))
+    discord_name: Mapped[str | None] = mapped_column(String(255))
+    global_name: Mapped[str | None] = mapped_column(String(255))
+    account_name: Mapped[str | None] = mapped_column(String(255))
     nickname: Mapped[str | None] = mapped_column(String(255))
     avatar: Mapped[str | None] = mapped_column(Text)
     roles: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    highest_role: Mapped[str | None] = mapped_column(String(255))
-    highest_role_color: Mapped[int | None] = mapped_column(Integer)
+    role_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_admin: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_mod: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     ip_address: Mapped[str | None] = mapped_column(String(64))
     user_agent: Mapped[str | None] = mapped_column(Text)
-    logged_in_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
-    session_id: Mapped[str | None] = mapped_column(String(128))
+    return_to: Mapped[str | None] = mapped_column(Text)
+    discord_message_id: Mapped[str | None] = mapped_column(String(64))
+    discord_channel_id: Mapped[str | None] = mapped_column(String(64))
+    discord_guild_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False)
 
     __table_args__ = (
-        Index("ix_website_login_user_ts", "user_id", "logged_in_at"),
+        Index("ix_website_login_user_created", "user_id", "created_at"),
     )
 
 

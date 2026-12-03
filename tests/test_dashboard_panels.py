@@ -214,3 +214,42 @@ def test_incident_list_reflects_workflow(client):
                                                    "severity": ev["severity"], "status": "investigating", "assigned_to": "mod"})
     ev = next(e for e in client.get("/dashboard/api/incidents").get_json()["events"] if e["kind"] == "unknown_traveler")
     assert ev["status"] == "investigating" and ev["assigned_to"] == "mod"
+
+
+@pytest.mark.parametrize("legacy_rows", [0, 1])
+def test_legacy_login_table_is_replaced(tmp_path, monkeypatch, legacy_rows):
+    """The old ORM layout (logged_in_at, no account_name) is moved aside so sign-ins can be saved."""
+    import sqlite3
+
+    path = tmp_path / "legacy_login.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE website_login_events (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, roles TEXT NOT NULL, "
+                "highest_role TEXT, logged_in_at INTEGER NOT NULL, session_id TEXT)")
+    if legacy_rows:
+        con.execute("INSERT INTO website_login_events (user_id, roles, logged_in_at) VALUES ('1', '[]', 5)")
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
+    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
+    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(path), raising=False)
+    database.get_engine.cache_clear()
+    monkeypatch.setattr(database, "_schema_ready", False)
+    try:
+        from api.flask_api import _record_website_login
+
+        conn = database.connect_db()
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(website_login_events)").fetchall()]
+        legacy = conn.execute("SELECT name FROM sqlite_master WHERE name = 'website_login_events_legacy'").fetchall()
+        conn.close()
+        assert "account_name" in cols and "logged_in_at" not in cols
+        assert bool(legacy) == bool(legacy_rows)
+
+        # The real writer now succeeds against the new table
+        _record_website_login({"user_id": "42", "account_name": "patreon:x", "roles": [], "created_at": "2026-12-01T00:00:00Z"})
+        conn = database.connect_db()
+        saved = conn.execute("SELECT user_id, account_name, created_at FROM website_login_events").fetchall()
+        conn.close()
+        assert [tuple(r) for r in saved] == [("42", "patreon:x", "2026-12-01T00:00:00Z")]
+    finally:
+        database.get_engine.cache_clear()

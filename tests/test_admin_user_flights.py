@@ -137,16 +137,14 @@ def test_moderation_states_warnings_and_reveals(client):
 def test_sign_ins_hide_ip_unless_owner(client, monkeypatch):
     c, _ = client
     conn = _db()
-    try:
-        conn.execute("ALTER TABLE website_login_events ADD COLUMN account_name TEXT")
-    except Exception:
-        pass
+    # The way api/flask_api.py _record_website_login writes them: ISO created_at, provider in account_name
     for i, (account, ua) in enumerate((
         ("", "Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/120 Safari/537"),
         ("patreon:bitty", "Mozilla/5.0 (iPhone; CPU iPhone OS 17) Version/17 Mobile Safari/604"),
     )):
-        conn.execute("INSERT INTO website_login_events (user_id, roles, ip_address, user_agent, logged_in_at, account_name) "
-                     "VALUES (?, '[]', ?, ?, ?, ?)", (DISCORD, f"10.0.0.{i}", ua, 1000 + i, account))
+        conn.execute("INSERT INTO website_login_events (user_id, roles, role_count, is_admin, is_mod, ip_address, user_agent, "
+                     "account_name, created_at) VALUES (?, '[]', 0, 0, 0, ?, ?, ?, ?)",
+                     (DISCORD, f"10.0.0.{i}", ua, account, f"1970-01-01T00:16:4{i}Z"))
     conn.commit()
     conn.close()
 
