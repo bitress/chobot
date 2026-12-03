@@ -1,0 +1,107 @@
+"""ChoBait honeypot (bots/cogs/chobait_cog.py): config storage, templates, exemptions."""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import discord
+import pytest
+
+from bots.cogs import chobait_cog as cb
+from utils import database
+from utils.config import Config
+from utils.database import connect_db
+
+
+@pytest.fixture()
+def db(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
+    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
+    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
+    database.get_engine.cache_clear()
+    monkeypatch.setattr(database, "_schema_ready", False)
+    with connect_db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO settings (key, value) VALUES ('autoreply_enabled', '1')")
+        conn.commit()
+    yield
+    database.get_engine.cache_clear()
+
+
+def test_config_roundtrip_and_update(db):
+    cfg = cb._default_config()
+    cfg.update(channels=[111], log_channel=222, action="ban", options=["no_dm", "bogus"])
+    cb.save_config(42, cfg)
+    cfg["count"] = 3
+    cb.save_config(42, cfg)
+
+    loaded = cb.load_all_configs()
+    assert list(loaded) == [42]          # other settings rows are ignored
+    got = loaded[42]
+    assert got["channels"] == [111] and got["log_channel"] == 222
+    assert got["action"] == "ban" and got["count"] == 3
+    assert got["options"] == ["no_dm"]   # unknown options dropped
+
+
+def test_normalize_repairs_bad_values():
+    cfg = cb._normalize({"action": "nuke", "channels": ["1", "2", "3", "4"], "messages": {"dm": "hi"}})
+    assert cfg["action"] == "softban"
+    assert cfg["channels"] == [1, 2, 3]
+    assert cfg["messages"] == {"warning": "", "dm": "hi", "log": ""}
+
+
+def test_render_and_defaults():
+    cfg = cb._normalize({"action": "kick"})
+    assert cb.message_text(cfg, "log") == cb.DEFAULT_LOG
+    out = cb.render(cb.DEFAULT_WARNING, {"action:text": "kicked"})
+    assert "**kicked**" in out and "{{" not in out
+
+
+def test_placeholder_values_cover_default_templates():
+    guild = SimpleNamespace(id=1, name="ChoPaeng")
+    user = SimpleNamespace(id=9, mention="<@9>", name="spam", global_name=None,
+                           created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    channel = SimpleNamespace(mention="<#5>", jump_url="https://discord.com/channels/1/5")
+    values = cb.placeholder_values(cb._default_config(), guild, user, channel)
+    for kind in ("warning", "dm", "log"):
+        assert "{{" not in cb.render(cb.message_text(cb._default_config(), kind), values), kind
+
+
+def test_validate_message():
+    assert cb.validate_message("dm", "") is None
+    assert "characters" in cb.validate_message("dm", "too short")
+    assert "must include" in cb.validate_message("log", "x" * 40)
+    assert cb.validate_message("log", "{{user:id}} got caught in the honeypot") is None
+
+
+def _member(**perms):
+    guild = SimpleNamespace(owner_id=1)
+    return SimpleNamespace(id=2, bot=False, guild=guild, roles=[SimpleNamespace(id=77)],
+                           guild_permissions=discord.Permissions(**perms))
+
+
+def test_exemptions():
+    cfg = cb._default_config()
+    assert cb.is_exempt(_member(), cfg) is None
+    assert cb.is_exempt(_member(administrator=True), cfg) == "administrator"
+    assert cb.is_exempt(_member(manage_messages=True), cfg) == "moderator"
+    cfg["exempt_roles"] = [77]
+    assert cb.is_exempt(_member(), cfg) == "exempt role"
+    owner = _member()
+    owner.id = 1
+    assert cb.is_exempt(owner, cb._default_config()) == "server owner"
+
+
+@pytest.mark.asyncio
+async def test_modals_build():
+    guild = SimpleNamespace(get_channel=lambda _id: None, get_role=lambda _id: None)
+    setup = cb.SetupModal(None, guild, cb._default_config())
+    assert len(setup.children) == 5
+    msgs = cb.MessagesModal(None, cb._default_config())
+    assert len(msgs.children) == 3
+
+
+@pytest.mark.asyncio
+async def test_counter_view_label():
+    cfg = cb._normalize({"action": "softban", "count": 1234})
+    (button,) = cb.counter_view(cfg).children
+    assert button.label == "Kicks: 1,234" and button.disabled

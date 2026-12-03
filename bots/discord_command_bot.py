@@ -45,6 +45,7 @@ from bots.nickname_panel import (
     register_nickname_commands,
 )
 from bots.cogs.control_panel_cog import ControlPanelCog
+from bots.cogs.chobait_cog import ChoBaitCog
 from bots.cogs.revive_cog import revive_island, revive_outcome
 from bots.dodo_reveal_panel import (
     can_use_panel as can_use_reveal_panel,
@@ -6446,6 +6447,7 @@ class DiscordCommandBot(commands.Bot):
             await setup_reveal_panel(self)  # staff Dodo reveal log: menus, paging, sticky repost
             self.add_view(SubRulesView())
             self.add_view(OrderRulesView())
+            await self.add_cog(ChoBaitCog(self))  # /chobait honeypot spam trap
 
         # Register DropBot persistent panels and slash-command group
         drop_bot_cog = DropBotCog(self)
