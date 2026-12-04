@@ -315,6 +315,8 @@ from api.admin_settings import admin_settings_bp
 app.register_blueprint(admin_settings_bp)
 from api.passport_stamps import passport_stamps_bp
 app.register_blueprint(passport_stamps_bp)
+from api.island_visits import island_visits_bp
+app.register_blueprint(island_visits_bp)
 init_dashboard_db()
 init_control_panel_db()
 record_service_status("flask", mode="api", status="running")
