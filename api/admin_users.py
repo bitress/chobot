@@ -113,6 +113,66 @@ def _access(links: list[dict], grant: str | None) -> dict:
     return {"level": higher_access(by_role, grant), "role": by_role, "grant": grant}
 
 
+# Where each tier is sold: Patreon tiers and the Twitch / YouTube channel memberships all arrive
+# as Discord roles; a website-only account gets them from its Patreon / Twitch login instead.
+TIER_PLATFORM = {
+    "ChoSoup": "patreon", "ChoColate": "patreon", "ChoFries": "patreon",
+    "ChoTato Club": "twitch",
+    "y ChoSoup": "youtube", "y ChoColate": "youtube", "y ChoTato": "youtube",
+}
+
+
+def _subscription(links: list[dict], live_roles: list[str] | None = None, checked_at: int | None = None) -> dict:
+    """What this account pays for, the way the site decides it (utils/unified_auth): Discord tier
+    roles, plus a Patreon / Twitch login's tier while it was confirmed recently. Staff aren't
+    counted as subscribers here, though they open every island.
+
+    live_roles replaces the stored Discord roles with ones just read from the server."""
+    from utils.unified_auth import PAID_PROVIDERS, TIER_PRIORITY, expand_roles, provider_tier_is_current
+
+    sources = []
+    for link in links:
+        provider = str(link.get("provider") or "").lower()
+        if provider == "discord":
+            live = live_roles is not None
+            roles = expand_roles(live_roles if live else _roles(link.get("roles_json")))
+            sources.append({
+                "provider": "discord",
+                "tiers": [r for r in roles if r in TIER_PRIORITY],
+                "booster": "Server Booster" in roles,
+                "current": True,
+                # Stored roles are re-saved whenever they change while the member uses the site,
+                # so without a live check they are "as of their last visit"
+                "checked_at": checked_at if live else None,
+                "live": live,
+            })
+        elif provider in PAID_PROVIDERS:
+            confirmed = link.get("tier_checked_at")
+            sources.append({
+                "provider": provider,
+                "tiers": [r for r in _roles(link.get("roles_json")) if r in TIER_PRIORITY],
+                "booster": False,
+                # The site stops counting a Patreon / Twitch tier a day after it was last confirmed
+                "current": provider_tier_is_current(confirmed),
+                "checked_at": int(confirmed) if confirmed else None,
+            })
+
+    active = [t for s in sources if s["current"] for t in s["tiers"]]
+    tier = max(active, key=TIER_PRIORITY.get) if active else None
+    return {
+        "tier": tier,
+        "level": TIER_PRIORITY.get(tier, 0) if tier else 0,
+        "platform": TIER_PLATFORM.get(tier) if tier else None,
+        "booster": any(s["booster"] for s in sources),
+        "sources": sources,
+    }
+
+
+def _subscription_brief(links: list[dict]) -> dict:
+    sub = _subscription(links)
+    return {k: sub[k] for k in ("tier", "level", "platform", "booster")}
+
+
 def _characters(conn, ids: list[str]) -> list[dict]:
     ph = ",".join("?" for _ in ids)
     rows = conn.execute(
@@ -162,6 +222,7 @@ def list_users():
     q = (request.args.get("q") or "").strip().lower()
     provider = (request.args.get("provider") or "").strip().lower()
     staff_only = request.args.get("staff") in ("1", "true")
+    subs_only = request.args.get("sub") in ("1", "true")
     sort = request.args.get("sort") if request.args.get("sort") in SORTS else "last_seen"
     try:
         limit = max(1, min(int(request.args.get("limit", 50) or 50), 200))
@@ -180,13 +241,14 @@ def list_users():
             ).fetchall()
         }
         links: dict[str, list[dict]] = {}
-        for p, pid, uid, username, avatar, email, roles_json, created in conn.execute(
-            "SELECT provider, provider_user_id, unified_user_id, username, avatar, email, roles_json, created_at "
-            "FROM user_provider_links"
+        for p, pid, uid, username, avatar, email, roles_json, created, tier_checked in conn.execute(
+            "SELECT provider, provider_user_id, unified_user_id, username, avatar, email, roles_json, created_at, "
+            "tier_checked_at FROM user_provider_links"
         ).fetchall():
             links.setdefault(str(uid), []).append({
                 "provider": str(p or "").lower(), "provider_user_id": str(pid or ""), "username": username,
                 "avatar": avatar, "email": email, "roles_json": roles_json, "created_at": created,
+                "tier_checked_at": tier_checked,
             })
         char_counts = {str(u): int(n) for u, n in conn.execute(
             "SELECT user_id, COUNT(*) FROM user_saved_characters GROUP BY user_id"
@@ -208,6 +270,9 @@ def list_users():
         access = _access(acc_links, grants.get(did) if did else None)
         if staff_only and not access["level"]:
             continue
+        subscription = _subscription_brief(acc_links)
+        if subs_only and not subscription["tier"]:
+            continue
         discord = next((l for l in acc_links if l["provider"] == "discord"), None)
         name = (discord or {}).get("username") or acc.get("name") or next((l["username"] for l in acc_links if l["username"]), None)
         if q:
@@ -226,6 +291,7 @@ def list_users():
             "last_seen_at": acc.get("updated_at") or created,
             "character_count": sum(char_counts.get(i, 0) for i in _all_ids(uid, acc_links)),
             "access": access,
+            "subscription": subscription,
         })
 
     if sort == "name":
@@ -276,10 +342,61 @@ def get_user(uid: str):
         } for l in links],
         "characters": characters,
         "access": _access(links, (grant or {}).get("access")),
+        "subscription": _subscription(links),
         "grant": grant,
         "is_self": _is_self(uid, links),
         "audit": audit,
     })
+
+
+@admin_users_bp.route("/<uid>/subscription", methods=["POST"])
+@require_admin_auth
+def check_subscription(uid: str):
+    """Ask Discord, Patreon and Twitch for this account's subscription now, save what they say
+    (as a sign-in would), and return it. Any source that can't be reached keeps its stored value
+    and is named in `unavailable`."""
+    from utils.discord_membership import DiscordNotGuildMember, fetch_guild_member_snapshot
+    from utils.provider_auth import refresh_linked_tiers
+    from utils.unified_auth import persist_discord_roles
+
+    loaded = _load(uid)
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, links = loaded
+    conn.close()
+
+    now = int(time.time())
+    unavailable: list[str] = []
+    in_server: bool | None = None
+    live_roles: list[str] | None = None
+    did = _discord_id(links)
+    if did:
+        try:
+            live_roles = fetch_guild_member_snapshot(did)["roles"]
+            in_server = True
+            persist_discord_roles(did, live_roles)
+        except DiscordNotGuildMember:
+            # Left the server: no roles now, so no Discord tier. The stored roles are left alone;
+            # their next sign-in handles that, as it always has.
+            live_roles, in_server = [], False
+        except Exception as exc:
+            logger.warning("[AdminUsers] Live Discord roles for %s failed: %s", uid, exc)
+            unavailable.append("discord")
+
+    if any(str(l.get("provider") or "").lower() in ("patreon", "twitch") for l in links):
+        try:
+            unavailable += sorted(refresh_linked_tiers(uid, force=True).failed)
+        except Exception as exc:
+            logger.warning("[AdminUsers] Patreon/Twitch re-check for %s failed: %s", uid, exc)
+            unavailable.append("patreon/twitch")
+
+    loaded = _load(uid)  # re-read: the checks above rewrote the links
+    if loaded is None:
+        return _not_found()
+    conn, _account_row, links = loaded
+    conn.close()
+    sub = _subscription(links, live_roles=live_roles, checked_at=now)
+    return jsonify({**sub, "checked_at": now, "in_server": in_server, "unavailable": unavailable})
 
 
 FLIGHT_STATUSES = ("pending", "unchecked", "authorised", "actioned", "dismissed")
@@ -703,7 +820,7 @@ def sign_out_user(uid: str):
 
 @admin_users_bp.route("/<uid>/unlink/<provider>", methods=["POST"])
 @require_admin_auth
-def unlink_user_provider(uid: str, provider: str):
+def unlink_user_provider(uid: str, prov ider: str):
     from utils.unified_auth import PAID_PROVIDERS, unlink_blocker, unlink_provider_from_unified_account
 
     provider = provider.lower()
