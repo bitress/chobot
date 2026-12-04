@@ -294,9 +294,13 @@ def _count(conn, sql: str, params: tuple) -> int:
         return 0
 
 
+def _order_ids(user_id: str, order_user_ids: list[str]) -> list[str]:
+    return list(dict.fromkeys(i for i in order_user_ids if i)) or [user_id]
+
+
 def gather_metrics(conn, user_id: str, order_user_ids: list[str], streak: Streak) -> dict[str, int]:
     """The numbers each stamp counts, straight from the database."""
-    order_ids = list(dict.fromkeys(i for i in order_user_ids if i)) or [user_id]
+    order_ids = _order_ids(user_id, order_user_ids)
     id_marks = ",".join("?" for _ in order_ids)
     status_marks = ",".join("?" for _ in DELIVERED_ORDER_STATUSES)
     metrics = {
@@ -328,19 +332,91 @@ def earned_stamps(conn, user_id: str) -> dict[str, int]:
     return {str(r["achievement_id"]): int(r["earned_at"] or 0) for r in rows}
 
 
-def award_stamps(conn, user_id: str, metrics: dict[str, int], earned: dict[str, int]) -> list[Stamp]:
-    """Insert every stamp whose goal is met and that isn't earned yet. Returns the new ones. Caller commits."""
+def _epoch(value: Any) -> int | None:
+    """Unix seconds from an epoch number, a datetime, or an ISO string (naive values are UTC, as the API writes them)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        secs = float(value)
+        return int(secs / 1000) if secs > 1e11 else int(secs)   # tolerate milliseconds
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if text.isdigit():
+            return _epoch(int(text))
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def milestone_time(conn, stamp: Stamp, user_id: str, order_user_ids: list[str]) -> int | None:
+    """When the member actually reached `stamp`'s goal, from the rows that count toward it.
+
+    Orders: when the goal-th delivered order was placed. Collection: when the goal-th item was added.
+    Museum wing: when the last critter of the wing was first caught. None when the rows don't say
+    (streak stamps are earned at the check-in that reaches them, so "now" is already right).
+    """
+    nth = int(stamp.goal) - 1
+    try:
+        if stamp.metric == "orders":
+            ids = _order_ids(user_id, order_user_ids)
+            id_marks = ",".join("?" for _ in ids)
+            status_marks = ",".join("?" for _ in DELIVERED_ORDER_STATUSES)
+            row = conn.execute(
+                f"SELECT created_at FROM order_bot_queue WHERE user_id IN ({id_marks}) AND status IN ({status_marks}) "
+                f"ORDER BY created_at ASC LIMIT 1 OFFSET {nth}",
+                tuple(ids) + DELIVERED_ORDER_STATUSES,
+            ).fetchone()
+            return _epoch(row[0]) if row else None
+        if stamp.metric == "collection":
+            row = conn.execute(
+                f"SELECT created_at FROM user_collection_items WHERE user_id = ? "
+                f"ORDER BY created_at ASC, id ASC LIMIT 1 OFFSET {nth}",
+                (user_id,),
+            ).fetchone()
+            return _epoch(row[0]) if row else None
+        wing = critter_categories().get(stamp.metric)
+        if wing:
+            rows = conn.execute(
+                "SELECT critter_name, caught_at FROM user_caught_critters WHERE user_id = ?", (user_id,)
+            ).fetchall()
+            first_caught: dict[str, int] = {}
+            for r in rows:
+                name = str(r["critter_name"] or "").strip().lower()
+                ts = _epoch(r["caught_at"])
+                if name in wing and ts is not None and (name not in first_caught or ts < first_caught[name]):
+                    first_caught[name] = ts
+            return max(first_caught.values()) if len(first_caught) == len(wing) else None
+    except Exception as exc:
+        logger.warning("[PassportStamps] could not date %s for %s: %s", stamp.id, user_id, exc)
+    return None
+
+
+def award_stamps(conn, user_id: str, metrics: dict[str, int], earned: dict[str, int],
+                 order_user_ids: list[str] | None = None) -> list[Stamp]:
+    """Insert every stamp whose goal is met and that isn't earned yet. Returns the new ones. Caller commits.
+
+    Each stamp is dated when the goal was really reached (milestone_time), so stamps backfilled for
+    long-time members show when they placed that order or caught that critter, not today.
+    """
     now = int(time.time())
     new: list[Stamp] = []
     for stamp in STAMPS:
         if stamp.id in earned or metrics.get(stamp.metric, 0) < stamp.goal:
             continue
+        when = milestone_time(conn, stamp, user_id, order_user_ids or [])
+        earned_at = min(when, now) if when else now
         cur = conn.execute(
             "INSERT OR IGNORE INTO user_achievements (user_id, achievement_id, earned_at) VALUES (?, ?, ?)",
-            (user_id, stamp.id, now),
+            (user_id, stamp.id, earned_at),
         )
         if cur.rowcount:
-            earned[stamp.id] = now
+            earned[stamp.id] = earned_at
             new.append(stamp)
     return new
 
@@ -433,5 +509,5 @@ def refresh(conn, user_id: str, order_user_ids: list[str], today: date,
         streak, frame = load_streak(conn, user_id)
     metrics = gather_metrics(conn, user_id, order_user_ids, streak)
     earned = earned_stamps(conn, user_id)
-    new = award_stamps(conn, user_id, metrics, earned)
+    new = award_stamps(conn, user_id, metrics, earned, order_user_ids)
     return build_payload(conn, user_id, today, streak, frame, metrics, earned), new

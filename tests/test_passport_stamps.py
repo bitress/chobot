@@ -209,6 +209,63 @@ def test_milestones_come_from_the_database(client):
     assert len(_rows("SELECT * FROM user_in_app_notifications")) == 1
 
 
+def _ts(iso: str) -> int:
+    return int(datetime.fromisoformat(iso).replace(tzinfo=timezone.utc).timestamp())
+
+
+def test_stamps_are_dated_when_the_goal_was_reached(client):
+    uid = USER["user_id"]
+    # Orders: the first delivered one (by when it was placed), not a cancelled earlier one, not today
+    for oid, status, placed in (("a", "cancelled", "2025-01-02T10:00:00"), ("b", "completed", "2025-03-14T18:30:00"),
+                                ("c", "sent", "2025-06-01T09:00:00")):
+        _sql("INSERT INTO order_bot_queue (id, user_id, command, order_type, status, queue_position, "
+             "estimated_minutes, created_at, updated_at) VALUES (?, ?, 'x', 'order', ?, 1, 1, ?, ?)",
+             (oid, USER["discord_id"], status, _ts(placed), _ts(placed) + 300))
+    # Collection: the 100th item added (ISO strings, as the API writes them)
+    for i in range(120):
+        added = (datetime(2025, 5, 1) + timedelta(days=i)).isoformat()
+        _sql("INSERT INTO user_collection_items (user_id, item_id, created_at) VALUES (?, ?, ?)", (uid, f"i{i}", added))
+    # Deep sea wing: the day the last one was first caught; a later re-catch in the other hemisphere doesn't count
+    sea = sorted(ps.critter_categories()["sea"])
+    for i, name in enumerate(sea):
+        caught = (datetime(2025, 7, 1) + timedelta(days=i)).isoformat()
+        _sql("INSERT INTO user_caught_critters (user_id, critter_name, hemisphere, caught_at) VALUES (?, ?, 'north', ?)",
+             (uid, name.title(), caught))
+    _sql("INSERT INTO user_caught_critters (user_id, critter_name, hemisphere, caught_at) VALUES (?, ?, 'south', ?)",
+         (uid, sea[-1].title(), "2026-01-01T00:00:00"))
+
+    body = client.get(f"/api/user/passport-stamps?date={_today()}").get_json()
+    when = {s["id"]: s["earnedAt"] for s in body["stamps"] if s["earned"]}
+    assert when == {
+        "first_flight": _ts("2025-03-14T18:30:00"),
+        "collector_100": _ts((datetime(2025, 5, 1) + timedelta(days=99)).isoformat()),
+        "museum_sea": _ts((datetime(2025, 7, 1) + timedelta(days=len(sea) - 1)).isoformat()),
+    }
+
+    # A streak stamp is dated at the check-in that reached it
+    conn = connect_db()
+    try:
+        today = datetime.now(timezone.utc).date()
+        for n in range(6, 0, -1):
+            ps.check_in(conn, uid, today - timedelta(days=n))
+        conn.commit()
+    finally:
+        conn.close()
+    before = int(datetime.now(timezone.utc).timestamp())
+    r = client.post("/api/user/passport-stamps/check-in", json={"date": _today()}).get_json()
+    assert r["newStamps"] == ["streak_7"]
+    assert next(s for s in r["stamps"] if s["id"] == "streak_7")["earnedAt"] >= before
+
+
+def test_epoch_reads_every_stored_format():
+    assert ps._epoch(1787369206) == 1787369206
+    assert ps._epoch(1787369206415) == 1787369206          # milliseconds
+    assert ps._epoch("2025-03-14T18:30:00") == _ts("2025-03-14T18:30:00")
+    assert ps._epoch("2025-03-14T18:30:00.123456") == _ts("2025-03-14T18:30:00")
+    assert ps._epoch(datetime(2025, 3, 14, 18, 30)) == _ts("2025-03-14T18:30:00")
+    assert ps._epoch(None) is None and ps._epoch("soon") is None
+
+
 def test_frames_must_be_unlocked(client):
     put = lambda f: client.put("/api/user/passport-stamps/frame", json={"frame": f})
     assert put("nope").status_code == 400
