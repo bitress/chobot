@@ -820,7 +820,7 @@ def sign_out_user(uid: str):
 
 @admin_users_bp.route("/<uid>/unlink/<provider>", methods=["POST"])
 @require_admin_auth
-def unlink_user_provider(uid: str, prov ider: str):
+def unlink_user_provider(uid: str, provider: str):
     from utils.unified_auth import PAID_PROVIDERS, unlink_blocker, unlink_provider_from_unified_account
 
     provider = provider.lower()
