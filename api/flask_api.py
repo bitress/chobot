@@ -313,6 +313,8 @@ app.register_blueprint(public_announcements_bp)
 app.register_blueprint(admin_announcements_bp)
 from api.admin_settings import admin_settings_bp
 app.register_blueprint(admin_settings_bp)
+from api.passport_stamps import passport_stamps_bp
+app.register_blueprint(passport_stamps_bp)
 init_dashboard_db()
 init_control_panel_db()
 record_service_status("flask", mode="api", status="running")

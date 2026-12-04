@@ -622,3 +622,50 @@ class IslandDropbotPanel(Base):
     message_id: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[str | None] = mapped_column(String(64))
 
+
+
+class UserCheckin(Base):
+    """One row per day a member stamped their passport (utils/passport_stamps.py).
+
+    `day` is the member's local calendar date (YYYY-MM-DD). is_grace=1 marks a missed day that a
+    grace ticket covered: it keeps the streak alive but is not counted as a check-in.
+    """
+    __tablename__ = "user_checkins"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    day: Mapped[str] = mapped_column(String(10), nullable=False)
+    is_grace: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_user_checkins_uid_day", "user_id", "day", unique=True),
+    )
+
+
+class UserPassportProgress(Base):
+    """Daily streak totals and the equipped passport frame, one row per member."""
+    __tablename__ = "user_passport_progress"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    current_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    longest_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    total_checkins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_checkin_day: Mapped[str | None] = mapped_column(String(10))
+    grace_tickets: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    equipped_frame: Mapped[str | None] = mapped_column(String(32))
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+
+
+class UserAchievement(Base):
+    """A passport stamp (milestone) a member has earned. Ids are defined in utils/passport_stamps.py."""
+    __tablename__ = "user_achievements"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    achievement_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    earned_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_user_achievements_uid_aid", "user_id", "achievement_id", unique=True),
+    )
