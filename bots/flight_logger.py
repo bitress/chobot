@@ -287,35 +287,9 @@ async def _ensure_mysql_autoincrement_tables(db) -> None:
 
 # --- DATABASE HELPERS ---
 async def init_db():
-    """Initializes the database schema."""
+    """Upgrade older databases: add newer columns and fix defaults (tables are declared in utils/db_models.py)."""
     async with connect_async_db() as db:
         await _repair_sqlite_autoincrement_tables(db)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS island_visits (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ign TEXT NOT NULL,
-                origin_island TEXT NOT NULL,
-                destination TEXT NOT NULL,
-                user_id INTEGER,
-                guild_id INTEGER,
-                authorized INTEGER NOT NULL DEFAULT 0,
-                timestamp INTEGER NOT NULL,
-                island_type TEXT NOT NULL DEFAULT 'sub',
-                has_island_access INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS warnings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                guild_id INTEGER,
-                reason TEXT,
-                mod_id INTEGER,
-                timestamp INTEGER,
-                visit_id INTEGER REFERENCES island_visits(id),
-                action_type TEXT NOT NULL DEFAULT 'WARN'
-            )
-        """)
         # Migrate existing databases: add visit_id column if it doesn't exist
         try:
             await db.execute("ALTER TABLE warnings ADD COLUMN visit_id INTEGER REFERENCES island_visits(id)")
@@ -394,42 +368,11 @@ async def init_db():
                     "[FLIGHT] Could not normalize island_visits.review_status default: %s",
                     exc,
                 )
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS dodo_reveal_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                island_clean TEXT NOT NULL,
-                channel_id TEXT,
-                message_url TEXT NOT NULL,
-                username TEXT,
-                nickname TEXT,
-                created_at INTEGER NOT NULL,
-                source VARCHAR(16) DEFAULT NULL
-            )
-        """)
         # Where the reveal happened ('website' or 'discord'); NULL for rows logged before tracking
         try:
             await db.execute("ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL")
         except Exception:
             pass  # Column already exists
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS member_identity_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                guild_id INTEGER,
-                event_type TEXT NOT NULL,
-                old_display_name TEXT,
-                new_display_name TEXT,
-                created_at INTEGER NOT NULL
-            )
-        """)
-        try:
-            await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_member_identity_events_user_guild_ts "
-                "ON member_identity_events (user_id, guild_id, created_at)"
-            )
-        except Exception as exc:
-            logger.debug(f"[FLIGHT] member_identity_events index check skipped: {exc}")
         await _ensure_mysql_autoincrement_tables(db)
         await db.commit()
 

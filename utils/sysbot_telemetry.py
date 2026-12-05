@@ -135,64 +135,12 @@ _DB_INITIALIZED = False
 
 
 def ensure_telemetry_schema() -> None:
-    """Ensure SQLite tables for activity logs and villager injections exist."""
+    """Load the last ingested event id per island (tables are declared in utils/db_models.py)."""
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
 
     with connect_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS island_events_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id INTEGER,
-                island_name VARCHAR(128) NOT NULL,
-                event_type VARCHAR(64) NOT NULL,
-                message TEXT NOT NULL,
-                player VARCHAR(128),
-                origin_island VARCHAR(128),
-                dodo_code VARCHAR(16),
-                network_id VARCHAR(64),
-                timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_island_events_name_ts ON island_events_log(island_name, timestamp);")
-        except Exception as exc:
-            logger.debug("Telemetry index note (island_events_name_ts): %s", exc)
-
-        try:
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_island_event_id ON island_events_log(island_name, event_id);")
-        except Exception as exc:
-            logger.debug("Telemetry unique index note (uq_island_event_id): %s", exc)
-
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_island_events_type ON island_events_log(event_type);")
-        except Exception as exc:
-            logger.debug("Telemetry index note (island_events_type): %s", exc)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS villager_injections_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                island_name VARCHAR(128) NOT NULL,
-                villager_name VARCHAR(128) NOT NULL,
-                plot_number INTEGER NOT NULL,
-                requested_by_user_id VARCHAR(64),
-                status VARCHAR(32) NOT NULL DEFAULT 'queued',
-                response_message TEXT,
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_villager_inj_island_ts ON villager_injections_log(island_name, created_at);")
-        except Exception as exc:
-            logger.debug("Telemetry index note (villager_inj_island_ts): %s", exc)
-
-        # Ensure island_visits has destination and timestamp index
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_island_visits_dest_ts ON island_visits(destination, timestamp);")
-        except Exception as exc:
-            logger.debug("Telemetry index note (island_visits_dest_ts): %s", exc)
-
         # Seed _LAST_EVENT_IDS from existing records to prevent duplicate event ingestion on restart
         try:
             cur = conn.execute("SELECT island_name, MAX(event_id) as max_id FROM island_events_log GROUP BY island_name")

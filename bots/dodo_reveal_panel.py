@@ -639,27 +639,10 @@ def is_panel_message(message: discord.Message) -> bool:
     return any(cid.startswith("dodolog:") for cid in _custom_ids(message))
 
 
-def _init_panel_table() -> None:
-    from utils.database import connect_db
-
-    with connect_db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS dodo_reveal_panels (
-                channel_id VARCHAR(32) PRIMARY KEY,
-                message_id VARCHAR(32) NOT NULL,
-                updated_at BIGINT NOT NULL
-            )
-            """
-        )
-        conn.commit()
-
-
 def load_panels() -> dict[int, int]:
     """channel_id -> message_id of every deployed reveal log panel."""
     from utils.database import connect_db
 
-    _init_panel_table()
     with connect_db() as conn:
         rows = conn.execute("SELECT channel_id, message_id FROM dodo_reveal_panels").fetchall()
     panels: dict[int, int] = {}
@@ -674,7 +657,6 @@ def load_panels() -> dict[int, int]:
 def save_panel(channel_id: int, message_id: int) -> None:
     from utils.database import connect_db
 
-    _init_panel_table()
     with connect_db() as conn:
         conn.execute(
             """
@@ -689,7 +671,6 @@ def save_panel(channel_id: int, message_id: int) -> None:
 def forget_panel(channel_id: int) -> None:
     from utils.database import connect_db
 
-    _init_panel_table()
     with connect_db() as conn:
         conn.execute("DELETE FROM dodo_reveal_panels WHERE channel_id = ?", (str(channel_id),))
         conn.commit()

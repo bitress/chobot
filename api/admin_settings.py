@@ -23,7 +23,7 @@ from flask import Blueprint, jsonify, request
 from api.control_panel import _get_current_user
 from utils.dashboard_access import can_manage_settings
 from utils.database import connect_db
-from utils.ops_status import AD_PROVIDERS, _ensure_settings_table
+from utils.ops_status import AD_PROVIDERS
 
 logger = logging.getLogger("AdminSettings")
 
@@ -169,7 +169,6 @@ def _bad_key(key: str):
 def list_settings():
     conn = connect_db()
     try:
-        _ensure_settings_table(conn)
         rows = conn.execute('SELECT "key", value FROM settings ORDER BY "key"').fetchall()
     finally:
         conn.close()
@@ -196,7 +195,6 @@ def save_setting(key: str):
     expected = body.get("expected")
     conn = connect_db()
     try:
-        _ensure_settings_table(conn)
         old = _current(conn, key)
         if check and (old != (None if expected is None else str(expected))):
             msg = ("This setting already exists." if expected is None
@@ -231,7 +229,6 @@ def delete_setting(key: str):
         return jsonify({"error": "Type the key to confirm", "code": "confirm_required"}), 400
     conn = connect_db()
     try:
-        _ensure_settings_table(conn)
         old = _current(conn, key)
         if old is None:
             return jsonify({"error": "Setting not found", "code": "not_found"}), 404

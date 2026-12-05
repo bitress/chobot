@@ -53,17 +53,6 @@ def _session_user_id(user_data: dict) -> str | None:
 
 def _ensure_auth_token_table(conn) -> None:
     global _user_id_column_ready, _user_id_column_retry_at
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS auth_tokens (
-            token_hash VARCHAR(64) PRIMARY KEY,
-            user_json TEXT NOT NULL,
-            expires_at INTEGER NOT NULL,
-            created_at INTEGER NOT NULL,
-            user_id VARCHAR(128) DEFAULT NULL
-        )
-        """
-    )
     if _user_id_column_ready or time.time() < _user_id_column_retry_at:
         return
     _user_id_column_retry_at = time.time() + 600
@@ -81,7 +70,6 @@ def _ensure_auth_token_table(conn) -> None:
         except Exception as exc:
             logger.warning("Could not add auth_tokens.user_id; revocation keeps scanning: %s", exc)
             return
-    _create_index(conn, "ix_auth_tokens_expires_at", "expires_at")
     _create_index(conn, "ix_auth_tokens_user_id", "user_id")
     _backfill_user_ids(conn)
     _user_id_column_ready = True

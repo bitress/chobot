@@ -1,12 +1,23 @@
-"""SQLAlchemy models for ChoBot's application database."""
+"""SQLAlchemy models for ChoBot's application database.
+
+Every table the app uses is declared here; utils/database.py ensure_schema() creates missing ones.
+
+Code must not CREATE TABLE on its own. Columns added after a table first shipped are listed here too,
+and still added to older databases by the ALTER TABLE migrations next to the code that uses them.
+"""
 
 from __future__ import annotations
 
-from sqlalchemy import BigInteger, Float, Integer, String, Text, Index, UniqueConstraint
+from sqlalchemy import BigInteger, DateTime, Float, Integer, String, Text, Index, UniqueConstraint, text
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.schema import DefaultClause
+from sqlalchemy.sql.schema import ScalarElementColumnDefault
 
 LongText = Text().with_variant(LONGTEXT, "mysql", "mariadb")
+# BIGINT AUTO_INCREMENT on MySQL; on SQLite only INTEGER PRIMARY KEY auto-increments
+AutoId = BigInteger().with_variant(Integer, "sqlite")
+NOW = text("CURRENT_TIMESTAMP")
 
 
 class Base(DeclarativeBase):
@@ -82,11 +93,20 @@ class IslandVisit(Base):
     handled_at: Mapped[int | None] = mapped_column(BigInteger)
     match_score: Mapped[int | None] = mapped_column(Integer)
     correlated_reveal_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Written by bots/flight_logger.py: why it authorised or flagged the visit
+    logger_verdict: Mapped[str | None] = mapped_column(String(48))
+    logger_detail: Mapped[str | None] = mapped_column(Text)
+    # The #flight-logs alert for the visit, edited when the web resolves it
+    alert_channel_id: Mapped[str | None] = mapped_column(String(32))
+    alert_message_id: Mapped[str | None] = mapped_column(String(32))
+    investigating_by: Mapped[str | None] = mapped_column(String(64))
+    investigating_at: Mapped[int | None] = mapped_column(BigInteger)
 
     __table_args__ = (
         Index("ix_island_visits_user_guild_ts", "user_id", "guild_id", "timestamp"),
         Index("ix_island_visits_ign_ts", "ign", "timestamp"),
         Index("ix_island_visits_review_status", "review_status"),
+        Index("ix_island_visits_dest_ts", "destination", "timestamp"),
     )
 
 
@@ -103,6 +123,9 @@ class Warning(Base):
     action_type: Mapped[str] = mapped_column(String(64), nullable=False, default="WARN", index=True)
     # Website account (e.g. cp_usr_…) for members outside the Discord server
     web_user_id: Mapped[str | None] = mapped_column(String(64))
+    r1_reminder_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    acknowledged_at: Mapped[int | None] = mapped_column(BigInteger)
+    mod_name: Mapped[str | None] = mapped_column(String(255))
 
     __table_args__ = (
         Index("ix_warnings_user_guild_ts", "user_id", "guild_id", "timestamp"),
@@ -123,6 +146,10 @@ class DodoRevealMessage(Base):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     # Where the reveal happened: 'website' or 'discord' (NULL for rows logged before tracking)
     source: Mapped[str | None] = mapped_column(String(16))
+
+    __table_args__ = (
+        Index("idx_dodo_reveal_island_id", "island_clean", "id"),
+    )
 
 
 class MemberIdentityEvent(Base):
@@ -236,7 +263,7 @@ class CommunityLoadout(Base):
     updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
     __table_args__ = (
-        Index("ix_community_loadouts_upvotes", "upvotes"),
+        Index("ix_community_loadouts_upvotes", "upvotes", "created_at"),
         Index("ix_community_loadouts_category", "category"),
     )
 
@@ -330,9 +357,11 @@ class OrderBotQueue(Base):
     message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    # Lets a signed-out visitor follow their own order (api/flask_api.py)
+    guest_token_hash: Mapped[str | None] = mapped_column(String(64))
 
     __table_args__ = (
-        Index("ix_order_bot_queue_user_status", "user_id", "status"),
+        Index("ix_order_bot_queue_user_status", "user_id", "status", "created_at"),
     )
 
 
@@ -365,31 +394,44 @@ class UserCustomPreset(Base):
     created_at: Mapped[str] = mapped_column(String(64), nullable=False)
     updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
+    __table_args__ = (
+        Index("ix_user_custom_presets_user", "user_id", "updated_at"),
+    )
+
 
 class SharedPocket(Base):
+    """A pocket someone shared by link (api/flask_api.py /api/pockets/share)."""
     __tablename__ = "shared_pockets"
 
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
-    user_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    username: Mapped[str | None] = mapped_column(String(255))
-    items_json: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
-    villager: Mapped[str | None] = mapped_column(String(255))
-    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
-    expires_at: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, default="ACNH Pocket")
+    order_items: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
+    drop_items: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
+    created_by: Mapped[str | None] = mapped_column(String(255))
+    views: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class PocketBundle(Base):
+    """A curated item bundle (api/flask_api.py /api/bundles); views/orders count distinct viewers per day."""
     __tablename__ = "pocket_bundles"
 
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, default="")
-    category: Mapped[str] = mapped_column(String(64), nullable=False, default="General")
-    items_json: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
-    villager: Mapped[str | None] = mapped_column(String(255))
-    created_by: Mapped[str | None] = mapped_column(String(255), default="Admin")
-    is_official: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="Popular")
+    icon: Mapped[str] = mapped_column(String(64), nullable=False, default="fa-box-open")
+    is_official: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[str | None] = mapped_column(String(255))
+    order_items: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
+    drop_items: Mapped[str] = mapped_column(LongText, nullable=False, default="[]")
+    starts_at: Mapped[int | None] = mapped_column(BigInteger)
+    ends_at: Mapped[int | None] = mapped_column(BigInteger)
+    repeat_yearly: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    views: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    orders: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
     __table_args__ = (
         Index("ix_pocket_bundles_cat", "category", "is_official"),
@@ -571,6 +613,7 @@ class UserModerationStatus(Base):
     is_active: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     reverted_at: Mapped[int | None] = mapped_column(BigInteger)
     reverted_by: Mapped[str | None] = mapped_column(String(255))
+    mod_name: Mapped[str | None] = mapped_column(String(255))
 
     __table_args__ = (
         Index("ix_mod_status_user", "user_id", "is_active"),
@@ -627,3 +670,431 @@ class UserAchievement(Base):
     __table_args__ = (
         Index("ix_user_achievements_uid_aid", "user_id", "achievement_id", unique=True),
     )
+
+
+# --------------------------------------------------------------------------------------------
+# Tables that used to be created by CREATE TABLE statements in the code that uses them.
+# --------------------------------------------------------------------------------------------
+
+class CodeSharingAlert(Base):
+    """utils/code_sharing.py: how many strangers used a revealer's Dodo code, and when staff were told."""
+    __tablename__ = "code_sharing_alerts"
+
+    revealer_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    strangers: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    alerted_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+
+class CommunityEventDaily(Base):
+    """api/flask_api.py: community activity counts per day and kind."""
+    __tablename__ = "community_event_daily"
+
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class CommunityLoadoutView(Base):
+    """One viewer of a community loadout per day (dedupes community_loadouts.views)."""
+    __tablename__ = "community_loadout_views"
+
+    loadout_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    viewer: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+
+    __table_args__ = (Index("ix_loadout_views_day", "day"),)
+
+
+class PocketBundleView(Base):
+    """One viewer of a bundle per day (dedupes pocket_bundles.views)."""
+    __tablename__ = "pocket_bundle_views"
+
+    bundle_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    viewer: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+
+    __table_args__ = (Index("ix_bundle_views_day", "day"),)
+
+
+class PocketBundleOrder(Base):
+    """One orderer of a bundle per day (dedupes pocket_bundles.orders)."""
+    __tablename__ = "pocket_bundle_orders"
+
+    bundle_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    orderer: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+
+    __table_args__ = (Index("ix_bundle_orders_day", "day"),)
+
+
+class SiteVisitDaily(Base):
+    __tablename__ = "site_visit_daily"
+
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    visits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ControlPanelAudit(Base):
+    """Island bot control actions from Discord and the web (bots/cogs/control_panel_cog.py)."""
+    __tablename__ = "control_panel_audit"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    island_name: Mapped[str | None] = mapped_column(String(128))
+    action: Mapped[str | None] = mapped_column(Text)
+    user_id: Mapped[str | None] = mapped_column(String(64))
+    user_name: Mapped[str | None] = mapped_column(Text)
+    ok: Mapped[int | None] = mapped_column(Integer)
+    message: Mapped[str | None] = mapped_column(Text)
+    created_at = mapped_column(DateTime, server_default=NOW)
+
+
+class ControlPanelDiscordSync(Base):
+    """Discord side effects (DM, case log, alert edit) of a web moderation action (api/control_panel.py)."""
+    __tablename__ = "control_panel_discord_sync"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    visit_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    case_id: Mapped[str | None] = mapped_column(String(32))
+    dm_status: Mapped[str | None] = mapped_column(String(16))
+    case_log_url: Mapped[str | None] = mapped_column(Text)
+    case_log_status: Mapped[str | None] = mapped_column(String(16))
+    alert_status: Mapped[str | None] = mapped_column(String(16))
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (Index("ix_cp_discord_sync_visit", "visit_id"),)
+
+
+class DashboardStaffGrant(Base):
+    """utils/dashboard_access.py: Mod Console access granted to a Discord member by an admin."""
+    __tablename__ = "dashboard_staff_grants"
+
+    discord_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    access: Mapped[str] = mapped_column(String(16), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text)
+    granted_by: Mapped[str | None] = mapped_column(String(64))
+    granted_by_name: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class DodoRevealPanel(Base):
+    __tablename__ = "dodo_reveal_panels"
+
+    channel_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class IslandControlPanel(Base):
+    __tablename__ = "island_control_panels"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    island_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    message_id: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[str | None] = mapped_column(String(64))
+
+
+class IslandStatusPanel(Base):
+    __tablename__ = "island_status_panels"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class OrderBotPanel(Base):
+    __tablename__ = "order_bot_panels"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class IslandEchoSetting(Base):
+    """Which SysBot events are echoed to an island's Discord channel (bots/cogs/control_panel_cog.py)."""
+    __tablename__ = "island_echo_settings"
+
+    island_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    echo_dodo: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    echo_arrivals: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    echo_updates: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[str | None] = mapped_column(String(64))
+
+
+class IslandDropsLog(Base):
+    """Item drop requests sent to island bots (bots/cogs/dropbot, api/flask_api.py)."""
+    __tablename__ = "island_drops_log"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    island_name: Mapped[str | None] = mapped_column(String(128))
+    items: Mapped[str | None] = mapped_column(Text)
+    requested_by_user_id: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str | None] = mapped_column(Text)
+    response_message: Mapped[str | None] = mapped_column(Text)
+    created_at = mapped_column(DateTime, server_default=NOW)
+
+    __table_args__ = (Index("idx_island_drops_log_island_id", "island_name", "id"),)
+
+
+class VillagerInjectionsLog(Base):
+    """Villager injection requests sent to island bots (bots/cogs/dropbot, api/flask_api.py)."""
+    __tablename__ = "villager_injections_log"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    island_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    villager_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    plot_number: Mapped[int | None] = mapped_column(Integer)
+    requested_by_user_id: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str | None] = mapped_column(String(32), default="queued")
+    response_message: Mapped[str | None] = mapped_column(Text)
+    created_at = mapped_column(DateTime, nullable=False, server_default=NOW)
+
+    __table_args__ = (
+        Index("idx_villager_inj_island_id", "island_name", "id"),
+        Index("ix_villager_inj_island_ts", "island_name", "created_at"),
+    )
+
+
+class IslandEventLog(Base):
+    """Events read from each island's SysBot (utils/sysbot_telemetry.py)."""
+    __tablename__ = "island_events_log"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    event_id: Mapped[int | None] = mapped_column(BigInteger)
+    island_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    player: Mapped[str | None] = mapped_column(String(128))
+    origin_island: Mapped[str | None] = mapped_column(String(128))
+    dodo_code: Mapped[str | None] = mapped_column(String(16))
+    network_id: Mapped[str | None] = mapped_column(String(64))
+    timestamp = mapped_column(DateTime, nullable=False, server_default=NOW)
+
+    __table_args__ = (
+        Index("ix_island_events_name_ts", "island_name", "timestamp"),
+        Index("uq_island_event_id", "island_name", "event_id", unique=True),
+        Index("ix_island_events_type", "event_type"),
+    )
+
+
+class DropbotCart(Base):
+    __tablename__ = "dropbot_carts"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    island_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SanrioWizardState(Base):
+    __tablename__ = "sanrio_wizard_state"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    island_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    target_villager: Mapped[str] = mapped_column(Text, nullable=False)
+    placeholder_villager: Mapped[str] = mapped_column(Text, nullable=False)
+    step1_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[int | None] = mapped_column(BigInteger)
+    plot: Mapped[int | None] = mapped_column(Integer)
+
+
+class ModerationBanIdentifier(Base):
+    """utils/ban_identifiers.py: identifiers (IGN, island, ...) recorded with a ban, to catch alts."""
+    __tablename__ = "moderation_ban_identifiers"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    status_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    account_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    value: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_ban_ident_kind_value", "kind", "value"),
+        Index("ix_ban_ident_status", "status_id"),
+    )
+
+
+class OrderBotCart(Base):
+    __tablename__ = "order_bot_carts"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class OrderBotLoadout(Base):
+    __tablename__ = "order_bot_loadouts"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class OrderBotDiscordOrder(Base):
+    __tablename__ = "order_bot_discord_orders"
+
+    order_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text)
+    dm_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cart: Mapped[str | None] = mapped_column(Text)
+    next_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class OrderBotNotify(Base):
+    __tablename__ = "order_bot_notify"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UnifiedAccount(Base):
+    """utils/unified_auth.py: one website account, linking one or more sign-in providers."""
+    __tablename__ = "unified_accounts"
+
+    unified_user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    primary_username: Mapped[str] = mapped_column(String(255), nullable=False)
+    primary_avatar: Mapped[str | None] = mapped_column(String(512))
+    primary_email: Mapped[str | None] = mapped_column(String(255))
+    primary_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UserProviderLink(Base):
+    """utils/unified_auth.py: a provider login (Discord, Patreon, Twitch) linked to a unified account."""
+    __tablename__ = "user_provider_links"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider_user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    unified_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255))
+    username: Mapped[str | None] = mapped_column(String(255))
+    avatar: Mapped[str | None] = mapped_column(String(512))
+    roles_json: Mapped[str | None] = mapped_column(Text)
+    raw_profile_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tier_checked_at: Mapped[int | None] = mapped_column(BigInteger)
+    external_ref: Mapped[str | None] = mapped_column(String(128))
+    linked_discord_id: Mapped[str | None] = mapped_column(String(64))
+
+    __table_args__ = (
+        Index("ix_upl_unified_uid", "unified_user_id"),
+        Index("ix_upl_email", "email"),
+        Index("ix_upl_linked_discord", "linked_discord_id"),
+    )
+
+
+class ProviderToken(Base):
+    """utils/provider_auth.py: a provider's OAuth token, encrypted."""
+    __tablename__ = "provider_tokens"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider_user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    token_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UserFeatureSeen(Base):
+    __tablename__ = "user_features_seen"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    feature_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    seen_at: Mapped[str | None] = mapped_column(String(64))
+
+
+class UserFriend(Base):
+    """api/flask_api.py: a one-way friend link between two accounts."""
+    __tablename__ = "user_friends"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    friend_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UserTracker(Base):
+    """api/flask_api.py: one Pocket Guide tracker's saved state per user."""
+    __tablename__ = "user_trackers"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tracker: Mapped[str] = mapped_column(String(32), primary_key=True)
+    data: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UserOnlinePresence(Base):
+    """api/flask_api.py: one row per open website tab, kept 90 seconds after its last heartbeat.
+
+    Name, avatar, role and tier columns are a snapshot of that tab's live session, not copies of
+    stored account data.
+    """
+    __tablename__ = "user_online_presence"
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(64))
+    username: Mapped[str] = mapped_column(String(255), nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(255))
+    avatar_url: Mapped[str | None] = mapped_column(Text)
+    role: Mapped[str | None] = mapped_column(String(32), default="resident")
+    status: Mapped[str | None] = mapped_column(String(32), default="online")
+    current_activity: Mapped[str | None] = mapped_column(String(255))
+    current_path: Mapped[str | None] = mapped_column(String(255))
+    current_island: Mapped[str | None] = mapped_column(String(64))
+    ign: Mapped[str | None] = mapped_column(String(64))
+    island_name: Mapped[str | None] = mapped_column(String(64))
+    native_fruit: Mapped[str | None] = mapped_column(String(32))
+    is_guest: Mapped[int | None] = mapped_column(Integer, default=0)
+    viewing_item: Mapped[str | None] = mapped_column(String(160))
+    ordering_items: Mapped[str | None] = mapped_column(Text)
+    sub_tier: Mapped[int | None] = mapped_column(Integer, default=0)
+    is_booster: Mapped[int | None] = mapped_column(Integer, default=0)
+    tier_role_id: Mapped[str | None] = mapped_column(String(32))
+    staff_role_id: Mapped[str | None] = mapped_column(String(32))
+    last_heartbeat: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_presence_last_heartbeat", "last_heartbeat"),
+        Index("ix_presence_user_id", "user_id"),
+    )
+
+
+class UserWave(Base):
+    """api/flask_api.py: a wave between two accounts (guests: sessions), kept for two minutes."""
+    __tablename__ = "user_waves"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    from_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    from_session_id: Mapped[str | None] = mapped_column(String(64))
+    to_user_id: Mapped[str | None] = mapped_column(String(64))
+    to_session_id: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str | None] = mapped_column(String(32), default="pending")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_waves_to_uid", "to_user_id", "status", "created_at"),
+        Index("ix_waves_to_sess", "to_session_id", "status", "created_at"),
+    )
+
+
+def _mirror_defaults_in_ddl() -> None:
+    """Give every column with a constant Python default the same database DEFAULT.
+
+    Most writes are hand-written INSERTs that leave out columns, so a default that only exists in
+    Python never applies and a NOT NULL column without a database default makes the insert fail.
+    """
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            default = column.default
+            if column.server_default is not None or not isinstance(default, ScalarElementColumnDefault):
+                continue
+            value = default.arg
+            column.server_default = DefaultClause(str(int(value)) if isinstance(value, bool) else str(value))
+
+
+_mirror_defaults_in_ddl()

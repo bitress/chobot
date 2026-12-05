@@ -26,23 +26,6 @@ MAX_REVEALERS = 2          # busier windows can't be pinned on anyone
 REALERT_GROWTH = 3         # re-report a revealer once they gain this many more strangers
 STRANGER_VERDICTS = ("unknown_traveler", "dodo_not_revealed")
 
-_TABLE_READY = False
-
-
-def _ensure_table(conn) -> None:
-    global _TABLE_READY
-    if _TABLE_READY:
-        return
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS code_sharing_alerts ("
-        "revealer_id VARCHAR(64) NOT NULL PRIMARY KEY, "
-        "strangers INTEGER NOT NULL DEFAULT 0, "
-        "alerted_at BIGINT NOT NULL DEFAULT 0)"
-    )
-    conn.commit()
-    _TABLE_READY = True
-
-
 def find_suspects(now: int | None = None) -> list[dict]:
     """Revealers whose reveals were followed by >= MIN_STRANGERS distinct strangers in the window.
 
@@ -111,7 +94,6 @@ def new_reports(now: int | None = None) -> list[dict]:
         return []
     out = []
     with connect_db() as conn:
-        _ensure_table(conn)
         for s in suspects:
             count = len(s["strangers"])
             row = conn.execute(

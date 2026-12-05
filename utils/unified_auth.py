@@ -109,42 +109,7 @@ def expand_roles(roles: List[Any]) -> List[str]:
 
 
 def _ensure_unified_auth_tables(conn) -> None:
-    """Ensure persistent tables exist for unified user accounts and provider links."""
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS unified_accounts (
-            unified_user_id VARCHAR(128) PRIMARY KEY,
-            primary_username VARCHAR(255) NOT NULL,
-            primary_avatar VARCHAR(512),
-            primary_email VARCHAR(255),
-            primary_provider VARCHAR(32) NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_provider_links (
-            provider VARCHAR(32) NOT NULL,
-            provider_user_id VARCHAR(128) NOT NULL,
-            unified_user_id VARCHAR(128) NOT NULL,
-            email VARCHAR(255),
-            username VARCHAR(255),
-            avatar VARCHAR(512),
-            roles_json TEXT,
-            raw_profile_json TEXT,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (provider, provider_user_id)
-        )
-        """
-    )
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_upl_unified_uid ON user_provider_links (unified_user_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_upl_email ON user_provider_links (email)")
-    except Exception:
-        pass
+    """Add provider-link columns to older databases (tables are declared in utils/db_models.py)."""
     _ensure_link_columns(conn)
 
 

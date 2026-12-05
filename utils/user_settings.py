@@ -60,24 +60,13 @@ def _rollback(conn) -> None:
 
 
 def _ensure(conn) -> None:
-    """Create the table (also declared in utils/db_models.py) and move the old tables' rows in, once per process."""
+    """Add newer columns and move the old tables' rows in (table declared in utils/db_models.py), once per process."""
     global _ready, _retry_at
     if _ready or time.time() < _retry_at:
         return
     with _ready_lock:
         if _ready or time.time() < _retry_at:
             return
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS user_settings ("
-            "user_id VARCHAR(64) PRIMARY KEY, "
-            "sub_rules_accepted_at VARCHAR(64) DEFAULT NULL, "
-            "order_rules_accepted_at VARCHAR(64) DEFAULT NULL, "
-            "hide_presence INTEGER NOT NULL DEFAULT 0, "
-            "catalog_language VARCHAR(16) DEFAULT NULL, "
-            "passport_frame VARCHAR(32) DEFAULT NULL, "
-            "updated_at BIGINT NOT NULL DEFAULT 0)"
-        )
-        conn.commit()
         for name, ddl in _ADDED_COLUMNS:
             try:
                 conn.execute(f"SELECT {name} FROM user_settings LIMIT 0").fetchall()

@@ -38,7 +38,7 @@ from werkzeug.serving import ThreadedWSGIServer
 from utils import island_residents
 from utils.config import Config
 from utils import island_access
-from utils.database import connect_db
+from utils.database import connect_db, create_model_table
 from utils.discord_http import request as discord_request
 from utils.helpers import format_locations_text, parse_locations_json, normalize_text, clean_text
 from utils.presence_hub import hub as presence_hub, format_sse, redact_radar
@@ -6958,15 +6958,6 @@ def api_user_features_seen():
 
     conn = get_db()
     try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_features_seen (
-                user_id VARCHAR(64) NOT NULL,
-                feature_id VARCHAR(128) NOT NULL,
-                seen_at VARCHAR(64),
-                PRIMARY KEY (user_id, feature_id)
-            )
-        """)
-
         if request.method == "POST":
             data = request.get_json(silent=True) or {}
             feature_id = str(data.get("feature_id") or data.get("id") or "").strip()
@@ -7405,28 +7396,6 @@ def _ensure_presence_table(conn):
     fruit, are read from user_public_passports when the roster is built. native_fruit here is only
     what a guest's browser sends (members' and hidden members' browsers send their own passport's), and is_subscriber is sub_tier > 0.
     """
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_online_presence (
-            session_id          VARCHAR(64) PRIMARY KEY,
-            user_id             VARCHAR(64),
-            username            VARCHAR(255) NOT NULL,
-            display_name        VARCHAR(255),
-            avatar_url          TEXT,
-            role                VARCHAR(32) DEFAULT 'resident',
-            status              VARCHAR(32) DEFAULT 'online',
-            current_activity    VARCHAR(255),
-            `current_path`      VARCHAR(255),
-            current_island      VARCHAR(64),
-            ign                 VARCHAR(64),
-            island_name         VARCHAR(64),
-            native_fruit        VARCHAR(32),
-            is_guest            INTEGER DEFAULT 0,
-            viewing_item        VARCHAR(160),
-            ordering_items      TEXT,
-            last_heartbeat      INTEGER NOT NULL,
-            created_at          INTEGER NOT NULL
-        )
-    """)
     global _PRESENCE_COLUMNS_READY
     if not _PRESENCE_COLUMNS_READY:
         # The table may predate these columns (or be created by the dashboard without them).
@@ -7445,11 +7414,6 @@ def _ensure_presence_table(conn):
             except Exception:
                 pass  # column already exists
         _PRESENCE_COLUMNS_READY = True
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_presence_last_heartbeat ON user_online_presence (last_heartbeat)")
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_presence_user_id ON user_online_presence (user_id)")
-    except Exception:
-        pass
 
 
 _waves_table_ready = False
@@ -7472,21 +7436,7 @@ def _ensure_waves_table(conn):
     if _has_column(conn, "user_waves", "from_username"):
         conn.execute("DROP TABLE user_waves")
         conn.commit()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_waves (
-            id              VARCHAR(64) PRIMARY KEY,
-            from_user_id    VARCHAR(64) NOT NULL,
-            from_session_id VARCHAR(64),
-            to_user_id      VARCHAR(64),
-            to_session_id   VARCHAR(64),
-            status          VARCHAR(32) DEFAULT 'pending',
-            created_at      INTEGER NOT NULL,
-            expires_at      INTEGER NOT NULL
-        )
-    """)
-    conn.commit()
-    _create_index(conn, "ix_waves_to_uid", "user_waves", "to_user_id, status, created_at")
-    _create_index(conn, "ix_waves_to_sess", "user_waves", "to_session_id, status, created_at")
+        create_model_table("user_waves")
     _waves_table_ready = True
 
 
@@ -7542,22 +7492,12 @@ def _invalidate_presence_cache() -> None:
         _presence_cache["rows"] = None
 
 
-def _ensure_visits_table(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS site_visit_daily (
-            day    VARCHAR(10) PRIMARY KEY,
-            visits INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-
-
 def _presence_day(now: int) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(now + _PRESENCE_UTC_OFFSET))
 
 
 def _record_site_visit(conn, now: int) -> None:
     """Count one visit when a session first appears (not on every route change)."""
-    _ensure_visits_table(conn)
     conn.execute(
         "INSERT INTO site_visit_daily (day, visits) VALUES (?, 1) "
         "ON CONFLICT(day) DO UPDATE SET visits = visits + 1",
@@ -7578,17 +7518,6 @@ _COMMUNITY_SOURCES = (
 )
 # Events that have no table of their own: counted per day (catalog item views)
 COMMUNITY_EVENT_KINDS = {"catalog_lookup"}
-
-
-def _ensure_community_events_table(conn) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS community_event_daily (
-            day   VARCHAR(10) NOT NULL,
-            kind  VARCHAR(32) NOT NULL,
-            events INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, kind)
-        )
-    """)
 
 
 def _community_counts(conn, now: int) -> dict:
@@ -7621,7 +7550,6 @@ def _community_counts(conn, now: int) -> dict:
                 logger.warning("Community count for %s unavailable: %s", table, exc)
                 value[key] = previous.get(key) or {"total": 0, "week": 0, "today": 0}
         try:
-            _ensure_community_events_table(conn)
             row = conn.execute(
                 "SELECT COALESCE(SUM(events), 0) AS total, "
                 "COALESCE(SUM(CASE WHEN day >= ? THEN events ELSE 0 END), 0) AS week, "
@@ -7640,7 +7568,6 @@ def _community_counts(conn, now: int) -> dict:
 def _site_traffic(conn, now: int) -> dict:
     """The community counter ("All-time community flights & visits"): every island flight, item /
     villager search, bot order and catalog lookup, plus website visits."""
-    _ensure_visits_table(conn)
     week_start = _presence_day(now - 6 * 86400)
     row = conn.execute(
         "SELECT COALESCE(SUM(visits), 0) AS total, "
@@ -7691,7 +7618,6 @@ def api_community_event():
         _community_event_hits.clear()
     try:
         with connect_db() as conn:
-            _ensure_community_events_table(conn)
             conn.execute(
                 "INSERT INTO community_event_daily (day, kind, events) VALUES (?, ?, 1) "
                 "ON CONFLICT(day, kind) DO UPDATE SET events = events + 1",
@@ -8195,19 +8121,7 @@ def api_presence_leave():
 FRIENDS_MAX = 200
 
 
-def _create_index(conn, name: str, table: str, columns: str) -> None:
-    """IF NOT EXISTS is SQLite-only; MySQL takes the plain form (the DB wrapper ignores 'already there')."""
-    for sql in (f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})",
-                f"CREATE INDEX {name} ON {table} ({columns})"):
-        try:
-            conn.execute(sql)
-            conn.commit()
-            return
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+
 
 
 def _has_column(conn, table: str, column: str) -> bool:
@@ -8331,15 +8245,8 @@ def _ensure_friends_table(conn):
         else:
             logger.warning("[Friends] Could not set the old user_friends table aside; friends stay unavailable")
             return
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_friends (
-            user_id        VARCHAR(64) NOT NULL,
-            friend_user_id VARCHAR(64) NOT NULL,
-            created_at     INTEGER NOT NULL,
-            PRIMARY KEY (user_id, friend_user_id)
-        )
-    """)
-    conn.commit()
+    if old_rows is not None:
+        create_model_table("user_friends")
     if old_rows:
         now = int(time.time())
         # Resolve every name before writing: a failed lookup rolls the connection back
@@ -9482,25 +9389,6 @@ def api_user_critters():
 
 _TRACKER_NAMES = {"todo", "turnips", "visitors"}
 _TRACKER_MAX_BYTES = 16 * 1024
-_TRACKERS_TABLE_READY = False
-
-
-def _ensure_trackers_table(conn):
-    """Per-user JSON blobs for the Pocket Guide trackers (to-do, turnips, visitors)."""
-    global _TRACKERS_TABLE_READY
-    if _TRACKERS_TABLE_READY:
-        return
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_trackers (
-            user_id    VARCHAR(64) NOT NULL,
-            tracker    VARCHAR(32) NOT NULL,
-            data       TEXT NOT NULL,
-            updated_at BIGINT NOT NULL,
-            PRIMARY KEY (user_id, tracker)
-        )
-    """)
-    conn.commit()
-    _TRACKERS_TABLE_READY = True
 
 
 @app.route("/api/user/trackers/<tracker>", methods=["GET", "POST", "PUT"])
@@ -9518,7 +9406,6 @@ def api_user_tracker(tracker):
 
     conn = get_db()
     try:
-        _ensure_trackers_table(conn)
         row = conn.execute(
             "SELECT data, updated_at FROM user_trackers WHERE user_id = ? AND tracker = ?",
             (user_id, tracker),

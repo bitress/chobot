@@ -122,11 +122,12 @@ def test_wave_at_someone_gone_is_refused(api):
 
 
 def test_old_tables_are_converted(api):
-    _sql("CREATE TABLE unified_accounts (unified_user_id VARCHAR(128) PRIMARY KEY, primary_username VARCHAR(255), "
-         "primary_avatar VARCHAR(512), primary_email VARCHAR(255), primary_provider VARCHAR(32), "
-         "created_at INTEGER, updated_at INTEGER)")
     for uid, name in ((BOB["user_id"], "Bob"), ("444", "twin"), ("555", "twin")):
-        _sql("INSERT INTO unified_accounts (unified_user_id, primary_username) VALUES (?, ?)", (uid, name))
+        _sql("INSERT INTO unified_accounts (unified_user_id, primary_username, primary_provider, created_at, updated_at) "
+             "VALUES (?, ?, 'discord', 0, 0)", (uid, name))
+    # An older database: friends and waves in their username-keyed layouts
+    _sql("DROP TABLE user_friends")
+    _sql("DROP TABLE user_waves")
     _sql("CREATE TABLE user_friends (user_id VARCHAR(64) NOT NULL, friend_username VARCHAR(255) NOT NULL, "
          "created_at INTEGER NOT NULL, PRIMARY KEY (user_id, friend_username))")
     for name in ("bob", "twin", "ghost"):

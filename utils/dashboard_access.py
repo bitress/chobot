@@ -36,17 +36,6 @@ _grants_cache: dict[str, str] = {}
 _grants_loaded_at = 0.0
 _grants_lock = threading.Lock()
 
-STAFF_GRANTS_DDL = """
-CREATE TABLE IF NOT EXISTS dashboard_staff_grants (
-    discord_id VARCHAR(64) PRIMARY KEY,
-    access VARCHAR(16) NOT NULL,
-    note TEXT DEFAULT NULL,
-    granted_by VARCHAR(64) DEFAULT NULL,
-    granted_by_name VARCHAR(255) DEFAULT NULL,
-    created_at BIGINT NOT NULL
-)
-"""
-
 
 def _role_ids(*values: Any) -> set[str]:
     return {str(v) for v in values if str(v or "").isdigit() and str(v) != "0"}
@@ -81,7 +70,6 @@ def _load_grants() -> dict[str, str]:
 
     conn = connect_db()
     try:
-        conn.execute(STAFF_GRANTS_DDL)
         return {
             str(did): str(access)
             for did, access in conn.execute("SELECT discord_id, access FROM dashboard_staff_grants").fetchall()

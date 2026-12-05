@@ -26,48 +26,6 @@ from utils.helpers import clean_text
 logger = logging.getLogger("BanIdentifiers")
 
 KINDS = ("discord", "patreon", "twitch", "email", "ign")
-_table_ready = False
-
-
-def _ensure_table(conn) -> None:
-    global _table_ready
-    if _table_ready:
-        return
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS moderation_ban_identifiers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            status_id BIGINT NOT NULL,
-            account_id VARCHAR(128) NOT NULL DEFAULT '',
-            kind VARCHAR(16) NOT NULL,
-            value VARCHAR(255) NOT NULL,
-            created_at BIGINT NOT NULL
-        )
-        """
-    )
-    for ddl in (
-        "CREATE INDEX IF NOT EXISTS ix_ban_ident_kind_value ON moderation_ban_identifiers (kind, value)",
-        "CREATE INDEX IF NOT EXISTS ix_ban_ident_status ON moderation_ban_identifiers (status_id)",
-    ):
-        try:
-            conn.execute(ddl)
-        except Exception:
-            pass  # MySQL has no IF NOT EXISTS for indexes: already there
-    conn.commit()
-    _table_ready = True
-
-
-def ensure_ready() -> None:
-    """Create the table on a connection of its own. Call before opening a write transaction
-    that will record identifiers: on SQLite, creating it while that transaction holds the
-    write lock would wait out the busy timeout and fail."""
-    if _table_ready:
-        return
-    try:
-        with connect_db() as conn:
-            _ensure_table(conn)
-    except Exception as exc:
-        logger.warning("Could not create moderation_ban_identifiers: %s", exc)
 
 
 def normalize(kind: str, value: Any) -> str:
@@ -144,8 +102,6 @@ def record(conn, status_id: Any, user_id: Any = None, discord_id: Any = None, ig
     """Store the identifiers of a new BAN row. Uses the caller's connection (same transaction)."""
     if not status_id:
         return 0
-    if not _table_ready:
-        return 0  # callers run ensure_ready() before their transaction (see there)
     account_id, pairs = collect(user_id, discord_id, ign)
     now = int(time.time())
     for kind, value in pairs:
@@ -167,7 +123,6 @@ def active_match(pairs: Iterable[tuple[str, Any]], exclude_ids: Iterable[str] = 
     params: list[Any] = [v for pair in norm for v in pair]
     try:
         with connect_db() as conn:
-            _ensure_table(conn)
             rows = conn.execute(
                 f"""
                 SELECT b.status_id, b.account_id, b.kind, b.value, s.user_id, s.discord_id, s.reason, s.created_at

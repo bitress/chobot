@@ -556,61 +556,7 @@ def readable_command(command: str, limit: int = 90) -> str:
 # ─── Database helpers (synchronous; call through asyncio.to_thread) ───────────
 
 def _init_tables() -> None:
-    try:
-        with connect_db() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_bot_panels (
-                    channel_id VARCHAR(64) PRIMARY KEY,
-                    message_id VARCHAR(64),
-                    updated_at INTEGER
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_bot_carts (
-                    user_id    VARCHAR(64) PRIMARY KEY,
-                    payload    TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_bot_loadouts (
-                    user_id    VARCHAR(64) NOT NULL,
-                    name       VARCHAR(64) NOT NULL,
-                    payload    TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (user_id, name)
-                )
-                """
-            )
-            # Orders placed from Discord: lets tracking (and the Dodo DM) resume after a restart.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_bot_discord_orders (
-                    order_id   VARCHAR(255) PRIMARY KEY,
-                    user_id    VARCHAR(64) NOT NULL,
-                    summary    TEXT,
-                    dm_sent    INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL
-                )
-                """
-            )
-            # Members waiting for a DM when the Order Bot opens again.
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_bot_notify (
-                    user_id    VARCHAR(64) PRIMARY KEY,
-                    created_at INTEGER NOT NULL
-                )
-                """
-            )
-            conn.commit()
-    except Exception as exc:
-        logger.warning("[OrderBot] Could not create tables: %s", exc)
+    """Add newer columns to older databases (tables are declared in utils/db_models.py)."""
     # Columns added after the first release; each in its own connection because it fails when present.
     for column in ("cart TEXT", "next_sent INTEGER NOT NULL DEFAULT 0"):
         with contextlib.suppress(Exception):

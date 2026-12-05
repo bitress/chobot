@@ -40,9 +40,8 @@ def _rows():
 
 def _link_discord(discord_id, account_id):
     conn = database.connect_db()
-    conn.execute("CREATE TABLE IF NOT EXISTS user_provider_links (provider TEXT, provider_user_id TEXT, "
-                 "unified_user_id TEXT)")
-    conn.execute("INSERT INTO user_provider_links VALUES ('discord', ?, ?)", (discord_id, account_id))
+    conn.execute("INSERT INTO user_provider_links (provider, provider_user_id, unified_user_id, created_at, updated_at) "
+                 "VALUES ('discord', ?, ?, 0, 0)", (discord_id, account_id))
     conn.commit()
     conn.close()
 

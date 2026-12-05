@@ -104,21 +104,11 @@ def _bool_from_setting(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _ensure_settings_table(db) -> None:
-    db.execute(
-        """CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )"""
-    )
-
-
 def get_maintenance_settings() -> dict[str, Any]:
     values = dict(MAINTENANCE_KEYS)
     try:
         db = connect_db()
         try:
-            _ensure_settings_table(db)
             rows = db.execute(
                 "SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
                 tuple(MAINTENANCE_KEYS),
@@ -157,7 +147,6 @@ def get_ad_config() -> dict[str, str]:
     try:
         db = connect_db()
         try:
-            _ensure_settings_table(db)
             row = db.execute("SELECT value FROM settings WHERE key = ?", ("ad_provider",)).fetchone()
             if row:
                 value = str(row["value"] or "").strip().lower()
@@ -189,7 +178,6 @@ def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
     }
     db = connect_db()
     try:
-        _ensure_settings_table(db)
         for key, value in updates.items():
             db.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -235,7 +223,6 @@ def set_island_notices(keys: list[str], notice: dict[str, Any] | None) -> dict[s
     """
     db = connect_db()
     try:
-        _ensure_settings_table(db)
         row = db.execute("SELECT value FROM settings WHERE key = ?", ("maintenance_islands",)).fetchone()
         try:
             islands = json.loads((row["value"] if row else None) or "{}")

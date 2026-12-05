@@ -432,6 +432,17 @@ def ensure_schema() -> None:
         _schema_ready = True
 
 
+def create_model_table(name: str) -> None:
+    """(Re)create one table from utils/db_models.py, with its indexes, if it does not exist.
+
+    For code that moves an old-layout table aside after ensure_schema() has already run.
+    Commit that rename/drop first: this uses its own connection.
+    """
+    from utils.db_models import Base
+
+    Base.metadata.tables[name].create(get_engine(), checkfirst=True)
+
+
 def connect_db(*_, **__) -> Connection:
     ensure_schema()
     return Connection(get_engine().raw_connection(), get_backend())

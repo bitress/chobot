@@ -167,61 +167,6 @@ def _island_lock(island: str) -> asyncio.Lock:
 
 # ─── Database (synchronous; call through asyncio.to_thread) ────────────────────
 
-def _init_panel_table() -> None:
-    try:
-        with connect_db() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_control_panels (
-                    channel_id  VARCHAR(64) PRIMARY KEY,
-                    island_name VARCHAR(128) NOT NULL,
-                    message_id  VARCHAR(64),
-                    updated_at  VARCHAR(64)
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS control_panel_audit (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    island_name TEXT,
-                    action TEXT,
-                    user_id TEXT,
-                    user_name TEXT,
-                    ok INTEGER,
-                    message TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_drops_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    island_name TEXT,
-                    items TEXT,
-                    requested_by_user_id TEXT,
-                    status TEXT,
-                    response_message TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_echo_settings (
-                    island_name     TEXT PRIMARY KEY,
-                    echo_dodo       INTEGER NOT NULL DEFAULT 1,
-                    echo_arrivals   INTEGER NOT NULL DEFAULT 1,
-                    echo_updates    INTEGER NOT NULL DEFAULT 1,
-                    updated_at      TEXT
-                )
-                """
-            )
-            conn.commit()
-    except Exception as exc:
-        logger.error("[ControlPanel] Failed to initialize database tables: %s", exc)
-
 
 def _get_echo_settings(island_name: str) -> dict[str, bool] | None:
     """Retrieve saved echo broadcast settings from the backend database."""
@@ -554,19 +499,6 @@ def _build_island_logs_embed(island: str, limit: int = 20, status: dict | None =
     echo_audit_rows = []
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_drops_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    island_name TEXT,
-                    items TEXT,
-                    requested_by_user_id TEXT,
-                    status TEXT,
-                    response_message TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
             drops_rows = conn.execute(
                 """
                 SELECT id, island_name, items, requested_by_user_id, status, response_message, created_at
@@ -1993,7 +1925,6 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
 
     async def cog_load(self) -> None:
         try:
-            await asyncio.to_thread(_init_panel_table)
             self.bot.add_dynamic_items(ControlPanelIslandSelect, ControlPanelActionButton)
             logger.info("[ControlPanelCog] Dynamic items registered successfully.")
         except Exception as exc:

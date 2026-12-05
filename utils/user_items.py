@@ -33,30 +33,13 @@ def _rollback(conn) -> None:
 
 
 def ensure(conn) -> None:
-    """Create user_items (also declared in utils/db_models.py) and move the old tables in, once per process."""
+    """Move the old list tables into user_items (declared in utils/db_models.py), once per process."""
     global _ready
     if _ready:
         return
     with _ready_lock:
         if _ready:
             return
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS user_items ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "user_id VARCHAR(64) NOT NULL, "
-            "list_name VARCHAR(16) NOT NULL, "
-            "item_id VARCHAR(128) NOT NULL, "
-            "created_at VARCHAR(64) NOT NULL)"
-        )
-        conn.commit()
-        for sql in ("CREATE UNIQUE INDEX IF NOT EXISTS ix_user_items_uid_list_item ON user_items (user_id, list_name, item_id)",
-                    "CREATE UNIQUE INDEX ix_user_items_uid_list_item ON user_items (user_id, list_name, item_id)"):
-            try:
-                conn.execute(sql)
-                conn.commit()
-                break
-            except Exception:
-                _rollback(conn)
         for table, kind in _LEGACY:
             _migrate(conn, table, kind)
         _ready = True

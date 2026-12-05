@@ -402,9 +402,6 @@ def refresh_linked_tiers(unified_user_id: str, *, force: bool = False) -> TierRe
 
 # ── Encrypted refresh tokens ─────────────────────────────────────────────────────
 
-_tables_ready = False
-
-
 _fernet_cache: dict[str, Any] = {}
 _HKDF_INFO = b"chobot provider refresh tokens v1"
 
@@ -447,32 +444,12 @@ def _fernet():
     return f
 
 
-def _ensure_token_table(conn) -> None:
-    global _tables_ready
-    if _tables_ready:
-        return
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS provider_tokens (
-            provider VARCHAR(32) NOT NULL,
-            provider_user_id VARCHAR(128) NOT NULL,
-            token_enc TEXT NOT NULL,
-            updated_at BIGINT NOT NULL,
-            PRIMARY KEY (provider, provider_user_id)
-        )
-        """
-    )
-    conn.commit()
-    _tables_ready = True
-
-
 def save_refresh_token(provider: str, provider_user_id: str, token: Optional[str]) -> bool:
     f = _fernet()
     if not f or not token:
         return False
     enc = f.encrypt(token.encode("utf-8")).decode("ascii")
     with connect_db() as conn:
-        _ensure_token_table(conn)
         conn.execute(
             """
             INSERT INTO provider_tokens (provider, provider_user_id, token_enc, updated_at)
@@ -492,7 +469,6 @@ def load_refresh_token(provider: str, provider_user_id: str) -> Optional[str]:
     if not f:
         return None
     with connect_db() as conn:
-        _ensure_token_table(conn)
         row = conn.execute(
             "SELECT token_enc FROM provider_tokens WHERE provider = ? AND provider_user_id = ?",
             (provider, str(provider_user_id)),
@@ -509,7 +485,6 @@ def load_refresh_token(provider: str, provider_user_id: str) -> Optional[str]:
 def delete_refresh_token(provider: str, provider_user_id: str) -> None:
     try:
         with connect_db() as conn:
-            _ensure_token_table(conn)
             conn.execute(
                 "DELETE FROM provider_tokens WHERE provider = ? AND provider_user_id = ?",
                 (provider, str(provider_user_id)),

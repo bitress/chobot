@@ -225,82 +225,38 @@ def _upgrade_login_events(conn) -> None:
 
 
 def init_dashboard_db():
-    """Create dashboard-specific tables if they do not already exist."""
+    """Upgrade older databases: add columns that newer code reads, retire copied tables.
+
+    Tables and their indexes are declared in utils/db_models.py; get_db() creates missing ones.
+    """
     conn = None
     try:
         conn = get_db()
 
-        # Full IslandData-compatible table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS islands (
-                id             TEXT PRIMARY KEY,
-                name           TEXT NOT NULL,
-                type           TEXT NOT NULL DEFAULT '',
-                items          TEXT NOT NULL DEFAULT '[]',
-                theme          TEXT NOT NULL DEFAULT 'teal',
-                cat            TEXT NOT NULL DEFAULT 'public',
-                description    TEXT NOT NULL DEFAULT '',
-                seasonal       TEXT NOT NULL DEFAULT '',
-                map_url        TEXT,
-                updated_at     TEXT,
-                required_roles TEXT NOT NULL DEFAULT '[]',
-                channel_id     TEXT,
-                display_name   TEXT,
-                is_visible     INTEGER NOT NULL DEFAULT 1
-            )
-        """)
-
-        # Migrate: add required_roles column if it was created without it
-        try:
-            conn.execute("ALTER TABLE islands ADD COLUMN required_roles TEXT NOT NULL DEFAULT '[]'")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists
-
-        try:
-            conn.execute("ALTER TABLE islands ADD COLUMN channel_id TEXT")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists
-
-        try:
-            conn.execute("ALTER TABLE islands ADD COLUMN display_name TEXT")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists
-
-        try:
-            conn.execute("ALTER TABLE islands ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists
-
-        # Core bot tables are created by SQLAlchemy/create_all, but older
-        # deployments need additive migrations for analytics fields.
-        # Where a Dodo reveal happened ('website' or 'discord'); NULL for rows logged before tracking
-        try:
-            conn.execute("ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists or table is not ready yet
-
-        try:
-            conn.execute("ALTER TABLE island_visits ADD COLUMN island_type TEXT NOT NULL DEFAULT 'sub'")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists or table is not ready yet
-
-        try:
-            conn.execute("ALTER TABLE island_visits ADD COLUMN has_island_access INTEGER NOT NULL DEFAULT 0")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists or table is not ready yet
-
-        try:
-            conn.execute("ALTER TABLE warnings ADD COLUMN action_type TEXT NOT NULL DEFAULT 'WARN'")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists or table is not ready yet
+        for sql in (
+            "ALTER TABLE islands ADD COLUMN required_roles TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE islands ADD COLUMN channel_id TEXT",
+            "ALTER TABLE islands ADD COLUMN display_name TEXT",
+            "ALTER TABLE islands ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1",
+            # Where a Dodo reveal happened ('website' or 'discord'); NULL for rows logged before tracking
+            "ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL",
+            "ALTER TABLE island_visits ADD COLUMN island_type TEXT NOT NULL DEFAULT 'sub'",
+            "ALTER TABLE island_visits ADD COLUMN has_island_access INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE warnings ADD COLUMN action_type TEXT NOT NULL DEFAULT 'WARN'",
+            # Seasonal bundles: optional show window (unix seconds), optionally every year (utils/bundle_schedule.py)
+            "ALTER TABLE pocket_bundles ADD COLUMN starts_at BIGINT DEFAULT NULL",
+            "ALTER TABLE pocket_bundles ADD COLUMN ends_at BIGINT DEFAULT NULL",
+            "ALTER TABLE pocket_bundles ADD COLUMN repeat_yearly INTEGER NOT NULL DEFAULT 0",
+            # All-time distinct viewer-days, for the "N views" line on order pack cards
+            "ALTER TABLE pocket_bundles ADD COLUMN views INTEGER NOT NULL DEFAULT 0",
+            # All-time distinct orderer-days: how many orders included the pack
+            "ALTER TABLE pocket_bundles ADD COLUMN orders INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(sql)
+                conn.commit()
+            except Exception:
+                pass  # Column already exists
 
         # island_bot_status copied the telemetry cache's is_online (and islands.name) into a
         # second table; presence is now read from the cache itself.
@@ -319,22 +275,6 @@ def init_dashboard_db():
             except Exception:
                 pass  # Already dropped
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS website_login_events (
-                id                INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id           TEXT NOT NULL,
-                provider          TEXT,
-                username          TEXT,
-                account_name      TEXT,
-                roles             TEXT NOT NULL DEFAULT '[]',
-                is_admin          INTEGER NOT NULL DEFAULT 0,
-                is_mod            INTEGER NOT NULL DEFAULT 0,
-                ip_address        TEXT,
-                user_agent        TEXT,
-                return_to         TEXT,
-                created_at        TEXT NOT NULL
-            )
-        """)
         _upgrade_login_events(conn)
 
         # island_metadata held category/theme already stored on islands (cat/theme) and nothing
@@ -349,343 +289,9 @@ def init_dashboard_db():
         except Exception:
             pass  # Already retired
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS dashboard_audit_events (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor_user_id TEXT,
-                actor_name    TEXT,
-                action        TEXT NOT NULL,
-                target        TEXT,
-                details       TEXT NOT NULL,
-                ip_address    TEXT,
-                created_at    INTEGER NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS command_search_events (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                command          TEXT NOT NULL,
-                query            TEXT NOT NULL,
-                normalized_query TEXT NOT NULL,
-                source           TEXT,
-                user_id          TEXT,
-                channel_id       TEXT,
-                found            INTEGER NOT NULL DEFAULT 0,
-                result_count     INTEGER NOT NULL DEFAULT 0,
-                created_at       INTEGER NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS search_aliases (
-                alias      TEXT NOT NULL,
-                target     TEXT NOT NULL,
-                kind       TEXT NOT NULL DEFAULT 'item',
-                created_by TEXT,
-                created_at INTEGER NOT NULL,
-                PRIMARY KEY (alias, kind)
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS dodo_queue (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                island_clean TEXT NOT NULL,
-                island_name  TEXT NOT NULL,
-                user_id      TEXT NOT NULL,
-                username     TEXT,
-                status       TEXT NOT NULL DEFAULT 'waiting',
-                note         TEXT,
-                created_at   INTEGER NOT NULL,
-                updated_at   INTEGER NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS incident_workflow (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_kind   TEXT NOT NULL,
-                source_id     TEXT NOT NULL,
-                title         TEXT NOT NULL,
-                status        TEXT NOT NULL DEFAULT 'open',
-                severity      TEXT NOT NULL DEFAULT 'attention',
-                assigned_to   TEXT,
-                note          TEXT,
-                actor_user_id TEXT,
-                created_at    INTEGER NOT NULL,
-                updated_at    INTEGER NOT NULL,
-                UNIQUE(source_kind, source_id)
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS pocket_bundles (
-                id           TEXT PRIMARY KEY,
-                name         TEXT NOT NULL,
-                description  TEXT,
-                category     TEXT NOT NULL DEFAULT 'Popular',
-                icon         TEXT NOT NULL DEFAULT 'fa-box-open',
-                is_official  INTEGER NOT NULL DEFAULT 0,
-                created_by   TEXT,
-                order_items  TEXT NOT NULL DEFAULT '[]',
-                drop_items   TEXT NOT NULL DEFAULT '[]',
-                created_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS shared_pockets (
-                id           TEXT PRIMARY KEY,
-                name         TEXT NOT NULL DEFAULT 'ACNH Pocket',
-                order_items  TEXT NOT NULL DEFAULT '[]',
-                drop_items   TEXT NOT NULL DEFAULT '[]',
-                created_by   TEXT,
-                views        INTEGER NOT NULL DEFAULT 0,
-                created_at   TEXT NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS order_bot_queue (
-                id                TEXT PRIMARY KEY,
-                user_id           TEXT NOT NULL,
-                username          TEXT,
-                command           TEXT NOT NULL,
-                order_type        TEXT NOT NULL DEFAULT 'order',
-                status            TEXT NOT NULL DEFAULT 'queued',
-                queue_position    INTEGER DEFAULT 1,
-                estimated_minutes INTEGER DEFAULT 2,
-                dodo_code         TEXT,
-                island_name       TEXT DEFAULT 'Sinta',
-                message           TEXT,
-                created_at        INTEGER NOT NULL,
-                updated_at        INTEGER NOT NULL
-            )
-        """)
-
-
-
-        # Community Loadouts table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS community_loadouts (
-                id          TEXT PRIMARY KEY,
-                short_code  TEXT UNIQUE NOT NULL,
-                name        TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                tags        TEXT NOT NULL DEFAULT '[]',
-                category    TEXT NOT NULL DEFAULT 'General',
-                order_items TEXT NOT NULL DEFAULT '[]',
-                drop_items  TEXT NOT NULL DEFAULT '[]',
-                user_id     TEXT,
-                created_by  TEXT NOT NULL DEFAULT 'Community',
-                upvotes     INTEGER NOT NULL DEFAULT 0,
-                views       INTEGER NOT NULL DEFAULT 0,
-                is_official INTEGER NOT NULL DEFAULT 0,
-                created_at  TEXT NOT NULL,
-                updated_at  TEXT NOT NULL
-            )
-        """)
-
-        # Upvotes Tracking table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS community_loadout_upvotes (
-                loadout_id  TEXT NOT NULL,
-                user_id     TEXT NOT NULL,
-                created_at  TEXT NOT NULL,
-                PRIMARY KEY (loadout_id, user_id)
-            )
-        """)
-
-        # Loadout views: one row per viewer per loadout per UTC day, for "Popular this week"
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS community_loadout_views (
-                loadout_id  VARCHAR(64) NOT NULL,
-                viewer      VARCHAR(64) NOT NULL,
-                day         VARCHAR(10) NOT NULL,
-                PRIMARY KEY (loadout_id, viewer, day)
-            )
-        """)
-
-        # Pocket bundle (order pack) views: one row per viewer per bundle per UTC day
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS pocket_bundle_views (
-                bundle_id   VARCHAR(64) NOT NULL,
-                viewer      VARCHAR(64) NOT NULL,
-                day         VARCHAR(10) NOT NULL,
-                PRIMARY KEY (bundle_id, viewer, day)
-            )
-        """)
-
-        # Pocket bundle orders: a pack that was in an order the bot accepted, once per person per day
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS pocket_bundle_orders (
-                bundle_id   VARCHAR(64) NOT NULL,
-                orderer     VARCHAR(64) NOT NULL,
-                day         VARCHAR(10) NOT NULL,
-                PRIMARY KEY (bundle_id, orderer, day)
-            )
-        """)
-
-        # User Favorite Islands table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_favorite_islands (
-                user_id     TEXT NOT NULL,
-                island_id   TEXT NOT NULL,
-                created_at  TEXT NOT NULL,
-                PRIMARY KEY (user_id, island_id)
-            )
-        """)
-
-        # User Saved In-Game Characters table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_saved_characters (
-                user_id     TEXT NOT NULL,
-                id          TEXT NOT NULL,
-                ign         TEXT NOT NULL,
-                island_name TEXT NOT NULL,
-                title       TEXT,
-                icon        TEXT,
-                is_default  INTEGER NOT NULL DEFAULT 0,
-                created_at  TEXT NOT NULL,
-                updated_at  TEXT NOT NULL,
-                PRIMARY KEY (user_id, id)
-            )
-        """)
-
-        # User Public Passport & Profile Customizer table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_public_passports (
-                user_id                   VARCHAR(64) PRIMARY KEY,
-                username                  VARCHAR(255) NOT NULL,
-                is_public                 INTEGER NOT NULL DEFAULT 0,
-                show_character_and_island INTEGER NOT NULL DEFAULT 1,
-                pronouns                  VARCHAR(64),
-                birth_day                 VARCHAR(16),
-                birth_month               VARCHAR(32),
-                native_fruit              VARCHAR(32),
-                favourite_colour          VARCHAR(32),
-                favourite_song            VARCHAR(128),
-                country                   VARCHAR(128),
-                language                  VARCHAR(64),
-                personality               VARCHAR(64),
-                hobbies                   VARCHAR(255),
-                favourite_shows_films     VARCHAR(255),
-                about_you                 TEXT,
-                favourite_villagers       TEXT,
-                updated_at                VARCHAR(64) NOT NULL
-            )
-        """)
-
-        # User Custom Presets table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_custom_presets (
-                id          TEXT PRIMARY KEY,
-                user_id     TEXT NOT NULL,
-                title       TEXT NOT NULL,
-                description TEXT,
-                category    TEXT,
-                tags        TEXT,
-                order_items TEXT,
-                drop_items  TEXT,
-                created_at  TEXT NOT NULL,
-                updated_at  TEXT NOT NULL
-            )
-        """)
-
-        # User Real-Time Online Presence & Community Radar table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_online_presence (
-                session_id          VARCHAR(64) PRIMARY KEY,
-                user_id             VARCHAR(64),
-                username            VARCHAR(255) NOT NULL,
-                display_name        VARCHAR(255),
-                avatar_url          TEXT,
-                role                VARCHAR(32) DEFAULT 'resident',
-                status              VARCHAR(32) DEFAULT 'online',
-                current_activity    VARCHAR(255),
-                `current_path`      VARCHAR(255),
-                current_island      VARCHAR(64),
-                ign                 VARCHAR(64),
-                island_name         VARCHAR(64),
-                native_fruit        VARCHAR(32),
-                is_guest            INTEGER DEFAULT 0,
-                last_heartbeat      INTEGER NOT NULL,
-                created_at          INTEGER NOT NULL
-            )
-        """)
-
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_presence_last_heartbeat ON user_online_presence (last_heartbeat)")
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_presence_user_id ON user_online_presence (user_id)")
-        except Exception:
-            pass
-
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_user_custom_presets_user ON user_custom_presets (user_id, updated_at)")
-        except Exception:
-            pass
-
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_pocket_bundles_cat ON pocket_bundles (category, is_official)")
-        except Exception:
-            pass
-        # Seasonal bundles: optional show window (unix seconds), optionally every year (utils/bundle_schedule.py)
-        for col_sql in (
-            "ALTER TABLE pocket_bundles ADD COLUMN starts_at BIGINT DEFAULT NULL",
-            "ALTER TABLE pocket_bundles ADD COLUMN ends_at BIGINT DEFAULT NULL",
-            "ALTER TABLE pocket_bundles ADD COLUMN repeat_yearly INTEGER NOT NULL DEFAULT 0",
-            # All-time distinct viewer-days, for the "N views" line on order pack cards
-            "ALTER TABLE pocket_bundles ADD COLUMN views INTEGER NOT NULL DEFAULT 0",
-            # All-time distinct orderer-days: how many orders included the pack
-            "ALTER TABLE pocket_bundles ADD COLUMN orders INTEGER NOT NULL DEFAULT 0",
-        ):
-            try:
-                conn.execute(col_sql)
-            except Exception:
-                pass  # column already exists
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_order_bot_queue_user_status ON order_bot_queue (user_id, status, created_at)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_community_loadouts_upvotes ON community_loadouts (upvotes, created_at)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_loadout_upvotes_user ON community_loadout_upvotes (user_id)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_loadout_views_day ON community_loadout_views (day)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_bundle_views_day ON pocket_bundle_views (day)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_bundle_orders_day ON pocket_bundle_orders (day)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_user_fav_islands ON user_favorite_islands (user_id)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_user_saved_characters ON user_saved_characters (user_id)")
-        except Exception:
-            pass
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS ix_user_public_passports_username ON user_public_passports (username COLLATE NOCASE)")
-        except Exception:
-            pass
-
         conn.commit()
-        logger.info("Dashboard DB initialised with pocket bundles, order queue, and favorite islands")
     except Exception as exc:
-        logger.warning("Could not initialise dashboard DB: %s", exc)
+        logger.warning("Could not upgrade the dashboard DB: %s", exc)
     finally:
         if conn:
             try:
@@ -4215,23 +3821,6 @@ _island_control_last: dict[tuple[str, str], float] = {}
 _island_control_guard = threading.Lock()
 
 
-def _ensure_control_audit_table(conn) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS control_panel_audit (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            island_name TEXT,
-            action TEXT,
-            user_id TEXT,
-            user_name TEXT,
-            ok INTEGER,
-            message TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-
-
 @dashboard.route("/api/islands/<name>/control", methods=["POST"])
 @api_auth_required
 def api_island_control(name):
@@ -4278,7 +3867,6 @@ def api_island_control(name):
     actor_id, actor_name = _dashboard_actor()
     db = get_db()
     try:
-        _ensure_control_audit_table(db)
         db.execute(
             "INSERT INTO control_panel_audit (island_name, action, user_id, user_name, ok, message) VALUES (?, ?, ?, ?, ?, ?)",
             (island, action, actor_id or "", f"{actor_name or 'Moderator'} (Web)", 1 if ok else 0, (message or "")[:500]),
@@ -4307,7 +3895,6 @@ def api_island_control_log():
     island = Config.resolve_known_island(request.args.get("island") or "") if request.args.get("island") else None
     db = get_db()
     try:
-        _ensure_control_audit_table(db)
         if island:
             rows = db.execute(
                 "SELECT * FROM control_panel_audit WHERE LOWER(island_name) = LOWER(?) ORDER BY id DESC LIMIT ?",

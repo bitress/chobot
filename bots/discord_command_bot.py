@@ -25,7 +25,7 @@ from thefuzz import process, fuzz
 from rapidfuzz import fuzz as rf_fuzz
 
 from utils.config import Config
-from utils.database import connect_db, connect_async_db
+from utils.database import connect_db, connect_async_db, ensure_schema
 from utils.helpers import normalize_text, get_best_suggestions, clean_text
 from utils.island_access import configured_subscription_role_ids, is_mod, resolved_island_required_roles
 from utils.nookipedia import NookipediaClient
@@ -143,35 +143,6 @@ def build_island_status_sticky_payload(offline_islands: list[str]) -> tuple[str,
         field_value = None
         color = discord.Color.green()
     return title, description, field_value, color
-
-
-def _init_command_claims_db() -> None:
-    """Create the command_claims table used for cross-instance deduplication."""
-    try:
-        with connect_db() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS command_claims (
-                    message_id INTEGER PRIMARY KEY,
-                    claimed_at REAL NOT NULL
-                )"""
-            )
-    except Exception as exc:
-        logger.error(f"[DISCORD] Failed to init command_claims table: {exc}")
-
-
-
-def _init_settings_db() -> None:
-    """Create the settings table for general bot configuration."""
-    try:
-        with connect_db() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )"""
-            )
-    except Exception as exc:
-        logger.error(f"[DISCORD] Failed to init settings table: {exc}")
 
 
 def _resolve_island_by_channel(self, channel_id: int) -> str | None:
@@ -366,16 +337,6 @@ def _discord_conv_key(message: discord.Message) -> str:
 def _load_island_status_panel() -> dict[str, int | None] | None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_status_panels (
-                    channel_id VARCHAR(64) PRIMARY KEY,
-                    message_id VARCHAR(64),
-                    updated_at INTEGER
-                )
-                """
-            )
-            conn.commit()
             row = conn.execute("SELECT channel_id, message_id FROM island_status_panels LIMIT 1").fetchone()
     except Exception as exc:
         logger.warning(f"[DISCORD] Could not read island status panel: {exc}")
@@ -6356,8 +6317,8 @@ class DiscordCommandBot(commands.Bot):
 
     async def setup_hook(self):
         """Setup bot cogs and sync commands"""
-        _init_command_claims_db()
-        _init_settings_db()
+        # Every table (command_claims, settings, ...) is created from utils/db_models.py
+        await asyncio.to_thread(ensure_schema)
 
         if self._load_command_cog:
             await self.add_cog(DiscordCommandCog(self, self.data_manager))

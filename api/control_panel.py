@@ -62,10 +62,6 @@ def init_control_panel_db(force: bool = False) -> None:
         if _schema_ready and not force:
             return
         _apply_control_panel_migrations()
-        # Ban identifiers are read while other writes are open (bans, web auto-check): create
-        # the table now so those paths never have to
-        from utils import ban_identifiers
-        ban_identifiers.ensure_ready()
 
 
 def _apply_control_panel_migrations() -> None:
@@ -155,36 +151,6 @@ def _apply_control_panel_migrations() -> None:
             except Exception:
                 pass
 
-            # 2. Moderation enforcement status table
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_moderation_status (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id VARCHAR(64) NOT NULL,
-                discord_id VARCHAR(64) DEFAULT NULL,
-                action_type VARCHAR(64) NOT NULL,
-                reason TEXT NOT NULL,
-                mod_id VARCHAR(64) NOT NULL,
-                created_at BIGINT NOT NULL,
-                expires_at BIGINT DEFAULT NULL,
-                is_active INTEGER DEFAULT 1,
-                reverted_at BIGINT DEFAULT NULL,
-                reverted_by VARCHAR(255) DEFAULT NULL
-            )
-            """)
-            conn.commit()
-
-            try:
-                conn.execute("CREATE INDEX ix_mod_status_user ON user_moderation_status(user_id, is_active)")
-                conn.commit()
-            except Exception:
-                pass
-
-            try:
-                conn.execute("CREATE INDEX ix_mod_status_discord ON user_moderation_status(discord_id, is_active)")
-                conn.commit()
-            except Exception:
-                pass
-
             # 3. Warnings table extensions (acknowledged_at, mod_name)
             warn_cols = set()
             if backend == "mysql":
@@ -239,36 +205,6 @@ def _apply_control_panel_migrations() -> None:
                     conn.commit()
                 except Exception:
                     pass
-
-            # 5. Idempotency store
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS control_panel_idempotency (
-                `key` VARCHAR(255) PRIMARY KEY,
-                response_json TEXT NOT NULL,
-                created_at BIGINT NOT NULL
-            )
-            """)
-            conn.commit()
-
-            # What reached Discord for each web action (shown on the flight card)
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS control_panel_discord_sync (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                visit_id BIGINT NOT NULL,
-                action VARCHAR(32) NOT NULL,
-                case_id VARCHAR(32) DEFAULT NULL,
-                dm_status VARCHAR(16) DEFAULT NULL,
-                case_log_url TEXT DEFAULT NULL,
-                case_log_status VARCHAR(16) DEFAULT NULL,
-                alert_status VARCHAR(16) DEFAULT NULL,
-                created_at BIGINT NOT NULL
-            )
-            """)
-            try:
-                conn.execute("CREATE INDEX ix_cp_discord_sync_visit ON control_panel_discord_sync(visit_id)")
-            except Exception:
-                pass  # Index already exists
-            conn.commit()
 
             logger.info("[ControlPanel] Database migrations verified.")
             _schema_ready = True
@@ -2314,7 +2250,6 @@ def execute_action():
     """Execute moderation action on a flight visit with concurrency locking and idempotency."""
     init_control_panel_db()
     from utils import ban_identifiers
-    ban_identifiers.ensure_ready()  # before this request's write transaction (a Ban records into it)
 
     # Idempotency check
     idempotency_key = request.headers.get("X-Idempotency-Key", "").strip()

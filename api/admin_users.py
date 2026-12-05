@@ -20,7 +20,6 @@ from flask import Blueprint, jsonify, request
 from api.control_panel import _get_current_user, require_admin_auth
 from utils.dashboard_access import (
     ACCESS_LEVELS,
-    STAFF_GRANTS_DDL,
     clear_grants_cache,
     higher_access,
     role_access,
@@ -96,7 +95,6 @@ def _all_ids(uid: str, links: list[dict]) -> list[str]:
 def _grant_for(conn, discord_id: str | None) -> dict | None:
     if not discord_id:
         return None
-    conn.execute(STAFF_GRANTS_DDL)
     row = conn.execute(
         "SELECT access, note, granted_by, granted_by_name, created_at FROM dashboard_staff_grants WHERE discord_id = ?",
         (discord_id,),
@@ -232,7 +230,6 @@ def list_users():
 
     conn = connect_db()
     try:
-        conn.execute(STAFF_GRANTS_DDL)
         accounts = {
             str(r[0]): {"name": r[1], "avatar": r[2], "email": r[3], "created_at": r[4], "updated_at": r[5]}
             for r in conn.execute(
@@ -890,7 +887,6 @@ def delete_user(uid: str):
             logger.debug("[AdminUsers] No passport table: %s", exc)
         did = _discord_id(links)
         if did:
-            conn.execute(STAFF_GRANTS_DDL)
             conn.execute("DELETE FROM dashboard_staff_grants WHERE discord_id = ?", (did,))
         conn.execute("DELETE FROM user_provider_links WHERE unified_user_id = ?", (uid,))
         conn.execute("DELETE FROM unified_accounts WHERE unified_user_id = ?", (uid,))

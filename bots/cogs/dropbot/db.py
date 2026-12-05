@@ -20,97 +20,15 @@ logger = logging.getLogger("DropBotCog")
 # ─── Database helpers (all synchronous; call through asyncio.to_thread) ────────
 
 def _init_tables() -> None:
-    """Ensure the panel table and the audit-log tables exist."""
+    """Upgrade older tables and prune old logs (tables are declared in utils/db_models.py)."""
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_dropbot_panels (
-                    channel_id  VARCHAR(64) PRIMARY KEY,
-                    island_name VARCHAR(128) NOT NULL,
-                    message_id  VARCHAR(64),
-                    updated_at  VARCHAR(64)
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS villager_injections_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    island_name TEXT,
-                    villager_name TEXT,
-                    plot_number INTEGER,
-                    requested_by_user_id TEXT,
-                    status TEXT,
-                    response_message TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS island_drops_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    island_name TEXT,
-                    items TEXT,
-                    requested_by_user_id TEXT,
-                    status TEXT,
-                    response_message TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dodo_reveal_messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT,
-                    island_clean TEXT,
-                    channel_id TEXT,
-                    message_url TEXT,
-                    username TEXT,
-                    nickname TEXT,
-                    created_at INTEGER,
-                    source VARCHAR(16) DEFAULT NULL
-                )
-                """
-            )
             # Where the reveal happened ('website' or 'discord'); NULL for rows logged before tracking
             with contextlib.suppress(Exception):
                 conn.execute("ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL")
-            # Active drop cart per (user, island), so a restart or an expired menu doesn't lose it
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dropbot_carts (
-                    user_id     TEXT NOT NULL,
-                    island_name TEXT NOT NULL,
-                    payload     TEXT NOT NULL,
-                    updated_at  INTEGER NOT NULL,
-                    PRIMARY KEY (user_id, island_name)
-                )
-                """
-            )
-            # Sanrio wizard resume state
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sanrio_wizard_state (
-                    user_id TEXT NOT NULL,
-                    island_name TEXT NOT NULL,
-                    target_villager TEXT NOT NULL,
-                    placeholder_villager TEXT NOT NULL,
-                    step1_done INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER,
-                    PRIMARY KEY (user_id, island_name)
-                )
-                """
-            )
             # House (1-10) the wizard uses for the placeholder and the swap; added after the table shipped.
             with contextlib.suppress(Exception):
                 conn.execute("ALTER TABLE sanrio_wizard_state ADD COLUMN plot INTEGER")
-            with contextlib.suppress(Exception):
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_island_drops_log_island_id ON island_drops_log (island_name, id)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_villager_inj_island_id ON villager_injections_log (island_name, id)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_dodo_reveal_island_id ON dodo_reveal_messages (island_clean, id)")
             # Prune old logs (>30 days) and stale wizard states (>24h)
             with contextlib.suppress(Exception):
                 conn.execute("DELETE FROM island_drops_log WHERE created_at < datetime('now', '-30 days')")
