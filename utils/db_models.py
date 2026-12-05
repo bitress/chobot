@@ -574,14 +574,19 @@ class UserInAppNotification(Base):
     )
 
 
-class UserPrivacySettings(Base):
-    """Per-account privacy choices from the website's Account settings."""
-    __tablename__ = "user_privacy_settings"
+class UserSettings(Base):
+    """One row of settings per user id (utils/user_settings.py). Replaces user_sub_rules_accepted,
+    user_order_rules_accepted, user_privacy_settings and user_catalog_prefs."""
+    __tablename__ = "user_settings"
 
     user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # ISO-8601 text, NULL = not accepted (or revoked)
+    sub_rules_accepted_at: Mapped[str | None] = mapped_column(String(64))
+    order_rules_accepted_at: Mapped[str | None] = mapped_column(String(64))
     # 1 = list this member in Who's online only as an anonymous resident
-    hide_presence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    hide_presence: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    catalog_language: Mapped[str | None] = mapped_column(String(16))
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
 
 
 class UserModerationStatus(Base):

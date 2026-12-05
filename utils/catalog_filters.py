@@ -4,7 +4,7 @@ Catalog filters and languages shared by the DropBot and OrderBot catalogs.
   • Colour filter   – an item matches when any of its variations has the colour
   • Season filter   – the four seasons plus the big events, read from the item's season/event tags
   • Languages       – item names in the 11 game languages, for display and for searching
-  • Per-user language preference, stored in `user_catalog_prefs`
+  • Per-user language preference, stored in `user_settings.catalog_language`
 
 Everything here is synchronous and in-memory except the two preference helpers that touch the DB.
 """
@@ -12,12 +12,10 @@ Everything here is synchronous and in-memory except the two preference helpers t
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from typing import Any, Iterable
 
 from utils.acnh_catalog import ACNHCatalog, CatalogItem
-from utils.database import connect_db
 
 logger = logging.getLogger("CatalogFilters")
 
@@ -317,14 +315,10 @@ def get_user_language(user_id: int) -> str:
         return cached
     language = DEFAULT_LANGUAGE
     try:
-        with connect_db() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS user_catalog_prefs "
-                "(user_id VARCHAR(64) PRIMARY KEY, language VARCHAR(16) NOT NULL, updated_at INTEGER NOT NULL)"
-            )
-            row = conn.execute("SELECT language FROM user_catalog_prefs WHERE user_id = ?", (str(user_id),)).fetchone()
-            if row and row["language"] in _LANGUAGE_CODES:
-                language = row["language"]
+        from utils import user_settings
+        stored = user_settings.catalog_language(user_id)
+        if stored in _LANGUAGE_CODES:
+            language = stored
     except Exception as exc:
         logger.debug("[CatalogFilters] Could not read the language for %s: %s", user_id, exc)
     _USER_LANGUAGE[user_id] = language
@@ -341,17 +335,8 @@ def set_user_language(user_id: int, language: str) -> str:
     language = language if language in _LANGUAGE_CODES else DEFAULT_LANGUAGE
     _USER_LANGUAGE[user_id] = language
     try:
-        with connect_db() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS user_catalog_prefs "
-                "(user_id VARCHAR(64) PRIMARY KEY, language VARCHAR(16) NOT NULL, updated_at INTEGER NOT NULL)"
-            )
-            conn.execute("DELETE FROM user_catalog_prefs WHERE user_id = ?", (str(user_id),))
-            conn.execute(
-                "INSERT INTO user_catalog_prefs (user_id, language, updated_at) VALUES (?, ?, ?)",
-                (str(user_id), language, int(time.time())),
-            )
-            conn.commit()
+        from utils import user_settings
+        user_settings.set_catalog_language(user_id, language)
     except Exception as exc:
         logger.warning("[CatalogFilters] Could not save the language for %s: %s", user_id, exc)
     return language

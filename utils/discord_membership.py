@@ -318,15 +318,10 @@ def snapshot_sub_rules_acceptance(user_id: int | str) -> dict:
         return snapshot
     cand_ids = _sub_rules_candidate_ids(uid)
     try:
-        from utils.database import connect_db
-        with connect_db() as conn:
-            ph = ",".join("?" for _ in cand_ids)
-            rows = conn.execute(
-                f"SELECT user_id, accepted_at FROM user_sub_rules_accepted WHERE user_id IN ({ph})", cand_ids
-            ).fetchall()
-            snapshot["acceptance"] = [{"user_id": str(r[0]), "accepted_at": r[1]} for r in rows]
+        from utils import user_settings
+        snapshot["acceptance"] = user_settings.rules_acceptances("sub", cand_ids)
     except Exception as exc:
-        logger.warning("Failed to snapshot user_sub_rules_accepted for %s: %s", uid, exc)
+        logger.warning("Failed to snapshot sub rules acceptance for %s: %s", uid, exc)
     if uid.isdigit():
         try:
             roles = set(fetch_guild_member_snapshot(uid).get("roles", []))
@@ -341,17 +336,10 @@ def restore_sub_rules_acceptance(discord_id: int | str | None, snapshot: dict | 
     snapshot = snapshot or {}
     restored = False
     try:
-        from utils.database import connect_db
-        with connect_db() as conn:
-            for row in snapshot.get("acceptance") or []:
-                conn.execute(
-                    "INSERT OR REPLACE INTO user_sub_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                    (row["user_id"], row["accepted_at"]),
-                )
-                restored = True
-            conn.commit()
+        from utils import user_settings
+        restored = user_settings.restore_rules("sub", snapshot.get("acceptance") or [])
     except Exception as exc:
-        logger.warning("Failed to restore user_sub_rules_accepted for %s: %s", discord_id, exc)
+        logger.warning("Failed to restore sub rules acceptance for %s: %s", discord_id, exc)
     if discord_id and str(discord_id).isdigit():
         for role_id in snapshot.get("gate_roles") or []:
             restored = add_guild_member_role(discord_id, role_id) or restored
@@ -367,17 +355,13 @@ def revoke_sub_rules_acceptance(user_id: int | str) -> bool:
     # 1. Resolve all candidate user IDs linked to this user.
     cand_ids = _sub_rules_candidate_ids(uid)
 
-    # 2. Delete from user_sub_rules_accepted in SQLite.
+    # 2. Clear the stored acceptance.
     try:
-        from utils.database import connect_db
-        with connect_db() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS user_sub_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)")
-            del_ph = ",".join("?" for _ in cand_ids)
-            conn.execute(f"DELETE FROM user_sub_rules_accepted WHERE user_id IN ({del_ph})", cand_ids)
-            conn.commit()
-            logger.info("Revoked user_sub_rules_accepted for IDs: %s", cand_ids)
+        from utils import user_settings
+        user_settings.revoke_rules("sub", cand_ids)
+        logger.info("Revoked sub rules acceptance for IDs: %s", cand_ids)
     except Exception as exc:
-        logger.warning("Failed to delete user_sub_rules_accepted for %s: %s", uid, exc)
+        logger.warning("Failed to revoke sub rules acceptance for %s: %s", uid, exc)
 
     # 3. Remove the configured island-access gate role(s), not subscriber tiers.
     island_access_role = getattr(Config, "ISLAND_ACCESS_ROLE", None)

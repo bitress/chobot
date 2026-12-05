@@ -2814,7 +2814,7 @@ class FlightLoggerCog(commands.Cog):
             except Exception as exc:
                 logger.warning(f"[FLIGHT] Could not add bell notice for {user_id}: {exc}")
 
-        # If user got warned, delete their user_sub_rules_accepted and remove Discord role 1077997850165772398
+        # If user got warned, clear their sub rules acceptance and remove Discord role 1077997850165772398
         if action_type in ('WARN', 'R1', 'TIMEOUT', 'BAN') and user_id:
             revoked_access = None
             try:

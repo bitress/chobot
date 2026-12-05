@@ -963,33 +963,17 @@ def _user_has_sub_rules(user: dict | None) -> bool:
     user_roles = {str(r) for r in user.get("roles", [])}
     has_role = (sub_role_str in user_roles) or (island_access_role_str in user_roles)
 
+    from utils import user_settings
     in_db = False
     if cand_ids:
         try:
-            conn = get_db()
-            try:
-                conn.execute("CREATE TABLE IF NOT EXISTS user_sub_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)")
-                rule_ph = ",".join("?" for _ in cand_ids)
-                row = conn.execute(
-                    f"SELECT accepted_at FROM user_sub_rules_accepted WHERE user_id IN ({rule_ph}) LIMIT 1",
-                    cand_ids,
-                ).fetchone()
-                in_db = bool(row)
-            finally:
-                conn.close()
+            in_db = bool(user_settings.rules_accepted_at("sub", cand_ids))
         except Exception as exc:
-            logger.debug("Failed to query user_sub_rules_accepted: %s", exc)
+            logger.debug("Failed to read sub rules acceptance: %s", exc)
 
     if has_role and not in_db and cand_ids:
-        now_iso = datetime.utcnow().isoformat()
         try:
-            with connect_db() as c_sync:
-                for uid in set(cand_ids):
-                    c_sync.execute(
-                        "INSERT OR REPLACE INTO user_sub_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                        (uid, now_iso),
-                    )
-                c_sync.commit()
+            user_settings.accept_rules("sub", cand_ids, datetime.utcnow().isoformat())
             in_db = True
         except Exception:
             pass
@@ -1006,10 +990,7 @@ def _user_has_sub_rules(user: dict | None) -> bool:
     roles_are_live = time.time() - int(user.get("discord_checked_at") or 0) < _LIVE_ROLES_SECONDS
     if in_db and not has_role and has_discord and roles_are_live and getattr(Config, "DISCORD_LOGIN_ENABLED", True):
         try:
-            with connect_db() as c_sync:
-                rule_ph = ",".join("?" for _ in cand_ids)
-                c_sync.execute(f"DELETE FROM user_sub_rules_accepted WHERE user_id IN ({rule_ph})", cand_ids)
-                c_sync.commit()
+            user_settings.revoke_rules("sub", cand_ids)
             logger.info("Sub rules role missing in Discord for %s: cleared website acceptance", user.get("user_id"))
         except Exception as exc:
             logger.warning("Could not clear stale sub rules acceptance for %s: %s", user.get("user_id"), exc)
@@ -1035,33 +1016,17 @@ def _user_has_order_rules(user: dict | None) -> bool:
     user_roles = {str(r) for r in user.get("roles", [])}
     has_role = order_role_str in user_roles
 
+    from utils import user_settings
     in_db = False
     if cand_ids:
         try:
-            conn = get_db()
-            try:
-                conn.execute("CREATE TABLE IF NOT EXISTS user_order_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)")
-                rule_ph = ",".join("?" for _ in cand_ids)
-                row = conn.execute(
-                    f"SELECT accepted_at FROM user_order_rules_accepted WHERE user_id IN ({rule_ph}) LIMIT 1",
-                    cand_ids,
-                ).fetchone()
-                in_db = bool(row)
-            finally:
-                conn.close()
+            in_db = bool(user_settings.rules_accepted_at("order", cand_ids))
         except Exception as exc:
-            logger.debug("Failed to query user_order_rules_accepted: %s", exc)
+            logger.debug("Failed to read order rules acceptance: %s", exc)
 
     if has_role and not in_db and cand_ids:
-        now_iso = datetime.utcnow().isoformat()
         try:
-            with connect_db() as c_sync:
-                for uid in set(cand_ids):
-                    c_sync.execute(
-                        "INSERT OR REPLACE INTO user_order_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                        (uid, now_iso),
-                    )
-                c_sync.commit()
+            user_settings.accept_rules("order", cand_ids, datetime.utcnow().isoformat())
             in_db = True
         except Exception:
             pass
@@ -6879,17 +6844,11 @@ def api_user_sub_rules():
                 "active_restriction": active_rest,
             }), 403
 
-    conn = get_db()
+    from utils import user_settings
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS user_sub_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)")
         if request.method == "POST":
             now_iso = datetime.utcnow().isoformat()
-            for uid in set(cand_ids):
-                conn.execute(
-                    "INSERT OR REPLACE INTO user_sub_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                    (uid, now_iso),
-                )
-            conn.commit()
+            user_settings.accept_rules("sub", cand_ids, now_iso)
 
             role_added = False
             # Only the account's Discord IDs: its aliases also hold numeric Patreon/Twitch IDs
@@ -6919,23 +6878,15 @@ def api_user_sub_rules():
             return jsonify({"ok": True, "accepted": True, "accepted_at": now_iso, "role_added": role_added})
 
         accepted = _user_has_sub_rules(auth_user)
-        row = None
-        if cand_ids:
-            placeholders = ",".join("?" for _ in cand_ids)
-            row = conn.execute(
-                f"SELECT accepted_at FROM user_sub_rules_accepted WHERE user_id IN ({placeholders}) LIMIT 1",
-                cand_ids,
-            ).fetchone()
+        accepted_at = user_settings.rules_accepted_at("sub", cand_ids)
         return jsonify({
             "ok": True,
             "accepted": accepted,
-            "accepted_at": row["accepted_at"] if row else (datetime.utcnow().isoformat() if accepted else None),
+            "accepted_at": accepted_at or (datetime.utcnow().isoformat() if accepted else None),
         })
     except Exception as exc:
         logger.warning("Error in api_user_sub_rules: %s", exc)
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
-    finally:
-        conn.close()
 
 
 @app.route("/api/user/order-rules", methods=["GET", "POST"])
@@ -6950,17 +6901,11 @@ def api_user_order_rules():
     from utils.unified_auth import resolve_all_user_ids
     cand_ids = resolve_all_user_ids(auth_user)
 
-    conn = get_db()
+    from utils import user_settings
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS user_order_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)")
         if request.method == "POST":
             now_iso = datetime.utcnow().isoformat()
-            for uid in set(cand_ids):
-                conn.execute(
-                    "INSERT OR REPLACE INTO user_order_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                    (uid, now_iso),
-                )
-            conn.commit()
+            user_settings.accept_rules("order", cand_ids, now_iso)
 
             role_added = False
             # Only the account's Discord IDs: its aliases also hold numeric Patreon/Twitch IDs
@@ -6990,23 +6935,15 @@ def api_user_order_rules():
             return jsonify({"ok": True, "accepted": True, "accepted_at": now_iso, "role_added": role_added})
 
         accepted = _user_has_order_rules(auth_user)
-        row = None
-        if cand_ids:
-            placeholders = ",".join("?" for _ in cand_ids)
-            row = conn.execute(
-                f"SELECT accepted_at FROM user_order_rules_accepted WHERE user_id IN ({placeholders}) LIMIT 1",
-                cand_ids,
-            ).fetchone()
+        accepted_at = user_settings.rules_accepted_at("order", cand_ids)
         return jsonify({
             "ok": True,
             "accepted": accepted,
-            "accepted_at": row["accepted_at"] if row else (datetime.utcnow().isoformat() if accepted else None),
+            "accepted_at": accepted_at or (datetime.utcnow().isoformat() if accepted else None),
         })
     except Exception as exc:
         logger.warning("Error in api_user_order_rules: %s", exc)
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
-    finally:
-        conn.close()
 
 
 @app.route("/api/user/features/seen", methods=["GET", "POST"])
@@ -9486,14 +9423,6 @@ _privacy_cache: dict[str, tuple[float, bool]] = {}
 _privacy_cache_lock = threading.Lock()
 
 
-def _ensure_privacy_table(conn) -> None:
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS user_privacy_settings ("
-        "user_id VARCHAR(64) PRIMARY KEY, hide_presence INTEGER NOT NULL DEFAULT 0, "
-        "updated_at BIGINT NOT NULL DEFAULT 0)"
-    )
-
-
 def _privacy_user_id(auth_user: dict | None) -> str:
     if not auth_user:
         return ""
@@ -9511,10 +9440,9 @@ def _presence_hidden(conn, auth_user: dict | None) -> bool:
         if hit and now - hit[0] < _PRIVACY_CACHE_SECONDS:
             return hit[1]
     try:
-        row = conn.execute("SELECT hide_presence FROM user_privacy_settings WHERE user_id = ?", (uid,)).fetchone()
-        hidden = bool(row and int(row[0] or 0))
+        from utils import user_settings
+        hidden = user_settings.hide_presence(uid)
     except Exception:
-        # Table not created yet: nobody has opted out
         hidden = False
     with _privacy_cache_lock:
         if len(_privacy_cache) > 5000:
@@ -9531,12 +9459,11 @@ def api_user_privacy():
     if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
         return jsonify({"ok": False, "error": "Authentication required"}), 401
 
+    from utils import user_settings
     conn = get_db()
     try:
-        _ensure_privacy_table(conn)
         if request.method == "GET":
-            row = conn.execute("SELECT hide_presence FROM user_privacy_settings WHERE user_id = ?", (uid,)).fetchone()
-            return jsonify({"ok": True, "hide_presence": bool(row and int(row[0] or 0))})
+            return jsonify({"ok": True, "hide_presence": user_settings.hide_presence(uid)})
 
         if not request.is_json:
             return jsonify({"ok": False, "error": "JSON body required"}), 415
@@ -9544,11 +9471,7 @@ def api_user_privacy():
         if not isinstance(data.get("hide_presence"), bool):
             return jsonify({"ok": False, "error": "hide_presence must be true or false"}), 400
         hide = data["hide_presence"]
-        conn.execute(
-            "INSERT INTO user_privacy_settings (user_id, hide_presence, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET hide_presence = excluded.hide_presence, updated_at = excluded.updated_at",
-            (uid, 1 if hide else 0, int(time.time())),
-        )
+        user_settings.set_hide_presence(conn, uid, hide)
         if hide:
             # Take them off the roster now; their next beat comes back as an anonymous resident.
             try:

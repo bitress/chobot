@@ -1622,23 +1622,11 @@ class SubRulesView(discord.ui.View):
                 from utils.discord_membership import add_guild_member_role
                 role_added = await asyncio.to_thread(add_guild_member_role, interaction.user.id, role_id)
 
-        # Record acceptance in SQLite user_sub_rules_accepted table
+        # Record the acceptance (user_settings.sub_rules_accepted_at)
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            from utils.database import connect_db
-
-            def _record_db():
-                with connect_db() as conn:
-                    conn.execute(
-                        "CREATE TABLE IF NOT EXISTS user_sub_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)"
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO user_sub_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                        (str(interaction.user.id), now_iso),
-                    )
-                    conn.commit()
-
-            await asyncio.to_thread(_record_db)
+            from utils import user_settings
+            await asyncio.to_thread(user_settings.accept_rules, "sub", [interaction.user.id], now_iso)
         except Exception as exc:
             logger.warning("[SUB_RULES] Failed to record acceptance in DB for %s: %s", interaction.user.id, exc)
 
@@ -1752,23 +1740,11 @@ class OrderRulesView(discord.ui.View):
                 from utils.discord_membership import add_guild_member_role
                 role_added = await asyncio.to_thread(add_guild_member_role, interaction.user.id, role_id)
 
-        # Record acceptance in SQLite user_order_rules_accepted table
+        # Record the acceptance (user_settings.order_rules_accepted_at)
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            from utils.database import connect_db
-
-            def _record_db():
-                with connect_db() as conn:
-                    conn.execute(
-                        "CREATE TABLE IF NOT EXISTS user_order_rules_accepted (user_id TEXT PRIMARY KEY, accepted_at TEXT)"
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO user_order_rules_accepted (user_id, accepted_at) VALUES (?, ?)",
-                        (str(interaction.user.id), now_iso),
-                    )
-                    conn.commit()
-
-            await asyncio.to_thread(_record_db)
+            from utils import user_settings
+            await asyncio.to_thread(user_settings.accept_rules, "order", [interaction.user.id], now_iso)
         except Exception as exc:
             logger.warning("[ORDER_RULES] Failed to record acceptance in DB for %s: %s", interaction.user.id, exc)
 

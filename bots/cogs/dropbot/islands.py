@@ -231,13 +231,9 @@ def _has_order_role(user: discord.abc.User) -> bool:
     if isinstance(user, discord.Member) and any(getattr(r, "id", None) == ORDER_RULES_ROLE_ID for r in getattr(user, "roles", [])):
         return True
     try:
-        with connect_db() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM user_order_rules_accepted WHERE user_id = ? LIMIT 1",
-                (str(getattr(user, "id", "")),),
-            ).fetchone()
-            if row:
-                return True
+        from utils import user_settings
+        if user_settings.rules_accepted_at("order", [getattr(user, "id", "")]):
+            return True
     except Exception:
         pass
     return False
