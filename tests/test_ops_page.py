@@ -44,6 +44,7 @@ OWNER_ONLY = [
     ("get", "/dashboard/api/backups/x.db"),
     ("post", "/dashboard/api/backups"),
     ("post", "/dashboard/api/backups/chobot-20261201-000000000-manual.jsonl.gz/restore"),
+    ("get", "/dashboard/api/backups/restore"),
     ("post", "/dashboard/api/database/maintenance"),
     ("post", "/dashboard/api/maintenance-mode"),
     ("post", "/dashboard/api/update"),
@@ -164,8 +165,16 @@ def test_backup_now_list_download_and_restore(client):
         settings_store.put(conn, "motd", "after")
     path = f"/dashboard/api/backups/{made['file']}/restore"
     assert client.post(path, json={}).get_json()["code"] == "confirm_required"
-    restored = client.post(path, json={"confirm": made["file"]}).get_json()
-    assert restored["ok"] and restored["restart_recommended"]
+    started = client.post(path, json={"confirm": made["file"]})
+    assert started.status_code == 202 and started.get_json()["state"] == "running"
+    import time
+    for _ in range(200):
+        job = client.get("/dashboard/api/backups/restore").get_json()
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["state"] == "done", job
+    assert job["result"]["restart_recommended"]
     with connect_db() as conn:
         assert settings_store.get(conn, "motd") == "before"
     actions = [e["action"] for e in client.get("/dashboard/api/ops/overview").get_json()["activity"]]

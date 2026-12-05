@@ -187,3 +187,30 @@ def test_a_backup_missing_here_is_fetched_from_r2(r2):
     made = db_backup.create_backup("manual")
     shutil.rmtree(db_backup.backup_dir())
     assert db_backup.fetch_backup(made["file"]).exists()   # fetched back from R2
+
+
+def test_restore_runs_in_the_background_and_refuses_company(r2, monkeypatch):
+    import threading
+    _seed()
+    made = db_backup.create_backup("manual")
+    release = threading.Event()
+    real = db_backup.restore_backup
+    monkeypatch.setattr(db_backup, "restore_backup", lambda name: (release.wait(10), real(name))[1])
+    finished = []
+
+    job = db_backup.start_restore(made["file"], on_done=finished.append)
+    assert job["state"] == "running" and job["file"] == made["file"]
+    with pytest.raises(db_backup.BackupError, match="running"):
+        db_backup.start_restore(made["file"])
+    with pytest.raises(db_backup.BackupError, match="restore is running"):
+        db_backup.create_backup("manual")
+    release.set()
+    for _ in range(400):
+        if finished:
+            break
+        threading.Event().wait(0.05)
+    assert finished and finished[0]["state"] == "done"
+    assert db_backup.restore_status()["state"] == "done"
+
+    with pytest.raises(db_backup.BackupError, match="invalid"):
+        db_backup.start_restore("../evil.jsonl.gz")

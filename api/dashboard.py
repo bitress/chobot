@@ -2156,13 +2156,17 @@ def _dashboard_actor() -> tuple[str | None, str | None]:
     return (str(user_id) if user_id else None, str(name) if name else None)
 
 
-def _record_audit_event(action: str, target: str | None = None, details: dict | None = None) -> None:
+def _record_audit_event(action: str, target: str | None = None, details: dict | None = None,
+                        actor: tuple[str | None, str | None] | None = None, ip: str | None = None) -> None:
+    """Write an audit row. Outside a request (a background job), pass the actor and ip captured
+    when the job was started."""
     db = get_db()
     try:
-        actor_user_id, actor_name = _dashboard_actor()
+        actor_user_id, actor_name = actor if actor is not None else _dashboard_actor()
         db.run(insert(AE).values(
             actor_user_id=actor_user_id, actor_name=actor_name, action=action, target=target,
-            details=json.dumps(details or {}, sort_keys=True), ip_address=_request_ip(), created_at=int(time.time()),
+            details=json.dumps(details or {}, sort_keys=True, default=str),
+            ip_address=ip if actor is not None else _request_ip(), created_at=int(time.time()),
         ))
         db.commit()
     except Exception as exc:
@@ -2273,22 +2277,35 @@ def api_backup_create():
 @dashboard.route("/api/backups/<filename>/restore", methods=["POST"])
 @ops_owner_required()
 def api_backup_restore(filename):
-    """Replace every table's rows with a backup's. Body {"confirm": "<filename>"}. A pre_restore
-    backup is taken first, so the restore can itself be undone."""
+    """Start replacing every table's rows with a backup's. Body {"confirm": "<filename>"}. A
+    pre_restore backup is taken first, so the restore can itself be undone. Answers 202 at once."""
     from utils import db_backup
 
     if not db_backup.valid_name(filename):
         return jsonify({"ok": False, "error": "Invalid backup filename"}), 400
     if str((request.get_json(silent=True) or {}).get("confirm") or "").strip() != filename:
         return jsonify({"ok": False, "error": "Type the backup's file name to confirm", "code": "confirm_required"}), 400
+    actor, ip = _dashboard_actor(), _request_ip()
+
+    def record(job: dict) -> None:
+        # Written after the restore, into the restored database, so the log keeps a record of it
+        details = job.get("result") if job["state"] == "done" else {"ok": False, "error": job.get("error")}
+        _record_audit_event("backup_restore", filename, details, actor=actor, ip=ip)
+
     try:
-        result = db_backup.restore_backup(filename)
+        job = db_backup.start_restore(filename, on_done=record)
     except db_backup.BackupError as exc:
-        _record_audit_event("backup_restore", filename, {"ok": False, "error": str(exc)[:500]})
-        return jsonify({"ok": False, "error": str(exc)}), 500
-    # Written after the restore, into the restored database, so the log keeps a record of it
-    _record_audit_event("backup_restore", filename, result)
-    return jsonify(result)
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    # Minutes on real data: runs in the background; the page polls GET /api/backups/restore
+    return jsonify({"ok": True, **job}), 202
+
+
+@dashboard.route("/api/backups/restore", methods=["GET"])
+@ops_owner_required()
+def api_backup_restore_status():
+    """The running or last restore: state idle | running | done | failed."""
+    from utils import db_backup
+    return jsonify(db_backup.restore_status())
 
 
 @dashboard.route("/api/update", methods=["POST"])

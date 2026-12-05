@@ -133,6 +133,8 @@ def _line(obj: dict) -> bytes:
 def create_backup(reason: str = "manual") -> dict[str, Any]:
     """Write every table to BACKUP_DIR, upload the file to R2 and prune old copies."""
     reason = re.sub(r"[^a-z_]", "_", (reason or "manual").lower())[:24] or "manual"
+    if reason != "pre_restore" and _job.get("state") == "running":
+        raise BackupError("a restore is running")
     if not _lock.acquire(blocking=False):
         raise BackupError("another backup or restore is running")
     try:
@@ -386,6 +388,53 @@ def _refill(conn, path: Path, tables: dict, skipped: dict[str, list[str]]) -> No
                 batch = []
     if table is not None and batch:
         conn.execute(insert(table), batch)
+
+
+# ---------------------------------------------------------------- restore as a background job
+
+# A restore takes minutes on production's data (about 4 for a million rows): longer than a
+# request may run behind Cloudflare (100 s). The Ops page starts it here and polls restore_status().
+_job: dict[str, Any] = {"state": "idle"}
+_job_lock = threading.Lock()
+
+
+def restore_status() -> dict[str, Any]:
+    with _job_lock:
+        job = dict(_job)
+    if job.get("state") == "running":
+        job["elapsed_seconds"] = int(time.time() - job["started_at"])
+    return job
+
+
+def start_restore(name: str, on_done=None) -> dict[str, Any]:
+    """Start restore_backup(name) in a background thread; on_done(job) runs when it finishes.
+    Raises BackupError when the name is invalid or a backup or restore is already running."""
+    if not valid_name(name):
+        raise BackupError("invalid backup name")
+    with _job_lock:
+        if _job.get("state") == "running" or _lock.locked():
+            raise BackupError("another backup or restore is running")
+        _job.clear()
+        _job.update({"state": "running", "file": name, "started_at": time.time()})
+
+    def run():
+        try:
+            result = restore_backup(name)
+            update = {"state": "done", "result": result}
+        except Exception as exc:
+            logger.error("Restore of %s failed: %s", name, exc)
+            update = {"state": "failed", "error": str(exc)[:1000]}
+        with _job_lock:
+            _job.update(update, finished_at=time.time())
+            job = dict(_job)
+        if on_done is not None:
+            try:
+                on_done(job)
+            except Exception as exc:
+                logger.warning("Restore finished, but its follow-up failed: %s", exc)
+
+    threading.Thread(target=run, name="db-restore", daemon=True).start()
+    return restore_status()
 
 
 # ---------------------------------------------------------------- command line
