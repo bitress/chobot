@@ -8750,14 +8750,24 @@ def _serve(host: str, port: int):
     from utils.presence_hub import MAX_SUBSCRIBERS
 
     threads = MAX_SUBSCRIBERS + max(int(Config.API_THREADS or 48), 8)
-    return create_server(
-        app, host=host, port=port, ident="chobot",
+    options = dict(
+        ident="chobot",
         threads=threads,
         connection_limit=min(threads + 64, 500),
         channel_timeout=120,              # idle sockets; presence streams send a keepalive every 15s
         # ProxyFix (above) reads cloudflared's X-Forwarded-* headers; Waitress would strip them
         clear_untrusted_proxy_headers=False,
     )
+    if host in ("127.0.0.1", "localhost"):
+        # Both loopbacks. "localhost" resolves to ::1 first on Windows, and a refused connection
+        # there costs about 2 s before the client tries 127.0.0.1: every call through
+        # http://localhost:8100 (API_BASE_URL, the bots) paid that while only IPv4 listened.
+        try:
+            return create_server(app, listen=f"127.0.0.1:{port} [::1]:{port}", **options)
+        except OSError as exc:   # IPv6 off on this machine
+            logger.info("[FLASK] IPv6 loopback unavailable (%s); listening on 127.0.0.1 only", exc)
+            host = "127.0.0.1"
+    return create_server(app, host=host, port=port, **options)
 
 
 def run_flask_app(host: str | None = None, port: int | None = None):
@@ -8775,7 +8785,8 @@ def run_flask_app(host: str | None = None, port: int | None = None):
     for attempt in range(1, max_retries + 1):
         try:
             server = _serve(host, port)
-            logger.info(f"[FLASK] API server listening on {host}:{port} (waitress, {server.adj.threads} threads)")
+            logger.info(f"[FLASK] API server listening on {server.effective_listen if hasattr(server, 'effective_listen') else (host, port)} "
+                        f"(waitress, {server.adj.threads} threads)")
             server.run()
             return
         except OSError as e:

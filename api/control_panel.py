@@ -333,7 +333,9 @@ REJOIN_MERGE_SECONDS = 1800
 # The radar only covers sub islands. /api/islands is the source of truth: an
 # anonymous request reports every sub island with status "SUB ONLY".
 SUB_ISLAND_CACHE_SECONDS = 300
-_sub_island_cache: dict[str, Any] = {"names": None, "fetched_at": 0.0}
+SUB_ISLAND_RETRY_SECONDS = 60
+_sub_island_cache: dict[str, Any] = {"names": None, "fetched_at": 0.0, "failed_at": 0.0}
+_sub_island_lock = threading.Lock()
 
 
 def _web_strikes(conn) -> dict[str, int]:
@@ -403,36 +405,56 @@ def classify_logger_verdict(flight: dict) -> tuple[str, dict]:
 
 
 def get_sub_island_names() -> set[str]:
-    """Lowercased names of the islands /api/islands reports as "SUB ONLY"."""
+    """Lowercased names of the islands /api/islands reports as "SUB ONLY".
+
+    Cached for SUB_ISLAND_CACHE_SECONDS. When /api/islands can't be reached (a restart, an
+    outage), the last good list is used, or the configured SUB_ISLANDS before there is one, and
+    the fetch isn't tried again for SUB_ISLAND_RETRY_SECONDS: callers such as the live feed ask
+    once per flight, and retrying each time made one page take minutes. One request fetches at a
+    time; the others use what is cached meanwhile.
+    """
     now = time.time()
     cached = _sub_island_cache["names"]
-    if cached is not None and now - _sub_island_cache["fetched_at"] < SUB_ISLAND_CACHE_SECONDS:
-        return cached
-
+    fresh = cached is not None and now - _sub_island_cache["fetched_at"] < SUB_ISLAND_CACHE_SECONDS
+    backing_off = now - _sub_island_cache["failed_at"] < SUB_ISLAND_RETRY_SECONDS
+    if fresh or backing_off or not _sub_island_lock.acquire(blocking=False):
+        return cached if cached is not None else _configured_sub_islands()
     try:
-        import requests
-
-        # No auth header on purpose: viewers without access see sub islands as "SUB ONLY".
-        resp = requests.get(f"{Config.API_BASE_URL}/api/islands", timeout=8)
-        resp.raise_for_status()
-        payload = resp.json()
-        items = payload.get("data", []) if isinstance(payload, dict) else payload
-        names = {
-            str(item.get("name") or "").strip().lower()
-            for item in items
-            if isinstance(item, dict) and str(item.get("status") or "").upper() == "SUB ONLY"
-        }
-        names.discard("")
+        names = _fetch_sub_island_names()
         if names:
-            _sub_island_cache.update(names=names, fetched_at=now)
+            _sub_island_cache.update(names=names, fetched_at=time.time(), failed_at=0.0)
             return names
-        logger.warning("[ControlPanel] /api/islands reported no SUB ONLY islands; keeping previous list")
+        logger.warning("[ControlPanel] /api/islands reported no SUB ONLY islands; keeping the previous list")
     except Exception as exc:
-        logger.warning("[ControlPanel] Could not load sub islands from /api/islands: %s", exc)
+        logger.warning("[ControlPanel] Could not load sub islands from /api/islands (retrying in %ds): %s",
+                       SUB_ISLAND_RETRY_SECONDS, exc)
+    finally:
+        _sub_island_lock.release()
+    _sub_island_cache["failed_at"] = time.time()
+    return cached if cached is not None else _configured_sub_islands()
 
-    if cached is not None:
-        return cached
-    # Last resort until the API answers: the configured sub-island list
+
+def _fetch_sub_island_names() -> set[str]:
+    import requests
+
+    # No auth header on purpose: viewers without access see sub islands as "SUB ONLY".
+    base = Config.API_BASE_URL
+    local = any(h in base for h in ("://localhost", "://127.0.0.1"))
+    resp = requests.get(f"{base}/api/islands", timeout=3 if local else 8)
+    resp.raise_for_status()
+    payload = resp.json()
+    items = payload.get("data", []) if isinstance(payload, dict) else payload
+    names = {
+        str(item.get("name") or "").strip().lower()
+        for item in items
+        if isinstance(item, dict) and str(item.get("status") or "").upper() == "SUB ONLY"
+    }
+    names.discard("")
+    return names
+
+
+def _configured_sub_islands() -> set[str]:
+    """Last resort until /api/islands answers: the configured sub-island list."""
     return {clean_text(name).lower() for name in (getattr(Config, "SUB_ISLANDS", []) or [])}
 
 

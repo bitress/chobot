@@ -15,6 +15,10 @@ def test_served_by_waitress_on_localhost_with_room_for_every_presence_stream():
         assert adj.connection_limit <= 500            # Windows select() handles at most 512 sockets
         assert adj.clear_untrusted_proxy_headers is False   # ProxyFix needs cloudflared's X-Forwarded-*
         assert adj.send_bytes == 1                    # server-sent events go out as written
+        # Both loopbacks where the machine has IPv6: "localhost" is ::1 first on Windows, and a
+        # refused ::1 cost every http://localhost:8100 call about 2 seconds
+        hosts = {h for h, _ in getattr(server, "effective_listen", [])} or {"127.0.0.1"}
+        assert hosts <= {"127.0.0.1", "::1"} and "127.0.0.1" in hosts
     finally:
         server.close()
 
