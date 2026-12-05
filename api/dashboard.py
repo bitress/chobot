@@ -2264,6 +2264,28 @@ def api_backup_download(filename):
     return send_from_directory(str(path.parent), path.name, as_attachment=True)
 
 
+@dashboard.route("/api/bot-log", methods=["GET"])
+@ops_owner_required()
+def api_bot_log():
+    """ChoBot's bot.log, newest last. ?lines=500&level=WARNING&q=text; poll with
+    ?after=<next_offset>&file=<file> to get only what was written since. Secrets are masked."""
+    from utils import bot_log
+
+    after = request.args.get("after", type=int)
+    result = bot_log.read_log(
+        Config.LOG_FILE,
+        lines=request.args.get("lines", 500, type=int),
+        after=after,
+        file_id=request.args.get("file") or None,
+        level=request.args.get("level") or None,
+        query=request.args.get("q") or None,
+    )
+    result["name"] = os.path.basename(Config.LOG_FILE)
+    resp = jsonify(result)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @dashboard.route("/api/backups", methods=["POST"])
 @ops_owner_required()
 def api_backup_create():

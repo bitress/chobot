@@ -111,8 +111,12 @@ _log_level = getattr(logging, _log_level_str, logging.INFO)
 if os.getenv("DEBUG", "false").lower() in ("true", "1", "yes") or os.getenv("CHOPAENG_AI_DEBUG", "false").lower() in ("true", "1", "yes"):
     _log_level = logging.DEBUG
 
+from utils.bot_log import LOG_FORMAT, file_handler as _log_file_handler  # noqa: E402
+from utils.config import Config as _LogConfig  # noqa: E402
+
+# Next to ChoBot and rotated (utils/bot_log.py); the dashboard's Logs page reads it
 _log_handlers = [
-    logging.FileHandler("bot.log", encoding="utf-8"),
+    _log_file_handler(_LogConfig.LOG_FILE, _LogConfig.LOG_MAX_MB, _LogConfig.LOG_BACKUPS),
     logging.StreamHandler(),
 ]
 for _h in _log_handlers:
@@ -120,7 +124,7 @@ for _h in _log_handlers:
 
 logging.basicConfig(
     level=_log_level,
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    format=LOG_FORMAT,
     handlers=_log_handlers,
     force=True,
 )

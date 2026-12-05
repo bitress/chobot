@@ -45,6 +45,7 @@ OWNER_ONLY = [
     ("post", "/dashboard/api/backups"),
     ("post", "/dashboard/api/backups/chobot-20261201-000000000-manual.jsonl.gz/restore"),
     ("get", "/dashboard/api/backups/restore"),
+    ("get", "/dashboard/api/bot-log"),
     ("post", "/dashboard/api/database/maintenance"),
     ("post", "/dashboard/api/maintenance-mode"),
     ("post", "/dashboard/api/update"),

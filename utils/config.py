@@ -119,6 +119,11 @@ class Config:
     AUTH_TOKEN_TTL_DAYS = _get_int("AUTH_TOKEN_TTL_DAYS", 30)
     AUTH_DISCORD_REFRESH_SECONDS = _get_int("AUTH_DISCORD_REFRESH_SECONDS", 300)
     AUTH_DISCORD_STALE_GRACE_SECONDS = _get_int("AUTH_DISCORD_STALE_GRACE_SECONDS", 3600)
+    # bot.log (utils/bot_log.py): next to ChoBot, rotated at LOG_MAX_MB into LOG_BACKUPS old copies
+    LOG_FILE = os.path.abspath(os.getenv("LOG_FILE", "").strip()
+                               or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bot.log"))
+    LOG_MAX_MB = _get_int("LOG_MAX_MB", 10)
+    LOG_BACKUPS = _get_int("LOG_BACKUPS", 5)
     BACKUP_DIR = os.getenv("BACKUP_DIR", "backups").strip() or "backups"
     BACKUP_INTERVAL_HOURS = _get_int("BACKUP_INTERVAL_HOURS", 24)
     # MariaDB backups (utils/db_backup.py): a PRIVATE R2 bucket, never the public maps bucket
