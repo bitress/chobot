@@ -33,8 +33,61 @@ from flask import (
 from utils.config import Config
 from utils.auth_tokens import get_auth_user, revoke_auth_token, update_auth_user
 from utils.database import connect_db, get_backend
-from utils.db_core import insert_ignore, upsert
-from utils.db_models import IncidentWorkflow, Island, SearchAlias
+from sqlalchemy import and_, case, delete, distinct, func, insert, or_, select, update
+
+from utils.db_core import (
+    days_ago, insert_ignore, local_datetime, local_day, local_hour, local_weekday, manila_day_start, upsert,
+)
+from utils.db_models import (
+    CommandSearchEvent, ControlPanelAudit, DashboardAuditEvent, DodoQueueEntry, DodoRevealMessage, IncidentWorkflow, Island,
+    IslandVisit, MemberIdentityEvent, SearchAlias, Warning, WebsiteLoginEvent,
+)
+
+V = IslandVisit.__table__
+W = Warning.__table__
+RV = DodoRevealMessage.__table__
+MIE = MemberIdentityEvent.__table__
+DQ = DodoQueueEntry.__table__
+IW = IncidentWorkflow.__table__
+AE = DashboardAuditEvent.__table__
+
+
+def _count(db, table, *where) -> int:
+    return db.run(select(func.count()).select_from(table).where(*where)).fetchone()[0]
+
+
+def _distinct_count(db, column, *where) -> int:
+    return db.run(select(func.count(distinct(column))).where(*where)).fetchone()[0]
+
+
+def _new_travelers(db, since: int, it: list) -> int:
+    """Travelers (IGNs) whose first flight, of this island type, came after `since`."""
+    firsts = (select(V.c.ign, func.min(V.c.timestamp).label("first_visit")).where(*it)
+              .group_by(V.c.ign).subquery("firsts"))
+    return db.run(select(func.count(distinct(firsts.c.ign))).where(firsts.c.first_visit > since)).fetchone()[0]
+
+
+def _island_type_filter(island_type: str) -> list:
+    """island_visits condition for island_type free / sub (by destination); none otherwise."""
+    from api.control_panel import sub_destination_clause
+    if island_type == "sub":
+        return [sub_destination_clause()]
+    if island_type == "free":
+        return [~sub_destination_clause()]
+    return []
+
+
+def _new_island_row(island_id: str, map_url: str | None, updated_at) -> dict:
+    """A minimal islands row, for a map uploaded before the island was set up."""
+    return {"id": island_id, "name": island_id.upper(), "map_url": map_url, "updated_at": updated_at,
+            "type": "", "items": "[]", "theme": "teal", "cat": "public", "description": "", "seasonal": "",
+            "required_roles": "[]"}
+
+
+def _visits_per_day(*where):
+    """Flights per Manila day, oldest first, as {"day": "YYYY-MM-DD", "count": n} rows."""
+    day = local_day(V.c.timestamp).label("day")
+    return select(day, func.count().label("count")).where(*where).group_by(day).order_by(day)
 from utils.discord_http import request as discord_request
 from utils.discord_membership import (
     DiscordMembershipUnavailable,
@@ -613,24 +666,9 @@ def _ts_to_str(ts):
         return str(ts)
 
 
-def _where_clause(conditions: list) -> str:
-    """Build a safe WHERE clause from a list of predefined SQL fragment strings.
-
-    Only hardcoded SQL condition strings (containing '?' placeholders) may be
-    passed here — never raw user input.  User-supplied values must be passed
-    separately as a params list to the db.execute() call.
-    """
-    return ("WHERE " + " AND ".join(conditions)) if conditions else ""
-
-
-def _optional_rows(db, sql: str, params=()) -> list:
-    """Return rows for optional feature tables, or [] before that feature has created them."""
-    try:
-        return db.execute(sql, params).fetchall()
-    except Exception as exc:
-        if "no such table" in str(exc).lower() or "doesn't exist" in str(exc).lower():
-            return []
-        raise
+def _optional_rows(db, stmt) -> list:
+    """Rows of a query; every table exists now (migrations), so this is a plain read."""
+    return db.run(stmt).fetchall()
 
 
 def row_to_island_dict(row: dict) -> dict:
@@ -769,10 +807,7 @@ def _load_incident_workflow_map(db, source_pairs: list[tuple[str, str]]) -> dict
     result = {}
     try:
         for kind, source_id in source_pairs:
-            row = db.execute(
-                "SELECT * FROM incident_workflow WHERE source_kind = ? AND source_id = ?",
-                (kind, source_id),
-            ).fetchone()
+            row = db.run(select(IW).where(IW.c.source_kind == kind, IW.c.source_id == source_id)).fetchone()
             if row:
                 result[(kind, source_id)] = dict(row)
     except Exception:
@@ -799,18 +834,11 @@ def _incident_event(kind: str, title: str, timestamp, user_id, payload: dict) ->
 def _latest_authorization_after_identity_event(db, user_id, guild_id, created_at):
     if user_id is None or created_at is None:
         return None
-    params = [user_id, int(created_at)]
-    guild_clause = ""
+    stmt = select(func.max(V.c.timestamp).label("authorized_at")).where(
+        V.c.user_id == user_id, V.c.authorized == 1, V.c.user_id.is_not(None), V.c.timestamp >= int(created_at))
     if guild_id is not None:
-        guild_clause = " AND guild_id = ?"
-        params.append(guild_id)
-    row = db.execute(
-        "SELECT MAX(timestamp) AS authorized_at "
-        "FROM island_visits "
-        "WHERE user_id = ? AND authorized = 1 AND user_id IS NOT NULL "
-        f"AND timestamp >= ?{guild_clause}",
-        params,
-    ).fetchone()
+        stmt = stmt.where(V.c.guild_id == guild_id)
+    row = db.run(stmt).fetchone()
     if not row:
         return None
     return row["authorized_at"]
@@ -831,44 +859,33 @@ def _recent_incident_payload(limit: int = 25) -> dict:
     now = int(time.time())
     db = get_db()
     try:
-        unknown = db.execute(
-            "SELECT id, ign, destination, user_id, timestamp, island_type, has_island_access "
-            "FROM island_visits WHERE authorized = 0 ORDER BY timestamp DESC LIMIT ?",
-            (limit,),
+        unknown = db.run(
+            select(V.c.id, V.c.ign, V.c.destination, V.c.user_id, V.c.timestamp, V.c.island_type,
+                   V.c.has_island_access)
+            .where(V.c.authorized == 0).order_by(V.c.timestamp.desc()).limit(limit)
         ).fetchall()
-        warnings = db.execute(
-            "SELECT w.*, iv.ign, iv.destination "
-            "FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id "
-            "WHERE w.timestamp IS NOT NULL AND w.timestamp >= ? "
-            "ORDER BY w.timestamp DESC LIMIT ?",
-            (now - 3 * 86400, limit),
+        warnings = db.run(
+            select(W, V.c.ign, V.c.destination).select_from(W.outerjoin(V, W.c.visit_id == V.c.id))
+            .where(W.c.timestamp.is_not(None), W.c.timestamp >= now - 3 * 86400)
+            .order_by(W.c.timestamp.desc()).limit(limit)
         ).fetchall()
-        dodo_reveals = _optional_rows(
-            db,
-            "SELECT * FROM dodo_reveal_messages ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        )
-        identity_events = _optional_rows(
-            db,
-            "SELECT * FROM member_identity_events ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        )
-        queue = db.execute(
-            "SELECT * FROM dodo_queue WHERE status IN ('waiting', 'called', 'investigating') "
-            "ORDER BY created_at ASC LIMIT ?",
-            (limit,),
+        dodo_reveals = _optional_rows(db, select(RV).order_by(RV.c.created_at.desc()).limit(limit))
+        identity_events = _optional_rows(db, select(MIE).order_by(MIE.c.created_at.desc()).limit(limit))
+        queue = db.run(
+            select(DQ).where(DQ.c.status.in_(("waiting", "called", "investigating")))
+            .order_by(DQ.c.created_at.asc()).limit(limit)
         ).fetchall()
-        repeat_offenders = db.execute(
-            "SELECT user_id, COUNT(*) AS warning_count, MAX(timestamp) AS last_warning_at "
-            "FROM warnings WHERE user_id IS NOT NULL AND timestamp >= ? "
-            "GROUP BY user_id HAVING COUNT(*) >= 2 "
-            "ORDER BY warning_count DESC, last_warning_at DESC LIMIT ?",
-            (now - 30 * 86400, limit),
+        warning_count = func.count().label("warning_count")
+        last_warning = func.max(W.c.timestamp).label("last_warning_at")
+        repeat_offenders = db.run(
+            select(W.c.user_id, warning_count, last_warning)
+            .where(W.c.user_id.is_not(None), W.c.timestamp >= now - 30 * 86400)
+            .group_by(W.c.user_id).having(func.count() >= 2)
+            .order_by(warning_count.desc(), last_warning.desc()).limit(limit)
         ).fetchall()
-        workflow_rows = db.execute(
-            "SELECT * FROM incident_workflow WHERE status IN ('open', 'investigating', 'watching') "
-            "ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
+        workflow_rows = db.run(
+            select(IW).where(IW.c.status.in_(("open", "investigating", "watching")))
+            .order_by(IW.c.updated_at.desc()).limit(limit)
         ).fetchall()
 
         events = []
@@ -1004,39 +1021,30 @@ def _command_analytics_payload(days: int = 30, limit: int = 15) -> dict:
     cutoff = int(time.time()) - max(days, 1) * 86400
     db = get_db()
     try:
-        top_queries = db.execute(
-            "SELECT command, normalized_query, COUNT(*) AS count, "
-            "SUM(CASE WHEN found = 0 THEN 1 ELSE 0 END) AS failed_count "
-            "FROM command_search_events WHERE created_at >= ? "
-            "GROUP BY command, normalized_query ORDER BY count DESC LIMIT ?",
-            (cutoff, limit),
+        CS = CommandSearchEvent.__table__
+        recent = CS.c.created_at >= cutoff
+        count = func.count().label("count")
+        failed_n = func.sum(case((CS.c.found == 0, 1), else_=0))
+        top_queries = db.run(
+            select(CS.c.command, CS.c.normalized_query, count, failed_n.label("failed_count")).where(recent)
+            .group_by(CS.c.command, CS.c.normalized_query).order_by(count.desc()).limit(limit)
         ).fetchall()
-        failed = db.execute(
-            "SELECT command, normalized_query, COUNT(*) AS count "
-            "FROM command_search_events WHERE created_at >= ? AND found = 0 "
-            "GROUP BY command, normalized_query ORDER BY count DESC LIMIT ?",
-            (cutoff, limit),
+        failed = db.run(
+            select(CS.c.command, CS.c.normalized_query, count).where(recent, CS.c.found == 0)
+            .group_by(CS.c.command, CS.c.normalized_query).order_by(count.desc()).limit(limit)
         ).fetchall()
-        channels = db.execute(
-            "SELECT channel_id, COUNT(*) AS count "
-            "FROM command_search_events WHERE created_at >= ? AND channel_id IS NOT NULL AND channel_id != '' "
-            "GROUP BY channel_id ORDER BY count DESC LIMIT ?",
-            (cutoff, limit),
+        channels = db.run(
+            select(CS.c.channel_id, count).where(recent, CS.c.channel_id.is_not(None), CS.c.channel_id != "")
+            .group_by(CS.c.channel_id).order_by(count.desc()).limit(limit)
         ).fetchall()
-        totals = db.execute(
-            "SELECT COUNT(*) AS total, SUM(CASE WHEN found = 0 THEN 1 ELSE 0 END) AS failed "
-            "FROM command_search_events WHERE created_at >= ?",
-            (cutoff,),
-        ).fetchone()
-        busiest_islands = db.execute(
-            "SELECT destination, COUNT(*) AS count FROM island_visits WHERE timestamp >= ? "
-            "GROUP BY destination ORDER BY count DESC LIMIT ?",
-            (cutoff, limit),
+        totals = db.run(select(func.count().label("total"), failed_n.label("failed")).where(recent)).fetchone()
+        busiest_islands = db.run(
+            select(V.c.destination, count).where(V.c.timestamp >= cutoff)
+            .group_by(V.c.destination).order_by(count.desc()).limit(limit)
         ).fetchall()
-        peak_hours = db.execute(
-            "SELECT CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, COUNT(*) AS count "
-            "FROM island_visits WHERE timestamp >= ? GROUP BY hour ORDER BY count DESC LIMIT ?",
-            (cutoff, limit),
+        hour = local_hour(V.c.timestamp).label("hour")
+        peak_hours = db.run(
+            select(hour, count).where(V.c.timestamp >= cutoff).group_by(hour).order_by(count.desc()).limit(limit)
         ).fetchall()
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -1064,7 +1072,7 @@ def _command_analytics_payload(days: int = 30, limit: int = 15) -> dict:
 def _load_dashboard_islands() -> list[dict]:
     db = get_db()
     try:
-        rows = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows = db.run(select(Island.__table__).order_by(Island.name)).fetchall()
         return _merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows])
     finally:
         db.close()
@@ -1135,13 +1143,8 @@ def _island_sparkline_7d(destination: str) -> list[dict]:
     db_sp = get_db()
     try:
         return [
-            dict(r) for r in db_sp.execute(
-                "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-                "FROM island_visits "
-                "WHERE LOWER(destination) = LOWER(?) "
-                "AND timestamp > strftime('%s','now','-7 days') "
-                "GROUP BY day ORDER BY day",
-                (destination,),
+            dict(r) for r in db_sp.run(
+                _visits_per_day(func.lower(V.c.destination) == func.lower(destination), V.c.timestamp > days_ago(7))
             ).fetchall()
         ]
     except Exception:
@@ -1511,42 +1514,23 @@ def oauth2_callback():
 def index():
     db = get_db()
     try:
-        total_visits   = db.execute("SELECT COUNT(*) FROM island_visits").fetchone()[0]
-        total_warnings = db.execute("SELECT COUNT(*) FROM warnings").fetchone()[0]
-        visits_today   = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours')"
-        ).fetchone()[0]
-        visits_week    = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','-7 days')"
-        ).fetchone()[0]
-        warnings_week  = db.execute(
-            "SELECT COUNT(*) FROM warnings "
-            "WHERE timestamp > strftime('%s','now','-7 days')"
-        ).fetchone()[0]
-        recent_raw     = db.execute(
-            "SELECT ign, destination, authorized, timestamp, user_id "
-            "FROM island_visits ORDER BY timestamp DESC LIMIT 10"
+        total_visits   = _count(db, V)
+        total_warnings = _count(db, W)
+        visits_today   = _count(db, V, V.c.timestamp > manila_day_start())
+        visits_week    = _count(db, V, V.c.timestamp > days_ago(7))
+        warnings_week  = _count(db, W, W.c.timestamp > days_ago(7))
+        recent_raw     = db.run(
+            select(V.c.ign, V.c.destination, V.c.authorized, V.c.timestamp, V.c.user_id)
+            .order_by(V.c.timestamp.desc()).limit(10)
         ).fetchall()
-        top_islands_raw = db.execute(
-            "SELECT destination, COUNT(*) AS visit_count "
-            "FROM island_visits "
-            "GROUP BY destination "
-            "ORDER BY visit_count DESC LIMIT 5"
+        visit_count = func.count().label("visit_count")
+        top_islands_raw = db.run(
+            select(V.c.destination, visit_count).group_by(V.c.destination).order_by(visit_count.desc()).limit(5)
         ).fetchall()
-        top_travelers_raw = db.execute(
-            "SELECT ign, COUNT(*) AS visit_count "
-            "FROM island_visits "
-            "GROUP BY ign "
-            "ORDER BY visit_count DESC LIMIT 5"
+        top_travelers_raw = db.run(
+            select(V.c.ign, visit_count).group_by(V.c.ign).order_by(visit_count.desc()).limit(5)
         ).fetchall()
-        trend_raw = db.execute(
-            "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-            "FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','-7 days') "
-            "GROUP BY day ORDER BY day"
-        ).fetchall()
+        trend_raw = db.run(_visits_per_day(V.c.timestamp > days_ago(7))).fetchall()
     except Exception:
         total_visits = total_warnings = visits_today = visits_week = warnings_week = 0
         recent_raw = []
@@ -1587,7 +1571,7 @@ def index():
 
     db2 = get_db()
     try:
-        rows2        = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows2        = db2.run(select(Island.__table__).order_by(Island.name)).fetchall()
         db_islands2  = _apply_live_status([_row_to_island_dict(dict(r)) for r in rows2])
     except Exception:
         db_islands2 = []
@@ -1625,7 +1609,7 @@ def index():
 def islands():
     db = get_db()
     try:
-        rows       = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows       = db.run(select(Island.__table__).order_by(Island.name)).fetchall()
         db_islands = [_row_to_island_dict(dict(r)) for r in rows]
     except Exception:
         db_islands = []
@@ -1644,7 +1628,7 @@ def island_detail(name):
 
     db = get_db()
     try:
-        row  = db.execute("SELECT * FROM islands WHERE id = ?", (island_id,)).fetchone()
+        row  = db.run(select(Island.__table__).where(Island.id == island_id)).fetchone()
         meta = _row_to_island_dict(dict(row)) if row else None
     finally:
         db.close()
@@ -1759,32 +1743,20 @@ def logs():
     try:
         # Fetch island list for dropdown (used in flights filter UI)
         island_names = [
-            r[0] for r in db.execute(
-                "SELECT name FROM islands ORDER BY name"
-            ).fetchall()
+            r[0] for r in db.run(select(Island.name).order_by(Island.name)).fetchall()
         ]
 
         if log_type == "warnings":
-            conditions, params = [], []
+            conditions = []
             if ign_filter:
-                conditions.append("LOWER(iv.ign) LIKE LOWER(?)")
-                params.append(f"%{ign_filter}%")
+                conditions.append(func.lower(V.c.ign).contains(ign_filter.lower(), autoescape=True))
             if action_type_filter:
-                conditions.append("UPPER(w.action_type) = ?")
-                params.append(action_type_filter)
-            where = _where_clause(conditions)
-            total = db.execute(
-                f"SELECT COUNT(*) FROM warnings w "
-                f"LEFT JOIN island_visits iv ON w.visit_id = iv.id "
-                f"{where}",
-                params,
-            ).fetchone()[0]
-            rows = db.execute(
-                f"SELECT w.*, iv.ign, iv.destination "
-                f"FROM warnings w "
-                f"LEFT JOIN island_visits iv ON w.visit_id = iv.id "
-                f"{where} ORDER BY w.timestamp DESC LIMIT ? OFFSET ?",
-                params + [per_page, (page - 1) * per_page],
+                conditions.append(func.upper(W.c.action_type) == action_type_filter)
+            joined = W.outerjoin(V, W.c.visit_id == V.c.id)
+            total = db.run(select(func.count()).select_from(joined).where(*conditions)).fetchone()[0]
+            rows = db.run(
+                select(W, V.c.ign, V.c.destination).select_from(joined).where(*conditions)
+                .order_by(W.c.timestamp.desc()).limit(per_page).offset((page - 1) * per_page)
             ).fetchall()
             name_map = _resolve_discord_usernames(
                 [r["user_id"] for r in rows if r["user_id"]] + [r["mod_id"] for r in rows if r["mod_id"]]
@@ -1804,51 +1776,28 @@ def logs():
                 for r in rows
             ]
         else:
-            conditions, params = [], []
+            conditions = []
             use_island_join = bool(category_filter in ("public", "member"))
 
             if island_filter:
-                col = "iv.destination" if use_island_join else "destination"
-                conditions.append(f"LOWER({col}) = LOWER(?)")
-                params.append(island_filter)
+                conditions.append(func.lower(V.c.destination) == island_filter.lower())
             if ign_filter:
-                col = "iv.ign" if use_island_join else "ign"
-                conditions.append(f"LOWER({col}) LIKE LOWER(?)")
-                params.append(f"%{ign_filter}%")
+                conditions.append(func.lower(V.c.ign).contains(ign_filter.lower(), autoescape=True))
             if authorized_filter in ("0", "1"):
-                col = "iv.authorized" if use_island_join else "authorized"
-                conditions.append(f"{col} = ?")
-                params.append(int(authorized_filter))
-            if use_island_join:
-                conditions.append("isl.cat = ?")
-                params.append(category_filter)
+                conditions.append(V.c.authorized == int(authorized_filter))
 
+            source = V
             if use_island_join:
-                join_sql = (
-                    "FROM island_visits iv "
-                    "JOIN islands isl ON LOWER(iv.destination) = isl.id"
-                )
-                order_sql = f"iv.{sort_by} {sort_order.upper()}"
-                where = _where_clause(conditions)
-                total = db.execute(
-                    f"SELECT COUNT(*) {join_sql} {where}", params
-                ).fetchone()[0]
-                rows = db.execute(
-                    f"SELECT iv.* {join_sql} {where} "
-                    f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    params + [per_page, (page - 1) * per_page],
-                ).fetchall()
-            else:
-                where = _where_clause(conditions)
-                order_sql = f"{sort_by} {sort_order.upper()}"
-                total = db.execute(
-                    f"SELECT COUNT(*) FROM island_visits {where}", params
-                ).fetchone()[0]
-                rows = db.execute(
-                    f"SELECT * FROM island_visits {where} "
-                    f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    params + [per_page, (page - 1) * per_page],
-                ).fetchall()
+                I = Island.__table__
+                source = V.join(I, func.lower(V.c.destination) == I.c.id)
+                conditions.append(I.c.cat == category_filter)
+            order_col = V.c[sort_by]  # sort_by is one of _ALLOWED_SORT_COLS
+            total = db.run(select(func.count()).select_from(source).where(*conditions)).fetchone()[0]
+            rows = db.run(
+                select(V).select_from(source).where(*conditions)
+                .order_by(order_col.asc() if sort_order == "asc" else order_col.desc())
+                .limit(per_page).offset((page - 1) * per_page)
+            ).fetchall()
 
             entries = [
                 {
@@ -1895,7 +1844,7 @@ def island_status():
     """Dedicated Island Status Breakdown page."""
     db = get_db()
     try:
-        rows = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows = db.run(select(Island.__table__).order_by(Island.name)).fetchall()
         db_islands = _apply_live_status(_merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows]))
     except Exception:
         db_islands = []
@@ -1946,94 +1895,50 @@ def analytics():
     if island_type_filter not in ("free", "sub"):
         island_type_filter = ""
 
-    # SQL fragment appended to WHERE clauses in island_visits queries
-    it_clause = " AND island_type = ?" if island_type_filter else ""
-    it_params = [island_type_filter] if island_type_filter else []
+    # island_visits condition for the chosen island type (none for all)
+    it = [V.c.island_type == island_type_filter] if island_type_filter else []
 
     db = get_db()
     try:
+        visit_count = func.count().label("visit_count")
+        count = func.count().label("count")
         top_islands = [
-            dict(r) for r in db.execute(
-                "SELECT destination, COUNT(*) AS visit_count "
-                f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-                "GROUP BY destination "
-                "ORDER BY visit_count DESC LIMIT 10",
-                it_params,
+            dict(r) for r in db.run(
+                select(V.c.destination, visit_count).where(*it)
+                .group_by(V.c.destination).order_by(visit_count.desc()).limit(10)
             ).fetchall()
         ]
         top_travelers = [
-            dict(r) for r in db.execute(
-                "SELECT ign, COUNT(*) AS visit_count "
-                f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-                "GROUP BY ign "
-                "ORDER BY visit_count DESC LIMIT 10",
-                it_params,
+            dict(r) for r in db.run(
+                select(V.c.ign, visit_count).where(*it).group_by(V.c.ign).order_by(visit_count.desc()).limit(10)
             ).fetchall()
         ]
-        visits_by_day = [
-            dict(r) for r in db.execute(
-                "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-                "FROM island_visits "
-                f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause} "
-                "GROUP BY day ORDER BY day",
-                it_params,
-            ).fetchall()
-        ]
-        visits_by_day_30 = [
-            dict(r) for r in db.execute(
-                "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-                "FROM island_visits "
-                f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause} "
-                "GROUP BY day ORDER BY day",
-                it_params,
-            ).fetchall()
-        ]
+        visits_by_day = [dict(r) for r in db.run(_visits_per_day(V.c.timestamp > days_ago(7), *it)).fetchall()]
+        visits_by_day_30 = [dict(r) for r in db.run(_visits_per_day(V.c.timestamp > days_ago(30), *it)).fetchall()]
+        hour = local_hour(V.c.timestamp).label("hour")
         visits_by_hour = [
-            dict(r) for r in db.execute(
-                "SELECT CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, "
-                "COUNT(*) AS count "
-                f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-                "GROUP BY hour ORDER BY hour",
-                it_params,
-            ).fetchall()
+            dict(r) for r in db.run(select(hour, count).where(*it).group_by(hour).order_by(hour)).fetchall()
         ]
-        auth_raw = db.execute(
-            "SELECT authorized, COUNT(*) AS count "
-            f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-            "GROUP BY authorized",
-            it_params,
-        ).fetchall()
+        auth_raw = db.run(select(V.c.authorized, count).where(*it).group_by(V.c.authorized)).fetchall()
         # Visits by island category (public vs member/VIP)
-        cat_raw = db.execute(
-            "SELECT isl.cat, COUNT(*) AS visit_count "
-            "FROM island_visits iv "
-            "JOIN islands isl ON LOWER(iv.destination) = isl.id "
-            f"{'WHERE iv.island_type = ?' if island_type_filter else ''} "
-            "GROUP BY isl.cat",
-            it_params,
+        I = Island.__table__
+        cat_raw = db.run(
+            select(I.c.cat, visit_count).select_from(V.join(I, func.lower(V.c.destination) == I.c.id))
+            .where(*it).group_by(I.c.cat)
         ).fetchall()
         # Top users per action type (WARN, KICK, BAN, NOTE)
         _VALID_COUNT_KEYS = {"warn_count", "kick_count", "ban_count", "note_count"}
+        warnings_of_type = W.join(V, W.c.visit_id == V.c.id) if island_type_filter else W
 
-        def _top_by_action(action: str, count_key: str):
+        def _top_by_action(action: str, count_key: str) -> list:
             if count_key not in _VALID_COUNT_KEYS:
                 raise ValueError(f"Invalid count_key: {count_key!r}")
-            if island_type_filter:
-                rows = db.execute(
-                    f"SELECT w.user_id, COUNT(*) AS {count_key} "
-                    "FROM warnings w "
-                    "JOIN island_visits iv ON w.visit_id = iv.id "
-                    "WHERE w.user_id IS NOT NULL AND iv.island_type = ? AND UPPER(w.action_type) = ? "
-                    f"GROUP BY w.user_id ORDER BY {count_key} DESC LIMIT 10",
-                    (island_type_filter, action),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    f"SELECT user_id, COUNT(*) AS {count_key} "
-                    "FROM warnings WHERE user_id IS NOT NULL AND UPPER(action_type) = ? "
-                    f"GROUP BY user_id ORDER BY {count_key} DESC LIMIT 10",
-                    (action,),
-                ).fetchall()
+            n = func.count().label(count_key)
+            rows = db.run(
+                select(W.c.user_id, n).select_from(warnings_of_type)
+                .where(W.c.user_id.is_not(None), func.upper(W.c.action_type) == action, *it)
+                .group_by(W.c.user_id).order_by(n.desc()).limit(10)
+            ).fetchall()
             return [dict(r) for r in rows]
 
         top_warned  = _top_by_action("WARN",    "warn_count")
@@ -2052,114 +1957,30 @@ def analytics():
             for row in collection:
                 row["user_name"] = action_name_map.get(str(row["user_id"]), str(row["user_id"]))
         # Quick summary stats
-        visits_today = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        visits_week = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        if island_type_filter:
-            warnings_week = db.execute(
-                "SELECT COUNT(*) FROM warnings w "
-                "JOIN island_visits iv ON w.visit_id = iv.id "
-                "WHERE w.timestamp > strftime('%s','now','-7 days') "
-                "AND iv.island_type = ?",
-                it_params,
-            ).fetchone()[0]
-        else:
-            warnings_week = db.execute(
-                "SELECT COUNT(*) FROM warnings "
-                "WHERE timestamp > strftime('%s','now','-7 days')"
-            ).fetchone()[0]
+        visits_today = _count(db, V, V.c.timestamp > manila_day_start(), *it)
+        visits_week = _count(db, V, V.c.timestamp > days_ago(7), *it)
+        warnings_week = _count(db, warnings_of_type, W.c.timestamp > days_ago(7), *it)
         # Day-of-week breakdown (0=Sunday … 6=Saturday)
-        dow_raw = [
-            dict(r) for r in db.execute(
-                "SELECT CAST(strftime('%w', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS dow, "
-                "COUNT(*) AS count "
-                f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-                "GROUP BY dow ORDER BY dow",
-                it_params,
-            ).fetchall()
-        ]
+        dow = local_weekday(V.c.timestamp).label("dow")
+        dow_raw = [dict(r) for r in db.run(select(dow, count).where(*it).group_by(dow).order_by(dow)).fetchall()]
         # New vs returning travelers (7d and 30d)
-        new_7d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM ("
-            "  SELECT ign, MIN(timestamp) AS first_visit "
-            f"  FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-            "  GROUP BY ign"
-            f") AS firsts WHERE first_visit > strftime('%s','now','-7 days')",
-            it_params,
-        ).fetchone()[0]
-        total_unique_7d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        new_30d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM ("
-            "  SELECT ign, MIN(timestamp) AS first_visit "
-            f"  FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-            "  GROUP BY ign"
-            f") AS firsts WHERE first_visit > strftime('%s','now','-30 days')",
-            it_params,
-        ).fetchone()[0]
-        total_unique_30d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
+        new_7d = _new_travelers(db, days_ago(7), it)
+        total_unique_7d = _distinct_count(db, V.c.ign, V.c.timestamp > days_ago(7), *it)
+        new_30d = _new_travelers(db, days_ago(30), it)
+        total_unique_30d = _distinct_count(db, V.c.ign, V.c.timestamp > days_ago(30), *it)
         # All-time unique travelers and islands
-        total_unique_travelers = db.execute(
-            f"SELECT COUNT(DISTINCT ign) FROM island_visits"
-            f"{' WHERE island_type = ?' if island_type_filter else ''}",
-            it_params,
-        ).fetchone()[0]
-        total_unique_islands = db.execute(
-            f"SELECT COUNT(DISTINCT destination) FROM island_visits"
-            f"{' WHERE island_type = ?' if island_type_filter else ''}",
-            it_params,
-        ).fetchone()[0]
+        total_unique_travelers = _distinct_count(db, V.c.ign, *it)
+        total_unique_islands = _distinct_count(db, V.c.destination, *it)
         # Visits in the previous week (7–14 days ago) for week-over-week delta
-        visits_prev_week = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-14 days') "
-            f"AND timestamp <= strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
+        visits_prev_week = _count(db, V, V.c.timestamp > days_ago(14), V.c.timestamp <= days_ago(7), *it)
         # Warnings issued today
-        if island_type_filter:
-            warnings_today = db.execute(
-                "SELECT COUNT(*) FROM warnings w "
-                "JOIN island_visits iv ON w.visit_id = iv.id "
-                "WHERE w.timestamp > strftime('%s','now','+8 hours','start of day','-8 hours') "
-                "AND iv.island_type = ?",
-                it_params,
-            ).fetchone()[0]
-        else:
-            warnings_today = db.execute(
-                "SELECT COUNT(*) FROM warnings "
-                "WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours')"
-            ).fetchone()[0]
+        warnings_today = _count(db, warnings_of_type, W.c.timestamp > manila_day_start(), *it)
         # Peak hour (hour with the most visits all-time, in UTC+8)
-        peak_hour_row = db.execute(
-            "SELECT CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, "
-            "COUNT(*) AS cnt "
-            f"FROM island_visits {'WHERE island_type = ?' if island_type_filter else ''} "
-            "GROUP BY hour ORDER BY cnt DESC LIMIT 1",
-            it_params,
-        ).fetchone()
+        cnt = func.count().label("cnt")
+        peak_hour_row = db.run(select(hour, cnt).where(*it).group_by(hour).order_by(cnt.desc()).limit(1)).fetchone()
         peak_hour = peak_hour_row["hour"] if peak_hour_row else None
         # Average visits per day over the last 30 days
-        avg_visits_30d_row = db.execute(
-            "SELECT COUNT(*) * 1.0 / 30 AS avg FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause}",
-            it_params,
-        ).fetchone()
-        avg_visits_30d = round(avg_visits_30d_row["avg"] or 0, 1)
+        avg_visits_30d = round(_count(db, V, V.c.timestamp > days_ago(30), *it) / 30, 1)
     except Exception:
         top_islands = top_travelers = visits_by_day = visits_by_day_30 = []
         visits_by_hour = []
@@ -2285,18 +2106,15 @@ def _analytics_csv_response():
     if island_type_filter not in ("free", "sub"):
         island_type_filter = ""
 
-    it_clause = " AND island_type = ?" if island_type_filter else ""
-    it_params = [island_type_filter] if island_type_filter else []
+    it = [V.c.island_type == island_type_filter] if island_type_filter else []
 
     db = get_db()
     try:
         # Limit to 10 000 rows to keep response size and memory usage reasonable.
-        rows = db.execute(
-            "SELECT ign, origin_island, destination, island_type, authorized, "
-            "datetime(timestamp, 'unixepoch', '+8 hours') AS visit_time "
-            f"FROM island_visits WHERE 1=1{it_clause} "
-            "ORDER BY timestamp DESC LIMIT 10000",
-            it_params,
+        rows = db.run(
+            select(V.c.ign, V.c.origin_island, V.c.destination, V.c.island_type, V.c.authorized,
+                   local_datetime(V.c.timestamp).label("visit_time"))
+            .where(*it).order_by(V.c.timestamp.desc()).limit(10000)
         ).fetchall()
     except Exception:
         rows = []
@@ -2366,22 +2184,10 @@ def _record_audit_event(action: str, target: str | None = None, details: dict | 
     db = get_db()
     try:
         actor_user_id, actor_name = _dashboard_actor()
-        db.execute(
-            """
-            INSERT INTO dashboard_audit_events
-            (actor_user_id, actor_name, action, target, details, ip_address, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                actor_user_id,
-                actor_name,
-                action,
-                target,
-                json.dumps(details or {}, sort_keys=True),
-                _request_ip(),
-                int(time.time()),
-            ),
-        )
+        db.run(insert(AE).values(
+            actor_user_id=actor_user_id, actor_name=actor_name, action=action, target=target,
+            details=json.dumps(details or {}, sort_keys=True), ip_address=_request_ip(), created_at=int(time.time()),
+        ))
         db.commit()
     except Exception as exc:
         logger.debug("Audit event insert failed: %s", exc)
@@ -2554,25 +2360,17 @@ def api_database_maintenance():
     deleted: dict[str, int] = {}
     db = get_db()
     try:
-        cur = db.execute("DELETE FROM command_claims")
+        from utils.db_models import CommandClaim
+        cur = db.run(delete(CommandClaim))
         deleted["command_claims"] = max(cur.rowcount, 0)
 
-        cur = db.execute(
-            "DELETE FROM warnings WHERE timestamp IS NOT NULL AND timestamp < ?",
-            (now - warning_days * 86400,),
-        )
+        cur = db.run(delete(W).where(W.c.timestamp.is_not(None), W.c.timestamp < now - warning_days * 86400))
         deleted["expired_warnings"] = max(cur.rowcount, 0)
 
-        cur = db.execute(
-            "DELETE FROM dodo_reveal_messages WHERE created_at < ?",
-            (now - reveal_days * 86400,),
-        )
+        cur = db.run(delete(RV).where(RV.c.created_at < now - reveal_days * 86400))
         deleted["stale_dodo_reveals"] = max(cur.rowcount, 0)
 
-        cur = db.execute(
-            "DELETE FROM dashboard_audit_events WHERE created_at < ?",
-            (now - audit_days * 86400,),
-        )
+        cur = db.run(delete(AE).where(AE.c.created_at < now - audit_days * 86400))
         deleted["old_audit_events"] = max(cur.rowcount, 0)
 
         db.commit()
@@ -2734,11 +2532,10 @@ def api_ops_overview():
     activity = []
     db = get_db()
     try:
-        marks = ", ".join("?" for _ in OPS_AUDIT_ACTIONS)
-        rows = db.execute(
-            f"SELECT actor_name, action, target, details, created_at FROM dashboard_audit_events "
-            f"WHERE action IN ({marks}) ORDER BY created_at DESC, id DESC LIMIT 20",
-            OPS_AUDIT_ACTIONS,
+        rows = db.run(
+            select(AE.c.actor_name, AE.c.action, AE.c.target, AE.c.details, AE.c.created_at)
+            .where(AE.c.action.in_(list(OPS_AUDIT_ACTIONS)))
+            .order_by(AE.c.created_at.desc(), AE.c.id.desc()).limit(20)
         ).fetchall()
         for r in rows:
             item = dict(r)
@@ -2801,30 +2598,23 @@ def api_audit_events():
     q = (request.args.get("q") or "").strip()
     before = request.args.get("before", type=int)
 
-    clauses, params = [], []
+    clauses = []
     if action:
-        clauses.append("action = ?")
-        params.append(action)
+        clauses.append(AE.c.action == action)
     if actor:
-        clauses.append("(actor_user_id = ? OR LOWER(actor_name) LIKE ?)")
-        params += [actor, f"%{actor.lower()}%"]
+        clauses.append(or_(AE.c.actor_user_id == actor,
+                           func.lower(AE.c.actor_name).contains(actor.lower(), autoescape=True)))
     if q:
-        clauses.append("(LOWER(target) LIKE ? OR LOWER(details) LIKE ?)")
-        params += [f"%{q.lower()}%", f"%{q.lower()}%"]
+        clauses.append(or_(func.lower(AE.c.target).contains(q.lower(), autoescape=True),
+                           func.lower(AE.c.details).contains(q.lower(), autoescape=True)))
     if before:
-        clauses.append("id < ?")
-        params.append(before)
-    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        clauses.append(AE.c.id < before)
 
     db = get_db()
     try:
-        rows = db.execute(
-            f"SELECT * FROM dashboard_audit_events{where} ORDER BY id DESC LIMIT ?",
-            (*params, limit + 1),
-        ).fetchall()
-        actions = db.execute(
-            "SELECT action, COUNT(*) AS n FROM dashboard_audit_events GROUP BY action ORDER BY n DESC LIMIT 200"
-        ).fetchall()
+        rows = db.run(select(AE).where(*clauses).order_by(AE.c.id.desc()).limit(limit + 1)).fetchall()
+        n = func.count().label("n")
+        actions = db.run(select(AE.c.action, n).group_by(AE.c.action).order_by(n.desc()).limit(200)).fetchall()
     except Exception as exc:
         logger.warning("Audit log query failed: %s", exc)
         return jsonify({"ok": False, "error": "Couldn't read the audit log", "entries": []}), 500
@@ -2907,38 +2697,27 @@ def api_incidents():
             }, key=["source_kind", "source_id"], update=["title", "status", "severity", "assigned_to", "note",
                                                          "actor_user_id", "updated_at"]))
         else:
-            row = db.execute(
-                "SELECT * FROM incident_workflow WHERE source_kind = ? AND source_id = ?",
-                (source_kind, source_id),
-            ).fetchone()
+            this = and_(IW.c.source_kind == source_kind, IW.c.source_id == source_id)
+            row = db.run(select(IW).where(this)).fetchone()
             if not row:
                 title = title or f"{source_kind.replace('_', ' ').title()} {source_id}"
-                db.execute(
-                    """INSERT INTO incident_workflow
-                       (source_kind, source_id, title, status, severity, assigned_to, note, actor_user_id, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (source_kind, source_id, title, status_value or "open", severity, assigned_to, note, actor_user_id, now, now),
-                )
+                db.run(insert(IW).values(
+                    source_kind=source_kind, source_id=source_id, title=title, status=status_value or "open",
+                    severity=severity, assigned_to=assigned_to, note=note, actor_user_id=actor_user_id,
+                    created_at=now, updated_at=now,
+                ))
             else:
                 # PATCH only touches the fields it was sent: "resolve" must not wipe the
                 # assignee, note or severity someone set earlier.
-                sets, values = ["actor_user_id = ?", "updated_at = ?"], [actor_user_id, now]
+                values = {"actor_user_id": actor_user_id, "updated_at": now}
                 if status_value:
-                    sets.append("status = ?")
-                    values.append(status_value)
+                    values["status"] = status_value
                 for key, value in (("severity", severity), ("assigned_to", assigned_to), ("note", note)):
                     if key in data:
-                        sets.append(f"{key} = ?")
-                        values.append(value)
-                db.execute(
-                    f"UPDATE incident_workflow SET {', '.join(sets)} WHERE source_kind = ? AND source_id = ?",
-                    (*values, source_kind, source_id),
-                )
+                        values[key] = value
+                db.run(update(IW).where(this).values(**values))
         db.commit()
-        row = db.execute(
-            "SELECT * FROM incident_workflow WHERE source_kind = ? AND source_id = ?",
-            (source_kind, source_id),
-        ).fetchone()
+        row = db.run(select(IW).where(IW.c.source_kind == source_kind, IW.c.source_id == source_id)).fetchone()
     except Exception as exc:
         db.rollback()
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -2971,9 +2750,9 @@ def api_search_aliases():
     db = get_db()
     try:
         if request.method == "GET":
-            rows = db.execute(
-                "SELECT alias, target, kind, created_by, created_at FROM search_aliases ORDER BY kind, alias"
-            ).fetchall()
+            SA = SearchAlias
+            rows = db.run(select(SA.alias, SA.target, SA.kind, SA.created_by, SA.created_at)
+                          .order_by(SA.kind, SA.alias)).fetchall()
             return jsonify({"ok": True, "items": [dict(row) for row in rows]})
 
         data = request.get_json(silent=True) or {}
@@ -3055,11 +2834,8 @@ def api_dodo_queue():
             statuses = [item.strip() for item in status_filter.split(",") if item.strip()]
             if not statuses:
                 statuses = ["waiting", "called", "investigating"]
-            placeholders = ",".join("?" for _ in statuses)
-            rows = db.execute(
-                f"SELECT * FROM dodo_queue WHERE status IN ({placeholders}) ORDER BY created_at ASC LIMIT 100",
-                statuses,
-            ).fetchall()
+            rows = db.run(select(DQ).where(DQ.c.status.in_(list(statuses)))
+                          .order_by(DQ.c.created_at.asc()).limit(100)).fetchall()
             return jsonify({"ok": True, "items": [dict(row) for row in rows]})
 
         data = request.get_json(silent=True) or {}
@@ -3069,15 +2845,13 @@ def api_dodo_queue():
         if not entry_id or status not in {"waiting", "called", "done", "cancelled", "investigating"}:
             return jsonify({"ok": False, "error": "id and valid status are required"}), 400
             
-        row = db.execute("SELECT * FROM dodo_queue WHERE id = ?", (entry_id,)).fetchone()
+        row = db.run(select(DQ).where(DQ.c.id == entry_id)).fetchone()
         if not row:
             return jsonify({"ok": False, "error": "entry not found"}), 404
         prev_status = row.get("status")
 
-        cur = db.execute(
-            "UPDATE dodo_queue SET status = ?, note = ?, updated_at = ? WHERE id = ?",
-            (status, note, int(time.time()), entry_id),
-        )
+        cur = db.run(update(DQ).where(DQ.c.id == entry_id).values(status=status, note=note,
+                                                                 updated_at=int(time.time())))
         db.commit()
         
         if status == "called" and prev_status != "called":
@@ -3114,7 +2888,7 @@ def api_status_summary():
     """Return live island status counts and per-island effective statuses."""
     db = get_db()
     try:
-        rows       = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows       = db.run(select(Island.__table__).order_by(Island.name)).fetchall()
         db_islands = _apply_live_status(_merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows]))
     except Exception:
         db_islands = []
@@ -3270,64 +3044,53 @@ def api_user_trust_profile():
 
     db = get_db()
     try:
-        params = [user_id]
-        guild_clause = ""
-        if guild_id:
-            guild_clause = " AND guild_id = ?"
-            params.append(guild_id)
+        def of_member(table):
+            conds = [table.c.user_id == user_id]
+            if guild_id:
+                conds.append(table.c.guild_id == guild_id)
+            return and_(*conds)
 
-        visit_summary = db.execute(
-            "SELECT COUNT(*) AS total_visits, "
-            "SUM(CASE WHEN authorized = 1 THEN 1 ELSE 0 END) AS authorized_visits, "
-            "SUM(CASE WHEN authorized = 0 THEN 1 ELSE 0 END) AS unauthorized_visits, "
-            "MAX(timestamp) AS last_visit_at "
-            f"FROM island_visits WHERE user_id = ?{guild_clause}",
-            params,
+        def count_if(cond):
+            return func.sum(case((cond, 1), else_=0))
+
+        visit_summary = db.run(
+            select(func.count().label("total_visits"),
+                   count_if(V.c.authorized == 1).label("authorized_visits"),
+                   count_if(V.c.authorized == 0).label("unauthorized_visits"),
+                   func.max(V.c.timestamp).label("last_visit_at")).where(of_member(V))
         ).fetchone()
-        warning_summary = db.execute(
-            "SELECT COUNT(*) AS total_actions, "
-            "SUM(CASE WHEN UPPER(action_type) = 'WARN' THEN 1 ELSE 0 END) AS warnings, "
-            "SUM(CASE WHEN UPPER(action_type) = 'KICK' THEN 1 ELSE 0 END) AS kicks, "
-            "SUM(CASE WHEN UPPER(action_type) = 'BAN' THEN 1 ELSE 0 END) AS bans, "
-            "MAX(timestamp) AS last_action_at "
-            f"FROM warnings WHERE user_id = ?{guild_clause}",
-            params,
+        action = func.upper(W.c.action_type)
+        warning_summary = db.run(
+            select(func.count().label("total_actions"), count_if(action == "WARN").label("warnings"),
+                   count_if(action == "KICK").label("kicks"), count_if(action == "BAN").label("bans"),
+                   func.max(W.c.timestamp).label("last_action_at")).where(of_member(W))
         ).fetchone()
-        recent_visits = db.execute(
-            "SELECT ign, destination, authorized, timestamp "
-            f"FROM island_visits WHERE user_id = ?{guild_clause} "
-            "ORDER BY timestamp DESC LIMIT 10",
-            params,
+        recent_visits = db.run(
+            select(V.c.ign, V.c.destination, V.c.authorized, V.c.timestamp).where(of_member(V))
+            .order_by(V.c.timestamp.desc()).limit(10)
         ).fetchall()
-        recent_actions = db.execute(
-            "SELECT action_type, reason, mod_id, timestamp "
-            f"FROM warnings WHERE user_id = ?{guild_clause} "
-            "ORDER BY timestamp DESC LIMIT 10",
-            params,
+        recent_actions = db.run(
+            select(W.c.action_type, W.c.reason, W.c.mod_id, W.c.timestamp).where(of_member(W))
+            .order_by(W.c.timestamp.desc()).limit(10)
         ).fetchall()
         dodo_reveals = _optional_rows(
             db,
-            "SELECT island_clean, message_url, username, nickname, created_at "
-            "FROM dodo_reveal_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 10",
-            (user_id,),
+            select(RV.c.island_clean, RV.c.message_url, RV.c.username, RV.c.nickname, RV.c.created_at)
+            .where(RV.c.user_id == user_id).order_by(RV.c.created_at.desc()).limit(10),
         )
         identity_events = _optional_rows(
             db,
-            "SELECT event_type, old_display_name, new_display_name, created_at "
-            f"FROM member_identity_events WHERE user_id = ?{guild_clause} "
-            "ORDER BY created_at DESC LIMIT 10",
-            params,
+            select(MIE.c.event_type, MIE.c.old_display_name, MIE.c.new_display_name, MIE.c.created_at)
+            .where(of_member(MIE)).order_by(MIE.c.created_at.desc()).limit(10),
         )
-        latest_authorized_visit = db.execute(
-            "SELECT MAX(timestamp) AS authorized_at "
-            f"FROM island_visits WHERE user_id = ?{guild_clause} AND authorized = 1",
-            params,
+        latest_authorized_visit = db.run(
+            select(func.max(V.c.timestamp).label("authorized_at")).where(of_member(V), V.c.authorized == 1)
         ).fetchone()
-        known_igns = db.execute(
-            "SELECT ign, COUNT(*) AS visit_count, MAX(timestamp) AS last_seen_at "
-            f"FROM island_visits WHERE user_id = ?{guild_clause} "
-            "GROUP BY ign ORDER BY visit_count DESC, last_seen_at DESC LIMIT 10",
-            params,
+        visit_count = func.count().label("visit_count")
+        last_seen = func.max(V.c.timestamp).label("last_seen_at")
+        known_igns = db.run(
+            select(V.c.ign, visit_count, last_seen).where(of_member(V)).group_by(V.c.ign)
+            .order_by(visit_count.desc(), last_seen.desc()).limit(10)
         ).fetchall()
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -3535,7 +3298,7 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
     try:
         db_rows = {
             str(r["id"] or "").lower(): _row_to_island_dict(dict(r))
-            for r in db.execute("SELECT * FROM islands").fetchall()
+            for r in db.run(select(Island.__table__)).fetchall()
         }
     except Exception:
         logger.exception("Failed to load island metadata for the dashboard")
@@ -3746,10 +3509,10 @@ def api_island_control(name):
     actor_id, actor_name = _dashboard_actor()
     db = get_db()
     try:
-        db.execute(
-            "INSERT INTO control_panel_audit (island_name, action, user_id, user_name, ok, message) VALUES (?, ?, ?, ?, ?, ?)",
-            (island, action, actor_id or "", f"{actor_name or 'Moderator'} (Web)", 1 if ok else 0, (message or "")[:500]),
-        )
+        db.run(insert(ControlPanelAudit).values(
+            island_name=island, action=action, user_id=actor_id or "",
+            user_name=f"{actor_name or 'Moderator'} (Web)", ok=1 if ok else 0, message=(message or "")[:500],
+        ))
         db.commit()
     except Exception as exc:
         logger.warning("Could not write control_panel_audit: %s", exc)
@@ -3774,13 +3537,11 @@ def api_island_control_log():
     island = Config.resolve_known_island(request.args.get("island") or "") if request.args.get("island") else None
     db = get_db()
     try:
+        CA = ControlPanelAudit.__table__
+        stmt = select(CA)
         if island:
-            rows = db.execute(
-                "SELECT * FROM control_panel_audit WHERE LOWER(island_name) = LOWER(?) ORDER BY id DESC LIMIT ?",
-                (island, limit),
-            ).fetchall()
-        else:
-            rows = db.execute("SELECT * FROM control_panel_audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            stmt = stmt.where(func.lower(CA.c.island_name) == func.lower(island))
+        rows = db.run(stmt.order_by(CA.c.id.desc()).limit(limit)).fetchall()
     except Exception as exc:
         logger.warning("Could not read control_panel_audit: %s", exc)
         rows = []
@@ -3939,7 +3700,7 @@ def api_island_get(name):
     island_id = name.lower()
     db = get_db()
     try:
-        row = db.execute("SELECT * FROM islands WHERE id = ?", (island_id,)).fetchone()
+        row = db.run(select(Island.__table__).where(Island.id == island_id)).fetchone()
     finally:
         db.close()
     if row:
@@ -3980,7 +3741,7 @@ def api_island_update(name):
     db = get_db()
     try:
     
-        row      = db.execute("SELECT * FROM islands WHERE id = ?", (island_id,)).fetchone()
+        row      = db.run(select(Island.__table__).where(Island.id == island_id)).fetchone()
         existing = _row_to_island_dict(dict(row)) if row else {}
 
         cat    = data.get("cat",    existing.get("cat",    "public"))
@@ -4036,7 +3797,7 @@ def api_island_delete(name):
     island_id = name.lower()
     db = get_db()
     try:
-        db.execute("DELETE FROM islands WHERE id = ?", (island_id,))
+        db.run(delete(Island).where(Island.id == island_id))
         db.commit()
     finally:
         db.close()
@@ -4073,16 +3834,10 @@ def api_island_upload_map(name):
 
     db = get_db()
     try:
-        db.execute(
-            "UPDATE islands SET map_url = ?, updated_at = ? WHERE id = ?",
-            (map_url, datetime.now(timezone.utc).isoformat(), island_id),
-        )
-        if db.execute("SELECT changes()").fetchone()[0] == 0:
-            db.execute(
-                "INSERT INTO islands (id, name, map_url, updated_at, type, items, theme, cat, description, seasonal, required_roles) "
-                "VALUES (?,?,?,?,'','[]','teal','public','','','[]')",
-                (island_id, island_id.upper(), map_url, datetime.now(timezone.utc).isoformat()),
-            )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if not db.run(update(Island).where(Island.id == island_id)
+                      .values(map_url=map_url, updated_at=now_iso)).rowcount:
+            db.run(insert(Island).values(_new_island_row(island_id, map_url, now_iso)))
         db.commit()
     finally:
         db.close()
@@ -4149,17 +3904,10 @@ def api_sync_maps():
                 continue
             map_url = f"{base}/{key}"
             try:
-                db.execute(
-                    "UPDATE islands SET map_url = ?, updated_at = ? WHERE id = ?",
-                    (map_url, now, island_id),
-                )
-                if db.execute("SELECT changes()").fetchone()[0] == 0:
+                if not db.run(update(Island).where(Island.id == island_id)
+                              .values(map_url=map_url, updated_at=now)).rowcount:
                     # Island row doesn't exist yet — create a minimal one
-                    db.run(insert_ignore(Island, {
-                        "id": island_id, "name": island_id.upper(), "map_url": map_url, "updated_at": now,
-                        "type": "", "items": "[]", "theme": "teal", "cat": "public",
-                        "description": "", "seasonal": "", "required_roles": "[]",
-                    }))
+                    db.run(insert_ignore(Island, _new_island_row(island_id, map_url, now)))
                 synced += 1
             except Exception as exc:
                 errors.append(f"{island_id}: {exc}")
@@ -4190,8 +3938,6 @@ def api_analytics_trend():
     Either ``days`` (7, 30 or 90, ending today) or ``from`` / ``to`` as YYYY-MM-DD
     (inclusive, at most TREND_MAX_DAYS). ``island_type`` is free / sub as in /api/analytics.
     """
-    from api.control_panel import sub_destination_filter
-
     island_type = request.args.get("island_type", "").lower()
     today = datetime.now(_GMT8).date()
     if request.args.get("from") or request.args.get("to"):
@@ -4215,20 +3961,11 @@ def api_analytics_trend():
     lo = int(datetime(start.year, start.month, start.day, tzinfo=_GMT8).timestamp())
     hi = int(datetime(end.year, end.month, end.day, tzinfo=_GMT8).timestamp()) + 86400
 
-    type_sql, type_params = "", []
-    if island_type in ("free", "sub"):
-        sub_sql, sub_params = sub_destination_filter("destination")
-        type_sql = f" AND {sub_sql}" if island_type == "sub" else f" AND NOT {sub_sql}"
-        type_params = list(sub_params)
+    of_type = _island_type_filter(island_type)
 
     db = get_db()
     try:
-        rows = db.execute(
-            "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-            f"FROM island_visits WHERE timestamp >= ? AND timestamp < ?{type_sql} "
-            "GROUP BY day ORDER BY day",
-            [lo, hi, *type_params],
-        ).fetchall()
+        rows = db.run(_visits_per_day(V.c.timestamp >= lo, V.c.timestamp < hi, *of_type)).fetchall()
     except Exception as exc:
         logger.exception("Failed to build analytics trend")
         db.close()
@@ -4236,10 +3973,9 @@ def api_analytics_trend():
     try:
         # Website visits per day (flask_api._record_site_visit: a browser that shows up after 90s+ away).
         # Its days are Philippine days, the same as GMT+8 here. Not split by island type.
-        visit_rows = db.execute(
-            "SELECT day, visits FROM site_visit_daily WHERE day >= ? AND day <= ?",
-            (start.isoformat(), end.isoformat()),
-        ).fetchall()
+        from utils.db_models import SiteVisitDaily as SV
+        visit_rows = db.run(select(SV.day, SV.visits)
+                            .where(SV.day.between(start.isoformat(), end.isoformat()))).fetchall()
     except Exception as exc:
         # The table appears with the first visit; a fresh install has none yet
         logger.debug("Site visits unavailable for the trend: %s", exc)
@@ -4277,8 +4013,6 @@ def api_analytics_active_users():
     can be shared. Flights without a user_id can't be tied to anyone and are left out.
     ``island_type`` is free / sub as in /api/analytics. Active days are GMT+8 calendar days.
     """
-    from api.control_panel import sub_destination_filter
-
     try:
         days = int(request.args.get("days", 30))
     except ValueError:
@@ -4287,36 +4021,27 @@ def api_analytics_active_users():
     island_type = request.args.get("island_type", "").lower()
 
     since = int(time.time()) - days * 86400
-    type_sql, type_params = "", []
-    if island_type in ("free", "sub"):
-        sub_sql, sub_params = sub_destination_filter("destination")
-        type_sql = f" AND {sub_sql}" if island_type == "sub" else f" AND NOT {sub_sql}"
-        type_params = list(sub_params)
-    window = f"timestamp >= ? AND user_id IS NOT NULL{type_sql}"
+    window = and_(V.c.timestamp >= since, V.c.user_id.is_not(None), *_island_type_filter(island_type))
 
     db = get_db()
     try:
-        ranked = db.execute(
-            "SELECT user_id, COUNT(*) AS visits, COUNT(DISTINCT destination) AS islands, "
-            "MAX(timestamp) AS last_ts "
-            f"FROM island_visits WHERE {window} "
-            "GROUP BY user_id ORDER BY visits DESC, last_ts DESC LIMIT ?",
-            [since, *type_params, ACTIVE_USERS_LIMIT],
+        visits = func.count().label("visits")
+        last_ts = func.max(V.c.timestamp).label("last_ts")
+        ranked = db.run(
+            select(V.c.user_id, visits, func.count(distinct(V.c.destination)).label("islands"), last_ts)
+            .where(window).group_by(V.c.user_id).order_by(visits.desc(), last_ts.desc()).limit(ACTIVE_USERS_LIMIT)
         ).fetchall()
-        totals = db.execute(
-            f"SELECT COUNT(DISTINCT user_id) AS members, COUNT(*) AS visits FROM island_visits WHERE {window}",
-            [since, *type_params],
+        totals = db.run(
+            select(func.count(distinct(V.c.user_id)).label("members"), func.count().label("visits")).where(window)
         ).fetchone()
         ids = [r["user_id"] for r in ranked]
         detail = []
         if ids:
             # Only the ranked members' flights: few enough to work out days and IGNs here,
             # without date functions that differ between SQLite and MySQL
-            marks = ",".join("?" * len(ids))
-            detail = db.execute(
-                "SELECT user_id, ign, timestamp FROM island_visits "
-                f"WHERE {window} AND user_id IN ({marks}) ORDER BY timestamp DESC",
-                [since, *type_params, *ids],
+            detail = db.run(
+                select(V.c.user_id, V.c.ign, V.c.timestamp).where(window, V.c.user_id.in_(ids))
+                .order_by(V.c.timestamp.desc())
             ).fetchall()
     except Exception as exc:
         logger.exception("Failed to rank active users")
@@ -4370,12 +4095,12 @@ def api_bundle_stats():
     db = get_db()
     try:
         stats: dict[str, dict] = {}
-        for table, key in (("pocket_bundle_views", "views"), ("pocket_bundle_orders", "orders")):
+        from utils.db_models import PocketBundleOrder, PocketBundleView
+        for model, key in ((PocketBundleView, "views"), (PocketBundleOrder, "orders")):
+            table = model.__tablename__
             try:
-                rows = db.execute(
-                    f"SELECT bundle_id, COUNT(*) AS cnt FROM {table} WHERE day >= ? GROUP BY bundle_id",
-                    (since,),
-                ).fetchall()
+                rows = db.run(select(model.bundle_id, func.count().label("cnt"))
+                              .where(model.day >= since).group_by(model.bundle_id)).fetchall()
             except Exception as exc:
                 logger.debug("[Bundles] %s unavailable: %s", table, exc)
                 rows = []
@@ -4396,129 +4121,70 @@ def api_analytics():
     to filter results to a specific island type. Sub vs free follows /api/islands
     ("SUB ONLY" = sub island), not the stored island_type.
     """
-    from api.control_panel import sub_destination_filter, unchecked_sql
+    from api.control_panel import sub_destination_clause, unchecked_clause
 
     island_type_filter = request.args.get("island_type", "").lower()
     if island_type_filter not in ("free", "sub"):
         island_type_filter = ""
 
-    def _type_filter(column: str) -> tuple[str, list]:
-        sub_sql, sub_params = sub_destination_filter(column)
-        if island_type_filter == "sub":
-            return sub_sql, list(sub_params)
-        if island_type_filter == "free":
-            return f"NOT {sub_sql}", list(sub_params)
-        return "", []
-
-    it_sql, it_params = _type_filter("destination")
-    it_clause = f" AND {it_sql}" if it_sql else ""
-    it_where = f"WHERE {it_sql}" if it_sql else ""
-    iv_sql, iv_params = _type_filter("iv.destination")
-    sub_only_sql, sub_only_params = sub_destination_filter("destination")
+    it = _island_type_filter(island_type_filter)  # on island_visits.destination
+    sub_only = sub_destination_clause()
 
     db = get_db()
     try:
+        visit_count = func.count().label("visit_count")
+        count = func.count().label("count")
         top_islands = [
-            dict(r) for r in db.execute(
-                "SELECT destination, COUNT(*) AS visit_count "
-                f"FROM island_visits {it_where} "
-                "GROUP BY destination ORDER BY visit_count DESC LIMIT 10",
-                it_params,
+            dict(r) for r in db.run(
+                select(V.c.destination, visit_count).where(*it)
+                .group_by(V.c.destination).order_by(visit_count.desc()).limit(10)
             ).fetchall()
         ]
         top_travelers = [
-            dict(r) for r in db.execute(
-                "SELECT ign, COUNT(*) AS visit_count "
-                f"FROM island_visits {it_where} "
-                "GROUP BY ign ORDER BY visit_count DESC LIMIT 10",
-                it_params,
+            dict(r) for r in db.run(
+                select(V.c.ign, visit_count).where(*it).group_by(V.c.ign).order_by(visit_count.desc()).limit(10)
             ).fetchall()
         ]
-        visits_by_day = [
-            dict(r) for r in db.execute(
-                "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-                "FROM island_visits "
-                f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause} "
-                "GROUP BY day ORDER BY day",
-                it_params,
-            ).fetchall()
-        ]
-        visits_by_day_30 = [
-            dict(r) for r in db.execute(
-                "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-                "FROM island_visits "
-                f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause} "
-                "GROUP BY day ORDER BY day",
-                it_params,
-            ).fetchall()
-        ]
+        visits_by_day = [dict(r) for r in db.run(_visits_per_day(V.c.timestamp > days_ago(7), *it)).fetchall()]
+        visits_by_day_30 = [dict(r) for r in db.run(_visits_per_day(V.c.timestamp > days_ago(30), *it)).fetchall()]
+        hour = local_hour(V.c.timestamp).label("hour")
+        dow = local_weekday(V.c.timestamp).label("dow")
         visits_by_hour = [
-            dict(r) for r in db.execute(
-                "SELECT CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, "
-                "COUNT(*) AS count "
-                f"FROM island_visits {it_where} "
-                "GROUP BY hour ORDER BY hour",
-                it_params,
-            ).fetchall()
+            dict(r) for r in db.run(select(hour, count).where(*it).group_by(hour).order_by(hour)).fetchall()
         ]
         # Weekday x hour (GMT+8) over the last 30 days, for staffing the busy windows
-        heatmap_raw = db.execute(
-            "SELECT CAST(strftime('%w', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS dow, "
-            "CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, "
-            "COUNT(*) AS count "
-            f"FROM island_visits WHERE timestamp > ?{it_clause} "
-            "GROUP BY dow, hour",
-            [int(time.time()) - HEATMAP_DAYS * 86400, *it_params],
+        heatmap_raw = db.run(
+            select(dow, hour, count).where(V.c.timestamp > int(time.time()) - HEATMAP_DAYS * 86400, *it)
+            .group_by(dow, hour)
         ).fetchall()
-        auth_raw = db.execute(
-            "SELECT CASE "
-            f"  WHEN {unchecked_sql('')} THEN 'unchecked' "
-            "  WHEN review_status = 'authorised' THEN 'authorised' "
-            "  WHEN review_status = 'dismissed' THEN 'dismissed' "
-            "  ELSE 'unauthorised' END AS bucket, COUNT(*) AS count "
-            f"FROM island_visits WHERE {sub_only_sql}{it_clause} "
-            "GROUP BY bucket",
-            [*sub_only_params, *it_params],
-        ).fetchall()
-        cat_raw = db.execute(
-            f"SELECT CASE WHEN {sub_only_sql} THEN 'member' ELSE 'public' END AS cat, COUNT(*) AS visit_count "
-            f"FROM island_visits {it_where} "
-            "GROUP BY cat",
-            [*sub_only_params, *it_params],
-        ).fetchall()
+        bucket = case(
+            (unchecked_clause(), "unchecked"),
+            (V.c.review_status == "authorised", "authorised"),
+            (V.c.review_status == "dismissed", "dismissed"),
+            else_="unauthorised",
+        ).label("bucket")
+        auth_raw = db.run(select(bucket, count).where(sub_only, *it).group_by(bucket)).fetchall()
+        cat = case((sub_only, "member"), else_="public").label("cat")
+        cat_raw = db.run(select(cat, visit_count).where(*it).group_by(cat)).fetchall()
         dow_raw = [
-            dict(r) for r in db.execute(
-                "SELECT CAST(strftime('%w', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS dow, "
-                "COUNT(*) AS count "
-                f"FROM island_visits {it_where} "
-                "GROUP BY dow ORDER BY dow",
-                it_params,
-            ).fetchall()
+            dict(r) for r in db.run(select(dow, count).where(*it).group_by(dow).order_by(dow)).fetchall()
         ]
         _VALID_COUNT_KEYS = {"warn_count", "kick_count", "ban_count", "note_count"}
         _VALID_ACTIONS    = {"WARN", "KICK", "BAN", "NOTE", "ADMIT", "DISMISS"}
+        # Warnings joined to their flight when an island type is chosen (it filters the flight)
+        warnings_of_type = W.join(V, W.c.visit_id == V.c.id) if island_type_filter else W
 
         def _top_by_action(action: str, count_key: str):
             if count_key not in _VALID_COUNT_KEYS:
                 raise ValueError(f"Invalid count_key: {count_key!r}")
             if action not in _VALID_ACTIONS:
                 raise ValueError(f"Invalid action: {action!r}")
-            if island_type_filter:
-                rows = db.execute(
-                    f"SELECT w.user_id, COUNT(*) AS {count_key} "
-                    "FROM warnings w "
-                    "JOIN island_visits iv ON w.visit_id = iv.id "
-                    f"WHERE w.user_id IS NOT NULL AND {iv_sql} AND UPPER(w.action_type) = ? "
-                    f"GROUP BY w.user_id ORDER BY {count_key} DESC LIMIT 10",
-                    (*iv_params, action),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    f"SELECT user_id, COUNT(*) AS {count_key} "
-                    "FROM warnings WHERE user_id IS NOT NULL AND UPPER(action_type) = ? "
-                    f"GROUP BY user_id ORDER BY {count_key} DESC LIMIT 10",
-                    (action,),
-                ).fetchall()
+            n = func.count().label(count_key)
+            rows = db.run(
+                select(W.c.user_id, n).select_from(warnings_of_type)
+                .where(W.c.user_id.is_not(None), func.upper(W.c.action_type) == action, *it)
+                .group_by(W.c.user_id).order_by(n.desc()).limit(10)
+            ).fetchall()
             return [dict(r) for r in rows]
 
         top_warned = _top_by_action("WARN", "warn_count")
@@ -4537,94 +4203,21 @@ def api_analytics():
             for row in collection:
                 row["user_name"] = action_name_map.get(str(row["user_id"]), str(row["user_id"]))
 
-        visits_today = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        visits_week = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        if island_type_filter:
-            warnings_week = db.execute(
-                "SELECT COUNT(*) FROM warnings w "
-                "JOIN island_visits iv ON w.visit_id = iv.id "
-                f"WHERE w.timestamp > strftime('%s','now','-7 days') AND {iv_sql}",
-                iv_params,
-            ).fetchone()[0]
-            warnings_today = db.execute(
-                "SELECT COUNT(*) FROM warnings w "
-                "JOIN island_visits iv ON w.visit_id = iv.id "
-                "WHERE w.timestamp > strftime('%s','now','+8 hours','start of day','-8 hours') "
-                f"AND {iv_sql}",
-                iv_params,
-            ).fetchone()[0]
-        else:
-            warnings_week = db.execute(
-                "SELECT COUNT(*) FROM warnings WHERE timestamp > strftime('%s','now','-7 days')"
-            ).fetchone()[0]
-            warnings_today = db.execute(
-                "SELECT COUNT(*) FROM warnings "
-                "WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours')"
-            ).fetchone()[0]
-        visits_prev_week = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-14 days') "
-            f"AND timestamp <= strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        peak_hour_row = db.execute(
-            "SELECT CAST(strftime('%H', timestamp, 'unixepoch', '+8 hours') AS INTEGER) AS hour, "
-            "COUNT(*) AS cnt "
-            f"FROM island_visits {it_where} "
-            "GROUP BY hour ORDER BY cnt DESC LIMIT 1",
-            it_params,
-        ).fetchone()
+        visits_today = _count(db, V, V.c.timestamp > manila_day_start(), *it)
+        visits_week = _count(db, V, V.c.timestamp > days_ago(7), *it)
+        warnings_week = _count(db, warnings_of_type, W.c.timestamp > days_ago(7), *it)
+        warnings_today = _count(db, warnings_of_type, W.c.timestamp > manila_day_start(), *it)
+        visits_prev_week = _count(db, V, V.c.timestamp > days_ago(14), V.c.timestamp <= days_ago(7), *it)
+        cnt = func.count().label("cnt")
+        peak_hour_row = db.run(select(hour, cnt).where(*it).group_by(hour).order_by(cnt.desc()).limit(1)).fetchone()
         peak_hour = peak_hour_row["hour"] if peak_hour_row else None
-        avg_visits_30d_row = db.execute(
-            "SELECT COUNT(*) * 1.0 / 30 AS avg FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause}",
-            it_params,
-        ).fetchone()
-        avg_visits_30d = round(avg_visits_30d_row["avg"] or 0, 1)
-        new_7d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM ("
-            "  SELECT ign, MIN(timestamp) AS first_visit "
-            f"  FROM island_visits {it_where} "
-            "  GROUP BY ign"
-            f") AS firsts WHERE first_visit > strftime('%s','now','-7 days')",
-            it_params,
-        ).fetchone()[0]
-        total_unique_7d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-7 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        new_30d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM ("
-            "  SELECT ign, MIN(timestamp) AS first_visit "
-            f"  FROM island_visits {it_where} "
-            "  GROUP BY ign"
-            f") AS firsts WHERE first_visit > strftime('%s','now','-30 days')",
-            it_params,
-        ).fetchone()[0]
-        total_unique_30d = db.execute(
-            "SELECT COUNT(DISTINCT ign) FROM island_visits "
-            f"WHERE timestamp > strftime('%s','now','-30 days'){it_clause}",
-            it_params,
-        ).fetchone()[0]
-        total_unique_travelers = db.execute(
-            f"SELECT COUNT(DISTINCT ign) FROM island_visits"
-            f"{" " + it_where if it_where else ""}",
-            it_params,
-        ).fetchone()[0]
-        total_unique_islands = db.execute(
-            f"SELECT COUNT(DISTINCT destination) FROM island_visits"
-            f"{" " + it_where if it_where else ""}",
-            it_params,
-        ).fetchone()[0]
+        avg_visits_30d = round(_count(db, V, V.c.timestamp > days_ago(30), *it) / 30, 1)
+        new_7d = _new_travelers(db, days_ago(7), it)
+        total_unique_7d = _distinct_count(db, V.c.ign, V.c.timestamp > days_ago(7), *it)
+        new_30d = _new_travelers(db, days_ago(30), it)
+        total_unique_30d = _distinct_count(db, V.c.ign, V.c.timestamp > days_ago(30), *it)
+        total_unique_travelers = _distinct_count(db, V.c.ign, *it)
+        total_unique_islands = _distinct_count(db, V.c.destination, *it)
     except Exception as exc:
         logger.exception("Failed to build dashboard analytics payload")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -4715,49 +4308,35 @@ def api_website_logins():
     date_from = (request.args.get("from") or "").strip()
     date_to = (request.args.get("to") or "").strip()
 
+    LE = WebsiteLoginEvent.__table__
     conditions = []
-    params = []
 
     if search:
-        like = f"%{search}%"
-        conditions.append(
-            "(user_id LIKE ? OR username LIKE ? OR account_name LIKE ? OR ip_address LIKE ?)"
-        )
-        params.extend([like, like, like, like])
+        conditions.append(or_(*(col.contains(search, autoescape=True)
+                                for col in (LE.c.user_id, LE.c.username, LE.c.account_name, LE.c.ip_address))))
 
     if access == "mod":
-        conditions.append("is_mod = 1")
+        conditions.append(LE.c.is_mod == 1)
     elif access == "admin":
-        conditions.append("is_admin = 1")
+        conditions.append(LE.c.is_admin == 1)
     elif access == "regular":
-        conditions.append("is_mod = 0 AND is_admin = 0")
+        conditions.append(and_(LE.c.is_mod == 0, LE.c.is_admin == 0))
 
     if date_from:
-        conditions.append("created_at >= ?")
-        params.append(date_from)
+        conditions.append(LE.c.created_at >= date_from)
     if date_to:
-        conditions.append("created_at <= ?")
-        params.append(f"{date_to}T23:59:59Z" if len(date_to) == 10 else date_to)
+        conditions.append(LE.c.created_at <= (f"{date_to}T23:59:59Z" if len(date_to) == 10 else date_to))
 
-    where_sql = _where_clause(conditions)
     offset = (page - 1) * per_page
 
     db = get_db()
     try:
-        total = db.execute(
-            f"SELECT COUNT(*) AS count FROM website_login_events {where_sql}",
-            params,
-        ).fetchone()["count"]
-        rows = db.execute(
-            "SELECT * FROM website_login_events "
-            f"{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
-            params + [per_page, offset],
-        ).fetchall()
-        summary = db.execute(
-            "SELECT COUNT(*) AS total, "
-            "SUM(CASE WHEN is_mod = 1 THEN 1 ELSE 0 END) AS mod_count, "
-            "SUM(CASE WHEN is_admin = 1 THEN 1 ELSE 0 END) AS admin_count "
-            "FROM website_login_events"
+        total = _count(db, LE, *conditions)
+        rows = db.run(select(LE).where(*conditions).order_by(LE.c.id.desc()).limit(per_page).offset(offset)).fetchall()
+        summary = db.run(
+            select(func.count().label("total"),
+                   func.sum(case((LE.c.is_mod == 1, 1), else_=0)).label("mod_count"),
+                   func.sum(case((LE.c.is_admin == 1, 1), else_=0)).label("admin_count"))
         ).fetchone()
     except Exception as exc:
         logger.exception("Failed to load website login events")
@@ -4834,28 +4413,19 @@ def api_logs():
     db = get_db()
     try:
         island_names = [
-            r[0] for r in db.execute("SELECT name FROM islands ORDER BY name").fetchall()
+            r[0] for r in db.run(select(Island.name).order_by(Island.name)).fetchall()
         ]
         if log_type == "warnings":
-            conditions, params = [], []
+            conditions = []
             if ign_filter:
-                conditions.append("LOWER(iv.ign) LIKE LOWER(?)")
-                params.append(f"%{ign_filter}%")
+                conditions.append(func.lower(V.c.ign).contains(ign_filter.lower(), autoescape=True))
             if action_type_filter:
-                conditions.append("UPPER(w.action_type) = ?")
-                params.append(action_type_filter)
-            where = _where_clause(conditions)
-            total = db.execute(
-                f"SELECT COUNT(*) FROM warnings w "
-                f"LEFT JOIN island_visits iv ON w.visit_id = iv.id {where}",
-                params,
-            ).fetchone()[0]
-            rows = db.execute(
-                f"SELECT w.*, iv.ign, iv.destination "
-                f"FROM warnings w "
-                f"LEFT JOIN island_visits iv ON w.visit_id = iv.id "
-                f"{where} ORDER BY w.timestamp DESC LIMIT ? OFFSET ?",
-                params + [per_page, (page - 1) * per_page],
+                conditions.append(func.upper(W.c.action_type) == action_type_filter)
+            joined = W.outerjoin(V, W.c.visit_id == V.c.id)
+            total = db.run(select(func.count()).select_from(joined).where(*conditions)).fetchone()[0]
+            rows = db.run(
+                select(W, V.c.ign, V.c.destination).select_from(joined).where(*conditions)
+                .order_by(W.c.timestamp.desc()).limit(per_page).offset((page - 1) * per_page)
             ).fetchall()
             name_map = _resolve_discord_usernames(
                 [r["user_id"] for r in rows if r["user_id"]]
@@ -4876,49 +4446,28 @@ def api_logs():
                 for r in rows
             ]
         else:
-            conditions, params = [], []
+            conditions = []
             use_island_join = bool(category_filter in ("public", "member"))
 
             if island_filter:
-                col = "iv.destination" if use_island_join else "destination"
-                conditions.append(f"LOWER({col}) = LOWER(?)")
-                params.append(island_filter)
+                conditions.append(func.lower(V.c.destination) == island_filter.lower())
             if ign_filter:
-                col = "iv.ign" if use_island_join else "ign"
-                conditions.append(f"LOWER({col}) LIKE LOWER(?)")
-                params.append(f"%{ign_filter}%")
+                conditions.append(func.lower(V.c.ign).contains(ign_filter.lower(), autoescape=True))
             if authorized_filter in ("0", "1"):
-                col = "iv.authorized" if use_island_join else "authorized"
-                conditions.append(f"{col} = ?")
-                params.append(int(authorized_filter))
-            if use_island_join:
-                conditions.append("isl.cat = ?")
-                params.append(category_filter)
+                conditions.append(V.c.authorized == int(authorized_filter))
 
+            source = V
             if use_island_join:
-                join_sql   = ("FROM island_visits iv "
-                              "JOIN islands isl ON LOWER(iv.destination) = isl.id")
-                order_sql  = f"iv.{sort_by} {sort_order.upper()}"
-                where      = _where_clause(conditions)
-                total      = db.execute(
-                    f"SELECT COUNT(*) {join_sql} {where}", params
-                ).fetchone()[0]
-                rows = db.execute(
-                    f"SELECT iv.* {join_sql} {where} "
-                    f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    params + [per_page, (page - 1) * per_page],
-                ).fetchall()
-            else:
-                where      = _where_clause(conditions)
-                order_sql  = f"{sort_by} {sort_order.upper()}"
-                total      = db.execute(
-                    f"SELECT COUNT(*) FROM island_visits {where}", params
-                ).fetchone()[0]
-                rows = db.execute(
-                    f"SELECT * FROM island_visits {where} "
-                    f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    params + [per_page, (page - 1) * per_page],
-                ).fetchall()
+                I = Island.__table__
+                source = V.join(I, func.lower(V.c.destination) == I.c.id)
+                conditions.append(I.c.cat == category_filter)
+            order_col = V.c[sort_by]  # sort_by is one of _ALLOWED_SORT_COLS
+            total = db.run(select(func.count()).select_from(source).where(*conditions)).fetchone()[0]
+            rows = db.run(
+                select(V).select_from(source).where(*conditions)
+                .order_by(order_col.asc() if sort_order == "asc" else order_col.desc())
+                .limit(per_page).offset((page - 1) * per_page)
+            ).fetchall()
 
             entries = [
                 {
@@ -4957,40 +4506,23 @@ def api_overview():
     """Return the data powering the Overview dashboard page as JSON."""
     db = get_db()
     try:
-        total_visits   = db.execute("SELECT COUNT(*) FROM island_visits").fetchone()[0]
-        total_warnings = db.execute("SELECT COUNT(*) FROM warnings").fetchone()[0]
-        visits_today   = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','+8 hours','start of day','-8 hours')"
-        ).fetchone()[0]
-        visits_week = db.execute(
-            "SELECT COUNT(*) FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','-7 days')"
-        ).fetchone()[0]
-        warnings_week = db.execute(
-            "SELECT COUNT(*) FROM warnings "
-            "WHERE timestamp > strftime('%s','now','-7 days')"
-        ).fetchone()[0]
-        recent_raw = db.execute(
-            "SELECT ign, destination, authorized, timestamp, user_id "
-            "FROM island_visits ORDER BY timestamp DESC LIMIT 10"
+        total_visits   = _count(db, V)
+        total_warnings = _count(db, W)
+        visits_today   = _count(db, V, V.c.timestamp > manila_day_start())
+        visits_week    = _count(db, V, V.c.timestamp > days_ago(7))
+        warnings_week  = _count(db, W, W.c.timestamp > days_ago(7))
+        recent_raw = db.run(
+            select(V.c.ign, V.c.destination, V.c.authorized, V.c.timestamp, V.c.user_id)
+            .order_by(V.c.timestamp.desc()).limit(10)
         ).fetchall()
-        top_islands_raw = db.execute(
-            "SELECT destination, COUNT(*) AS visit_count "
-            "FROM island_visits GROUP BY destination "
-            "ORDER BY visit_count DESC LIMIT 5"
+        visit_count = func.count().label("visit_count")
+        top_islands_raw = db.run(
+            select(V.c.destination, visit_count).group_by(V.c.destination).order_by(visit_count.desc()).limit(5)
         ).fetchall()
-        top_travelers_raw = db.execute(
-            "SELECT ign, COUNT(*) AS visit_count "
-            "FROM island_visits GROUP BY ign "
-            "ORDER BY visit_count DESC LIMIT 5"
+        top_travelers_raw = db.run(
+            select(V.c.ign, visit_count).group_by(V.c.ign).order_by(visit_count.desc()).limit(5)
         ).fetchall()
-        trend_raw = db.execute(
-            "SELECT DATE(timestamp, 'unixepoch', '+8 hours') AS day, COUNT(*) AS count "
-            "FROM island_visits "
-            "WHERE timestamp > strftime('%s','now','-7 days') "
-            "GROUP BY day ORDER BY day"
-        ).fetchall()
+        trend_raw = db.run(_visits_per_day(V.c.timestamp > days_ago(7))).fetchall()
     except Exception:
         total_visits = total_warnings = visits_today = visits_week = warnings_week = 0
         recent_raw = []
@@ -5029,7 +4561,7 @@ def api_overview():
 
     db2 = get_db()
     try:
-        rows2       = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
+        rows2       = db2.run(select(Island.__table__).order_by(Island.name)).fetchall()
         db_islands2 = _apply_live_status([_row_to_island_dict(dict(r)) for r in rows2])
     except Exception:
         db_islands2 = []

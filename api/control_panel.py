@@ -24,13 +24,13 @@ from thefuzz import fuzz
 
 from utils.auth_tokens import get_auth_user
 from utils.config import Config
-from sqlalchemy import String, and_, case, cast, delete, false, func, insert, literal, or_, select, update
+from sqlalchemy import String, and_, cast, delete, false, func, insert, literal, or_, select, update
 
 from utils.database import connect_db
 from utils.db_core import upsert
 from utils.db_models import (
-    ControlPanelAudit, ControlPanelDiscordSync, ControlPanelIdempotency, DashboardAuditEvent, DodoRevealMessage,
-    IslandVisit, UnifiedAccount, UserModerationStatus, UserProviderLink, UserSavedCharacter, Warning,
+    ControlPanelDiscordSync, ControlPanelIdempotency, DashboardAuditEvent, DodoRevealMessage,
+    IslandVisit, UserModerationStatus, UserProviderLink, UserSavedCharacter, Warning,
 )
 
 V = IslandVisit.__table__
@@ -377,20 +377,8 @@ LOGGER_FLAG_VERDICTS = tuple(v for v, kind in LOGGER_VERDICT_KIND.items() if kin
 
 # Telemetry rows the flight logger never took over. New ones are 'unchecked'; older
 # ones were written as 'authorised' with no member, guild, verdict or moderator.
-def unchecked_sql(alias: str = "v.") -> str:
-    """SQL condition for unchecked visits; pass alias="" for queries without a table alias."""
-    a = alias
-    return (
-        f"({a}review_status = 'unchecked' OR ({a}logger_verdict IS NULL AND {a}user_id IS NULL "
-        f"AND {a}guild_id IS NULL AND {a}handled_by IS NULL))"
-    )
-
-
-UNCHECKED_SQL = unchecked_sql()
-
-
 def unchecked_clause(visits=None):
-    """unchecked_sql() in Core, for island_visits (or an alias of it)."""
+    """Unchecked island_visits rows (or rows of an alias of it)."""
     v = visits if visits is not None else V
     return or_(v.c.review_status == "unchecked",
                and_(v.c.logger_verdict.is_(None), v.c.user_id.is_(None), v.c.guild_id.is_(None),
@@ -448,16 +436,8 @@ def get_sub_island_names() -> set[str]:
     return {clean_text(name).lower() for name in (getattr(Config, "SUB_ISLANDS", []) or [])}
 
 
-def sub_destination_filter(column: str = "v.destination") -> tuple[str, list[str]]:
-    """SQL clause + params restricting a query to flights whose destination is a sub island."""
-    names = sorted(get_sub_island_names())
-    if not names:
-        return "1=0", []
-    return f"LOWER({column}) IN ({','.join('?' for _ in names)})", names
-
-
 def sub_destination_clause(column=None):
-    """sub_destination_filter() in Core: the destination column is one of the sub islands."""
+    """The destination column (island_visits.destination by default) is one of the sub islands."""
     names = sorted(get_sub_island_names())
     column = column if column is not None else V.c.destination
     return func.lower(column).in_(names) if names else false()
