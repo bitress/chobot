@@ -661,12 +661,13 @@ def build_live_players_payload(
     recent_arrivals: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         with connect_db() as conn:
-            rows = conn.execute("""
-                SELECT player, origin_island, island_name, timestamp
-                FROM island_events_log
-                WHERE event_type = 'arrival' AND player IS NOT NULL
-                ORDER BY timestamp DESC LIMIT 200
-            """).fetchall()
+            from sqlalchemy import String, select, type_coerce
+            from utils.db_models import IslandEventLog as E
+            rows = conn.run(
+                select(E.player, E.origin_island, E.island_name, type_coerce(E.timestamp, String()).label("timestamp"))
+                .where(E.event_type == "arrival", E.player.is_not(None))
+                .order_by(E.timestamp.desc()).limit(200)
+            ).fetchall()
             for r in rows:
                 p_name = str(r["player"]).strip().lower()
                 isl = str(r["island_name"]).strip().lower()

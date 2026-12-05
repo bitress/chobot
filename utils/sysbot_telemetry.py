@@ -22,10 +22,10 @@ from typing import Any, Dict, List, Optional
 
 from utils.config import Config
 from utils.database import connect_db
-from sqlalchemy import String, literal
+from sqlalchemy import String, func, insert, literal, select, type_coerce
 
 from utils.db_core import insert_ignore
-from utils.db_models import IslandEventLog
+from utils.db_models import IslandEventLog, IslandVisit
 from utils.sysbot_api import get_island_sysbot_client
 
 logger = logging.getLogger("SysBotTelemetry")
@@ -147,7 +147,8 @@ def ensure_telemetry_schema() -> None:
     with connect_db() as conn:
         # Seed _LAST_EVENT_IDS from existing records to prevent duplicate event ingestion on restart
         try:
-            cur = conn.execute("SELECT island_name, MAX(event_id) as max_id FROM island_events_log GROUP BY island_name")
+            E = IslandEventLog
+            cur = conn.run(select(E.island_name, func.max(E.event_id).label("max_id")).group_by(E.island_name))
             for row in cur.fetchall():
                 isl = (row["island_name"] or "").strip().lower()
                 m_id = row["max_id"]
@@ -600,19 +601,21 @@ def poll_single_island(island_name: str) -> Dict[str, Any]:
 
                 if visits_to_insert:
                     # Skip sub arrivals the flight logger already recorded (it can win the race)
+                    V = IslandVisit
                     visits_to_insert = [
                         v for v in visits_to_insert
-                        if v[7] != "sub" or not conn.execute(
-                            "SELECT 1 FROM island_visits WHERE LOWER(ign) = LOWER(?) AND LOWER(destination) = LOWER(?) "
-                            "AND timestamp BETWEEN ? AND ? LIMIT 1",
-                            (v[0], v[2], v[6] - 180, v[6] + 180),
+                        if v[7] != "sub" or not conn.run(
+                            select(literal(1))
+                            .where(func.lower(V.ign) == func.lower(v[0]),
+                                   func.lower(V.destination) == func.lower(v[2]),
+                                   V.timestamp.between(v[6] - 180, v[6] + 180))
+                            .limit(1)
                         ).fetchone()
                     ]
-                    conn.executemany("""
-                        INSERT INTO island_visits
-                        (ign, origin_island, destination, user_id, guild_id, authorized, timestamp, island_type, has_island_access, review_status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, visits_to_insert)
+                    if visits_to_insert:
+                        cols = ("ign", "origin_island", "destination", "user_id", "guild_id", "authorized",
+                                "timestamp", "island_type", "has_island_access", "review_status")
+                        conn.run(insert(V), [dict(zip(cols, v)) for v in visits_to_insert])
         except Exception as exc:
             logger.debug(f"[SysBotTelemetry] Ingest error for {clean_name}: {exc}")
 
@@ -705,21 +708,16 @@ def get_flight_history(
 ) -> List[Dict[str, Any]]:
     """Retrieve historical visitor arrivals from SQLite island_visits."""
     ensure_telemetry_schema()
-    query = "SELECT id, ign, origin_island, destination, authorized, timestamp, island_type FROM island_visits WHERE 1=1"
-    params: List[Any] = []
-
+    V = IslandVisit
+    query = select(V.id, V.ign, V.origin_island, V.destination, V.authorized, V.timestamp, V.island_type)
     if island_name:
-        query += " AND UPPER(destination) = ?"
-        params.append(island_name.strip().upper())
+        query = query.where(func.upper(V.destination) == island_name.strip().upper())
     if ign:
-        query += " AND ign LIKE ?"
-        params.append(f"%{ign.strip()}%")
-
-    query += " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
-    params.extend([min(limit, 200), max(0, offset)])
+        query = query.where(V.ign.contains(ign.strip(), autoescape=True))
+    query = query.order_by(V.timestamp.desc()).limit(min(limit, 200)).offset(max(0, offset))
 
     with connect_db() as conn:
-        rows = conn.execute(query, tuple(params)).fetchall()
+        rows = conn.run(query).fetchall()
         return [
             {
                 "id": r["id"],
@@ -741,21 +739,18 @@ def get_recent_island_events(
 ) -> List[Dict[str, Any]]:
     """Retrieve recent activity events from island_events_log."""
     ensure_telemetry_schema()
-    query = "SELECT id, event_id, island_name, event_type, message, player, origin_island, timestamp FROM island_events_log WHERE 1=1"
-    params: List[Any] = []
-
+    E = IslandEventLog
+    # Text as stored (SysBot's ISO strings), not parsed by the DateTime type
+    query = select(E.id, E.event_id, E.island_name, E.event_type, E.message, E.player, E.origin_island,
+                   type_coerce(E.timestamp, String()).label("timestamp"))
     if island_name:
-        query += " AND UPPER(island_name) = ?"
-        params.append(island_name.strip().upper())
+        query = query.where(func.upper(E.island_name) == island_name.strip().upper())
     if event_type:
-        query += " AND event_type = ?"
-        params.append(event_type.strip().lower())
-
-    query += " ORDER BY timestamp DESC LIMIT ?"
-    params.append(min(limit, 200))
+        query = query.where(E.event_type == event_type.strip().lower())
+    query = query.order_by(E.timestamp.desc()).limit(min(limit, 200))
 
     with connect_db() as conn:
-        rows = conn.execute(query, tuple(params)).fetchall()
+        rows = conn.run(query).fetchall()
         return [
             {
                 "id": r["id"],

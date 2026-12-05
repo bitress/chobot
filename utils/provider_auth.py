@@ -25,6 +25,8 @@ from typing import Any, Optional
 import requests
 
 from utils.config import Config
+from sqlalchemy import delete, select
+
 from utils.database import connect_db
 from utils.db_core import upsert
 from utils.db_models import ProviderToken
@@ -464,10 +466,8 @@ def load_refresh_token(provider: str, provider_user_id: str) -> Optional[str]:
     if not f:
         return None
     with connect_db() as conn:
-        row = conn.execute(
-            "SELECT token_enc FROM provider_tokens WHERE provider = ? AND provider_user_id = ?",
-            (provider, str(provider_user_id)),
-        ).fetchone()
+        row = conn.run(select(ProviderToken.token_enc).where(
+            ProviderToken.provider == provider, ProviderToken.provider_user_id == str(provider_user_id))).fetchone()
     if not row:
         return None
     try:
@@ -480,10 +480,8 @@ def load_refresh_token(provider: str, provider_user_id: str) -> Optional[str]:
 def delete_refresh_token(provider: str, provider_user_id: str) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                "DELETE FROM provider_tokens WHERE provider = ? AND provider_user_id = ?",
-                (provider, str(provider_user_id)),
-            )
+            conn.run(delete(ProviderToken).where(
+                ProviderToken.provider == provider, ProviderToken.provider_user_id == str(provider_user_id)))
             conn.commit()
     except Exception as exc:
         logger.warning("Could not delete %s token for %s: %s", provider, provider_user_id, exc)

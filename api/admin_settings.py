@@ -22,7 +22,10 @@ from flask import Blueprint, jsonify, request
 
 from api.control_panel import _get_current_user
 from utils.dashboard_access import can_manage_settings
+from sqlalchemy import insert
+
 from utils.database import connect_db
+from utils.db_models import DashboardAuditEvent
 from utils.ops_status import AD_PROVIDERS
 from utils import settings_store
 
@@ -140,11 +143,10 @@ def _audit(conn, action: str, key: str, details: dict) -> None:
     actor_id = str(user.get("user_id") or "system")
     actor_name = str(user.get("username") or actor_id)
     try:
-        conn.execute(
-            "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (actor_id, actor_name, action, f"setting:{key}", json.dumps(details, default=str), int(time.time())),
-        )
+        conn.run(insert(DashboardAuditEvent).values(
+            actor_user_id=actor_id, actor_name=actor_name, action=action, target=f"setting:{key}",
+            details=json.dumps(details, default=str), created_at=int(time.time()),
+        ))
     except Exception as exc:
         logger.warning("[Settings] Audit row for %s on %s not written: %s", action, key, exc)
 

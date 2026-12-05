@@ -154,13 +154,13 @@ def load_saved_characters(discord_id: int | str) -> list[tuple[str, str]]:
     except Exception:
         cand_ids = [uid]
     try:
+        from sqlalchemy import func, select
         from utils.database import connect_db
+        from utils.db_models import UserSavedCharacter as C
         with connect_db() as conn:
-            ph = ",".join("?" for _ in cand_ids)
-            rows = conn.execute(
-                f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({ph}) AND TRIM(ign) != '' "
-                "ORDER BY is_default DESC, updated_at DESC LIMIT 50",
-                cand_ids,
+            rows = conn.run(
+                select(C.ign, C.island_name).where(C.user_id.in_(cand_ids), func.trim(C.ign) != "")
+                .order_by(C.is_default.desc(), C.updated_at.desc()).limit(50)
             ).fetchall()
     except Exception as exc:
         logger.warning(f"[NICK] Could not load saved characters for {uid}: {exc}")

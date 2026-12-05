@@ -11,7 +11,10 @@ import re
 import time
 import urllib.parse
 from utils.config import Config
+from sqlalchemy import literal, or_, select
+
 from utils.database import connect_db
+from utils.db_models import Island, IslandDropbotPanel, UserModerationStatus, UserProviderLink, UserSavedCharacter
 
 from .constants import ACCESS_CACHE_TTL, ENFORCE_BLOCKLIST, ORDER_RULES_ROLE_ID, REQUIRE_REGISTERED_CHARACTER, SUB_RULES_MSG, SUB_RULES_ROLE_ID, WEBSITE_BASE
 from .state import _ACCESS_CACHE
@@ -79,12 +82,12 @@ def _infer_island_from_channel(channel) -> str | None:
     channel_id = str(channel.id)
 
     for query in (
-        "SELECT island_name AS n FROM island_dropbot_panels WHERE channel_id = ?",
-        "SELECT name AS n FROM islands WHERE channel_id = ?",
+        select(IslandDropbotPanel.island_name.label("n")).where(IslandDropbotPanel.channel_id == channel_id),
+        select(Island.name.label("n")).where(Island.channel_id == channel_id),
     ):
         try:
             with connect_db() as conn:
-                row = conn.execute(query, (channel_id,)).fetchone()
+                row = conn.run(query).fetchone()
             if row:
                 canonical = _canonical_island(row["n"])
                 if canonical:
@@ -144,14 +147,10 @@ def _has_registered_character(discord_user_id: int) -> bool:
     """Check if Discord user has a registered character linked via unified account."""
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                """
-                SELECT 1 FROM user_saved_characters sc
-                JOIN user_provider_links pl ON pl.unified_user_id = sc.user_id
-                WHERE pl.provider = 'discord' AND pl.provider_user_id = ?
-                LIMIT 1
-                """,
-                (str(discord_user_id),),
+            C, L = UserSavedCharacter, UserProviderLink
+            row = conn.run(
+                select(literal(1)).select_from(C).join(L, L.unified_user_id == C.user_id)
+                .where(L.provider == "discord", L.provider_user_id == str(discord_user_id)).limit(1)
             ).fetchone()
             return bool(row)
     except Exception:
@@ -167,10 +166,11 @@ def _check_access(discord_user_id: int) -> str | None:
             # Only an *active* ban blocks (pardons and undos deactivate it). Discord-button
             # bans are synced into user_moderation_status by the flight logger.
             with connect_db() as conn:
-                row = conn.execute(
-                    "SELECT 1 FROM user_moderation_status WHERE (discord_id = ? OR user_id = ?) "
-                    "AND action_type = 'BAN' AND is_active = 1 LIMIT 1",
-                    (uid, uid),
+                M = UserModerationStatus
+                row = conn.run(
+                    select(literal(1))
+                    .where(or_(M.discord_id == uid, M.user_id == uid), M.action_type == "BAN", M.is_active == 1)
+                    .limit(1)
                 ).fetchone()
             if row:
                 return (

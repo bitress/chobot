@@ -992,10 +992,12 @@ def get_pocket_bundles(max_slots: int = 9, connect_db_func=None) -> list[tuple[s
             # Exclude the website's order-only packs (ids "catalogue-..." / "pack-...") in SQL, not after
             # fetching: there are enough of them (100+) to fill the LIMIT and hide every community drop
             # bundle otherwise. See the id-prefix note below.
-            rows = conn.execute(
-                "SELECT * FROM pocket_bundles "
-                "WHERE id NOT LIKE 'catalogue-%' AND id NOT LIKE 'pack-%' "
-                "ORDER BY is_official DESC, created_at DESC LIMIT 100"
+            from sqlalchemy import select
+            from utils.db_models import PocketBundle as P
+            rows = conn.run(
+                select(P.__table__)
+                .where(~P.id.startswith("catalogue-", autoescape=True), ~P.id.startswith("pack-", autoescape=True))
+                .order_by(P.is_official.desc(), P.created_at.desc()).limit(100)
             ).fetchall()
     except Exception as exc:
         logger.warning("[DataManager] Could not fetch pocket bundles: %s", exc)

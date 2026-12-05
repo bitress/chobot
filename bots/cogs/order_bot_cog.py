@@ -82,7 +82,13 @@ from utils import catalog_filters as cf
 from utils.acnh_catalog import ACNHCatalog, CatalogItem
 from utils.catalog_filters import CatalogFilters
 from utils.config import Config
+from sqlalchemy import delete, select, update
+
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import (
+    OrderBotCart, OrderBotDiscordOrder, OrderBotLoadout, OrderBotNotify, OrderBotPanel, OrderBotQueue,
+)
 from utils.nickname_format import is_valid_acnh_nickname
 from utils.sysbot_api import SysBotClient, get_island_sysbot_client, parse_order_input
 
@@ -103,6 +109,8 @@ from .dropbot.state import _cooldown_left, _pop_cooldown, _spawn
 from .dropbot.status import _err_embed, _lookup_saved_character
 from .dropbot.ui_base import _OwnedView, _adopt, _reply
 from .dropbot.views_filters import CatalogFilterView
+
+D = OrderBotDiscordOrder.__table__
 
 logger = logging.getLogger("OrderBotCog")
 
@@ -555,19 +563,20 @@ def readable_command(command: str, limit: int = 90) -> str:
 
 # ─── Database helpers (synchronous; call through asyncio.to_thread) ───────────
 
-def _db_run(sql: str, params: tuple = ()) -> None:
+def _db_run(*statements) -> None:
+    """Run Core statements in one transaction; a failure is logged, not raised."""
     try:
         with connect_db() as conn:
-            conn.execute(sql, params)
-            conn.commit()
+            for stmt in statements:
+                conn.run(stmt)
     except Exception as exc:
         logger.warning("[OrderBot] DB write failed: %s", exc)
 
 
-def _db_rows(sql: str, params: tuple = ()) -> list[Any]:
+def _db_rows(stmt) -> list[Any]:
     try:
         with connect_db() as conn:
-            return list(conn.execute(sql, params).fetchall())
+            return list(conn.run(stmt).fetchall())
     except Exception as exc:
         logger.warning("[OrderBot] DB read failed: %s", exc)
         return []
@@ -575,68 +584,57 @@ def _db_rows(sql: str, params: tuple = ()) -> list[Any]:
 
 def _load_panels() -> list[tuple[int, int]]:
     out: list[tuple[int, int]] = []
-    for row in _db_rows("SELECT channel_id, message_id FROM order_bot_panels"):
+    for row in _db_rows(select(OrderBotPanel.channel_id, OrderBotPanel.message_id)):
         with contextlib.suppress(TypeError, ValueError):
             out.append((int(row["channel_id"]), int(row["message_id"])))
     return out
 
 
 def _save_panel(channel_id: int, message_id: int) -> None:
-    _db_run("DELETE FROM order_bot_panels WHERE channel_id = ?", (str(channel_id),))
-    _db_run(
-        "INSERT INTO order_bot_panels (channel_id, message_id, updated_at) VALUES (?, ?, ?)",
-        (str(channel_id), str(message_id), int(time.time())),
-    )
+    _db_run(upsert(OrderBotPanel, {"channel_id": str(channel_id), "message_id": str(message_id),
+                                   "updated_at": int(time.time())}, key=["channel_id"]))
 
 
 def _delete_panel(channel_id: int) -> None:
-    _db_run("DELETE FROM order_bot_panels WHERE channel_id = ?", (str(channel_id),))
+    _db_run(delete(OrderBotPanel).where(OrderBotPanel.channel_id == str(channel_id)))
 
 
 def _load_cart(user_id: int) -> OrderCart:
-    rows = _db_rows("SELECT payload FROM order_bot_carts WHERE user_id = ?", (str(user_id),))
+    rows = _db_rows(select(OrderBotCart.payload).where(OrderBotCart.user_id == str(user_id)))
     return OrderCart.from_json(rows[0]["payload"]) if rows else OrderCart()
 
 
 def _save_cart(user_id: int, cart: OrderCart) -> None:
-    _db_run("DELETE FROM order_bot_carts WHERE user_id = ?", (str(user_id),))
-    if not cart.is_empty:
-        _db_run(
-            "INSERT INTO order_bot_carts (user_id, payload, updated_at) VALUES (?, ?, ?)",
-            (str(user_id), cart.to_json(), int(time.time())),
-        )
+    if cart.is_empty:
+        _db_run(delete(OrderBotCart).where(OrderBotCart.user_id == str(user_id)))
+    else:
+        _db_run(upsert(OrderBotCart, {"user_id": str(user_id), "payload": cart.to_json(),
+                                      "updated_at": int(time.time())}, key=["user_id"]))
 
 
 def _load_loadouts(user_id: int) -> list[tuple[str, OrderCart]]:
-    rows = _db_rows(
-        "SELECT name, payload FROM order_bot_loadouts WHERE user_id = ? ORDER BY updated_at DESC",
-        (str(user_id),),
-    )
+    L = OrderBotLoadout
+    rows = _db_rows(select(L.name, L.payload).where(L.user_id == str(user_id)).order_by(L.updated_at.desc()))
     return [(row["name"], OrderCart.from_json(row["payload"])) for row in rows]
 
 
 def _save_loadout(user_id: int, name: str, cart: OrderCart) -> None:
-    _db_run("DELETE FROM order_bot_loadouts WHERE user_id = ? AND name = ?", (str(user_id), name))
-    _db_run(
-        "INSERT INTO order_bot_loadouts (user_id, name, payload, updated_at) VALUES (?, ?, ?, ?)",
-        (str(user_id), name, cart.to_json(), int(time.time())),
-    )
+    _db_run(upsert(OrderBotLoadout, {"user_id": str(user_id), "name": name, "payload": cart.to_json(),
+                                     "updated_at": int(time.time())}, key=["user_id", "name"]))
 
 
 def _delete_loadout(user_id: int, name: str) -> None:
-    _db_run("DELETE FROM order_bot_loadouts WHERE user_id = ? AND name = ?", (str(user_id), name))
+    _db_run(delete(OrderBotLoadout).where(OrderBotLoadout.user_id == str(user_id), OrderBotLoadout.name == name))
 
 
 def _active_order_row(user_id: int) -> dict | None:
     """The member's newest order the DB still believes is in progress."""
-    placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+    Q = OrderBotQueue
     rows = _db_rows(
-        f"""
-        SELECT id, command, status FROM order_bot_queue
-        WHERE user_id = ? AND status IN ({placeholders}) AND created_at > ?
-        ORDER BY created_at DESC LIMIT 1
-        """,
-        (str(user_id), *ACTIVE_STATUSES, int(time.time()) - ACTIVE_ORDER_WINDOW),
+        select(Q.id, Q.command, Q.status)
+        .where(Q.user_id == str(user_id), Q.status.in_(ACTIVE_STATUSES),
+               Q.created_at > int(time.time()) - ACTIVE_ORDER_WINDOW)
+        .order_by(Q.created_at.desc()).limit(1)
     )
     if not rows:
         return None
@@ -644,11 +642,8 @@ def _active_order_row(user_id: int) -> dict | None:
 
 
 def _record_discord_order(order_id: str, user_id: int, summary: str, cart_json: str = "") -> None:
-    _db_run("DELETE FROM order_bot_discord_orders WHERE order_id = ?", (order_id,))
-    _db_run(
-        "INSERT INTO order_bot_discord_orders (order_id, user_id, summary, dm_sent, created_at, cart) VALUES (?, ?, ?, 0, ?, ?)",
-        (order_id, str(user_id), summary, int(time.time()), cart_json),
-    )
+    _db_run(upsert(D, {"order_id": order_id, "user_id": str(user_id), "summary": summary, "dm_sent": 0,
+                       "next_sent": 0, "created_at": int(time.time()), "cart": cart_json}, key=["order_id"]))
 
 
 def _cart_from_command(command: str) -> OrderCart:
@@ -666,12 +661,12 @@ def _cart_from_command(command: str) -> OrderCart:
 
 def _order_cart(order_id: str) -> OrderCart:
     """The pocket of a past order: the saved pocket for Discord orders, else parsed from its command."""
-    rows = _db_rows("SELECT cart FROM order_bot_discord_orders WHERE order_id = ?", (order_id,))
+    rows = _db_rows(select(D.c.cart).where(D.c.order_id == order_id))
     if rows and rows[0]["cart"]:
         cart = OrderCart.from_json(rows[0]["cart"])
         if not cart.is_empty:
             return cart
-    rows = _db_rows("SELECT command FROM order_bot_queue WHERE id = ?", (order_id,))
+    rows = _db_rows(select(OrderBotQueue.command).where(OrderBotQueue.id == order_id))
     return _cart_from_command(rows[0]["command"] or "") if rows else OrderCart()
 
 
@@ -680,8 +675,7 @@ def history_labels(orders: list[dict]) -> dict[str, str]:
     ids = [str(o.get("id")) for o in orders if o.get("id")]
     summaries: dict[str, str] = {}
     if ids:
-        placeholders = ",".join("?" for _ in ids)
-        for row in _db_rows(f"SELECT order_id, summary FROM order_bot_discord_orders WHERE order_id IN ({placeholders})", tuple(ids)):
+        for row in _db_rows(select(D.c.order_id, D.c.summary).where(D.c.order_id.in_(ids))):
             if row["summary"]:
                 summaries[str(row["order_id"])] = row["summary"]
     return {
@@ -692,10 +686,8 @@ def history_labels(orders: list[dict]) -> dict[str, str]:
 
 def _recent_order_names(user_id: int, limit: int = RECENT_ITEMS) -> list[str]:
     """Items the member ordered from Discord lately, newest first, without duplicates."""
-    rows = _db_rows(
-        "SELECT cart FROM order_bot_discord_orders WHERE user_id = ? AND cart IS NOT NULL ORDER BY created_at DESC LIMIT 10",
-        (str(user_id),),
-    )
+    rows = _db_rows(select(D.c.cart).where(D.c.user_id == str(user_id), D.c.cart.is_not(None))
+                    .order_by(D.c.created_at.desc()).limit(10))
     names: dict[str, str] = {}
     for row in rows:
         for line in OrderCart.from_json(row["cart"]).lines:
@@ -707,24 +699,23 @@ def _recent_order_names(user_id: int, limit: int = RECENT_ITEMS) -> list[str]:
 
 
 def _next_sent(order_id: str) -> bool:
-    rows = _db_rows("SELECT next_sent FROM order_bot_discord_orders WHERE order_id = ?", (order_id,))
+    rows = _db_rows(select(D.c.next_sent).where(D.c.order_id == order_id))
     return bool(rows and rows[0]["next_sent"])
 
 
 def _mark_next_sent(order_id: str) -> None:
-    _db_run("UPDATE order_bot_discord_orders SET next_sent = 1 WHERE order_id = ?", (order_id,))
+    _db_run(update(D).where(D.c.order_id == order_id).values(next_sent=1))
 
 
 def _add_subscriber(user_id: int) -> None:
-    _db_run("DELETE FROM order_bot_notify WHERE user_id = ?", (str(user_id),))
-    _db_run("INSERT INTO order_bot_notify (user_id, created_at) VALUES (?, ?)", (str(user_id), int(time.time())))
+    _db_run(upsert(OrderBotNotify, {"user_id": str(user_id), "created_at": int(time.time())}, key=["user_id"]))
 
 
 def _pop_subscribers() -> list[int]:
     """Everyone waiting for the "open again" DM, oldest first. Clears the list."""
-    rows = _db_rows("SELECT user_id FROM order_bot_notify ORDER BY created_at")
+    rows = _db_rows(select(OrderBotNotify.user_id).order_by(OrderBotNotify.created_at))
     if rows:
-        _db_run("DELETE FROM order_bot_notify")
+        _db_run(delete(OrderBotNotify).where(OrderBotNotify.user_id.in_([r["user_id"] for r in rows])))
     out: list[int] = []
     for row in rows:
         with contextlib.suppress(TypeError, ValueError):
@@ -734,26 +725,22 @@ def _pop_subscribers() -> list[int]:
 
 def _discord_order_info(order_id: str) -> tuple[str, bool]:
     """(summary, dodo already DMed) for an order placed from Discord; ("", False) for anything else."""
-    rows = _db_rows("SELECT summary, dm_sent FROM order_bot_discord_orders WHERE order_id = ?", (order_id,))
+    rows = _db_rows(select(D.c.summary, D.c.dm_sent).where(D.c.order_id == order_id))
     if not rows:
         return "", False
     return rows[0]["summary"] or "", bool(rows[0]["dm_sent"])
 
 
 def _mark_dm_sent(order_id: str) -> None:
-    _db_run("UPDATE order_bot_discord_orders SET dm_sent = 1 WHERE order_id = ?", (order_id,))
+    _db_run(update(D).where(D.c.order_id == order_id).values(dm_sent=1))
 
 
 def _resumable_orders() -> list[tuple[str, int, str]]:
     """Discord-placed orders that were still in progress when the bot last stopped."""
-    placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+    Q = OrderBotQueue.__table__
     rows = _db_rows(
-        f"""
-        SELECT d.order_id, d.user_id, d.summary FROM order_bot_discord_orders d
-        JOIN order_bot_queue q ON q.id = d.order_id
-        WHERE q.status IN ({placeholders}) AND d.created_at > ?
-        """,
-        (*ACTIVE_STATUSES, int(time.time()) - TRACK_MAX_SECONDS),
+        select(D.c.order_id, D.c.user_id, D.c.summary).join(Q, Q.c.id == D.c.order_id)
+        .where(Q.c.status.in_(ACTIVE_STATUSES), D.c.created_at > int(time.time()) - TRACK_MAX_SECONDS)
     )
     out: list[tuple[str, int, str]] = []
     for row in rows:

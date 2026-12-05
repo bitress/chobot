@@ -14,7 +14,10 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from sqlalchemy import select
+
 from utils.database import connect_db
+from utils.db_models import IslandVisit, UserSavedCharacter
 from utils.helpers import clean_text
 
 logger = logging.getLogger("IslandPresence")
@@ -215,11 +218,8 @@ def extract_candidate_igns(
     if user_ids:
         try:
             with connect_db() as conn:
-                placeholders = ",".join("?" for _ in user_ids)
-                rows = conn.execute(
-                    f"SELECT ign FROM user_saved_characters WHERE user_id IN ({placeholders})",
-                    user_ids,
-                ).fetchall()
+                rows = conn.run(select(UserSavedCharacter.ign).where(
+                    UserSavedCharacter.user_id.in_(list(user_ids)))).fetchall()
                 for r in rows:
                     saved_ign = r["ign"] if hasattr(r, "__getitem__") else getattr(r, "ign", None)
                     if saved_ign:
@@ -231,11 +231,8 @@ def extract_candidate_igns(
     if user_ids:
         try:
             with connect_db() as conn:
-                placeholders = ",".join("?" for _ in user_ids)
-                rows = conn.execute(
-                    f"SELECT ign FROM island_visits WHERE user_id IN ({placeholders}) ORDER BY timestamp DESC LIMIT 5",
-                    user_ids,
-                ).fetchall()
+                rows = conn.run(select(IslandVisit.ign).where(IslandVisit.user_id.in_(list(user_ids)))
+                                .order_by(IslandVisit.timestamp.desc()).limit(5)).fetchall()
                 for r in rows:
                     v_ign = r["ign"] if hasattr(r, "__getitem__") else getattr(r, "ign", None)
                     if v_ign:

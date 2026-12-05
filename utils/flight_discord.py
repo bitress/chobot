@@ -566,14 +566,17 @@ def warn_count(conn, discord_id: Any, days: int = 3, web_user_id: str | None = N
     Members outside the Discord server are counted by their website account instead.
     """
     cutoff = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
+    from sqlalchemy import func, select
+    from utils.db_models import Warning as W
+
     if str(discord_id or "").isdigit():
-        column, value = "user_id", int(discord_id)
+        match = W.user_id == int(discord_id)
     elif web_user_id:
-        column, value = "web_user_id", str(web_user_id)
+        match = W.web_user_id == str(web_user_id)
     else:
         return 0
-    row = conn.execute(
-        f"SELECT COUNT(*) FROM warnings WHERE {column} = ? AND timestamp > ? AND action_type IN ('WARN', 'TIMEOUT', 'BAN')",
-        (value, cutoff),
+    row = conn.run(
+        select(func.count()).select_from(W)
+        .where(match, W.timestamp > cutoff, W.action_type.in_(("WARN", "TIMEOUT", "BAN")))
     ).fetchone()
     return int(row[0]) if row else 0

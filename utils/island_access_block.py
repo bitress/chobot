@@ -14,7 +14,12 @@ import logging
 import time
 from typing import Iterable
 
+from sqlalchemy import and_, insert, or_, select, update
+
 from utils.database import connect_db
+from utils.db_models import UserModerationStatus
+
+M = UserModerationStatus.__table__
 
 logger = logging.getLogger("IslandAccessBlock")
 
@@ -37,61 +42,17 @@ def check_user_active_restriction(user_id: str | None, discord_id: str | None = 
 
     now = int(time.time())
     try:
-        conn = connect_db()
-        try:
-            placeholders = ",".join("?" for _ in cand_ids)
-            try:
-                cur = conn.execute(
-                    f"""
-                    SELECT id, user_id, discord_id, action_type, reason, created_at, expires_at, mod_name
-                    FROM user_moderation_status
-                    WHERE is_active = 1
-                      AND (user_id IN ({placeholders}) OR (discord_id IS NOT NULL AND discord_id IN ({placeholders})))
-                      AND (expires_at IS NULL OR expires_at > ?)
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    cand_ids + cand_ids + [now],
-                )
-                row = cur.fetchone()
-                if row:
-                    return {
-                        "id": row[0],
-                        "user_id": row[1],
-                        "discord_id": row[2],
-                        "action_type": row[3],
-                        "reason": row[4],
-                        "created_at": row[5],
-                        "expires_at": row[6],
-                        "mod_name": row[7] or "Moderator",
-                    }
-            except Exception:
-                cur = conn.execute(
-                    f"""
-                    SELECT id, user_id, discord_id, action_type, reason, created_at, expires_at
-                    FROM user_moderation_status
-                    WHERE is_active = 1
-                      AND (user_id IN ({placeholders}) OR (discord_id IS NOT NULL AND discord_id IN ({placeholders})))
-                      AND (expires_at IS NULL OR expires_at > ?)
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    cand_ids + cand_ids + [now],
-                )
-                row = cur.fetchone()
-                if row:
-                    return {
-                        "id": row[0],
-                        "user_id": row[1],
-                        "discord_id": row[2],
-                        "action_type": row[3],
-                        "reason": row[4],
-                        "created_at": row[5],
-                        "expires_at": row[6],
-                        "mod_name": "Moderator",
-                    }
-        finally:
-            conn.close()
+        with connect_db() as conn:
+            row = conn.run(
+                select(M.c.id, M.c.user_id, M.c.discord_id, M.c.action_type, M.c.reason, M.c.created_at,
+                       M.c.expires_at, M.c.mod_name)
+                .where(M.c.is_active == 1,
+                       or_(M.c.user_id.in_(cand_ids), and_(M.c.discord_id.is_not(None), M.c.discord_id.in_(cand_ids))),
+                       or_(M.c.expires_at.is_(None), M.c.expires_at > now))
+                .order_by(M.c.created_at.desc()).limit(1)
+            ).fetchone()
+        if row:
+            return {**dict(row.items()), "mod_name": row["mod_name"] or "Moderator"}
     except Exception as exc:
         logger.warning("[IslandAccessBlock] Restriction check failed: %s", exc)
     return None
@@ -143,53 +104,35 @@ def record_discord_timeout(discord_id: str | int, until: int, actor_id: str | in
     False when an existing mirrored one was only extended or shortened."""
     did = str(discord_id)
     now = int(time.time())
-    conn = connect_db()
-    try:
-        row = conn.execute(
-            "SELECT id FROM user_moderation_status WHERE discord_id = ? AND is_active = 1 "
-            "AND mod_id LIKE ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
-            (did, f"{DISCORD_TIMEOUT_MOD_PREFIX}%", now),
+    with connect_db() as conn:
+        row = conn.run(
+            select(M.c.id)
+            .where(M.c.discord_id == did, M.c.is_active == 1, M.c.mod_id.startswith(DISCORD_TIMEOUT_MOD_PREFIX, autoescape=True),
+                   or_(M.c.expires_at.is_(None), M.c.expires_at > now))
+            .order_by(M.c.created_at.desc()).limit(1)
         ).fetchone()
         if row:
-            conn.execute("UPDATE user_moderation_status SET expires_at = ? WHERE id = ?", (int(until), row[0]))
-            conn.commit()
+            conn.run(update(M).where(M.c.id == row[0]).values(expires_at=int(until)))
             return False
         text = f"Discord timeout: {reason}" if reason else "Timed out in Discord"
-        values = (did, did, text[:500], f"{DISCORD_TIMEOUT_MOD_PREFIX}{actor_id or 'unknown'}", now, int(until))
-        try:
-            conn.execute(
-                "INSERT INTO user_moderation_status "
-                "(user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at, is_active) "
-                "VALUES (?, ?, 'timeout', ?, ?, ?, ?, ?, 1)",
-                values[:4] + (f"{actor_name or 'Moderator'} (Discord)",) + values[4:],
-            )
-        except Exception:
-            # Databases from before the mod_name column
-            conn.execute(
-                "INSERT INTO user_moderation_status "
-                "(user_id, discord_id, action_type, reason, mod_id, created_at, expires_at, is_active) "
-                "VALUES (?, ?, 'timeout', ?, ?, ?, ?, 1)",
-                values,
-            )
-        conn.commit()
+        conn.run(insert(M).values(
+            user_id=did, discord_id=did, action_type="timeout", reason=text[:500],
+            mod_id=f"{DISCORD_TIMEOUT_MOD_PREFIX}{actor_id or 'unknown'}",
+            mod_name=f"{actor_name or 'Moderator'} (Discord)", created_at=now, expires_at=int(until), is_active=1,
+        ))
         return True
-    finally:
-        conn.close()
 
 
 def end_discord_timeout(discord_id: str | int, ended_by: str | None = None) -> int:
     """Close the mirrored rows for a Discord timeout that was lifted early. Returns rows closed."""
-    conn = connect_db()
-    try:
-        cur = conn.execute(
-            "UPDATE user_moderation_status SET is_active = 0, reverted_at = ?, reverted_by = ? "
-            "WHERE discord_id = ? AND is_active = 1 AND mod_id LIKE ?",
-            (int(time.time()), (ended_by or "Discord")[:255], str(discord_id), f"{DISCORD_TIMEOUT_MOD_PREFIX}%"),
+    with connect_db() as conn:
+        cur = conn.run(
+            update(M)
+            .where(M.c.discord_id == str(discord_id), M.c.is_active == 1,
+                   M.c.mod_id.startswith(DISCORD_TIMEOUT_MOD_PREFIX, autoescape=True))
+            .values(is_active=0, reverted_at=int(time.time()), reverted_by=(ended_by or "Discord")[:255])
         )
-        conn.commit()
         return cur.rowcount or 0
-    finally:
-        conn.close()
 
 
 def account_restriction(user: dict | None) -> dict | None:

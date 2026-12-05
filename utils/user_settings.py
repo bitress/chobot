@@ -25,7 +25,8 @@ import threading
 import time
 from typing import Iterable, Optional
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, column, func, select, text, update
+from sqlalchemy import table as sa_table
 
 from utils.database import connect_db
 from utils.db_core import upsert
@@ -76,7 +77,8 @@ def _ensure(conn) -> None:
 
 def _migrate(conn, table: str, columns: str, target: str) -> None:
     try:
-        rows = conn.execute(f"SELECT {columns} FROM {table}").fetchall()
+        names = [c.strip() for c in columns.split(",")]
+        rows = conn.run(select(*(column(n) for n in names)).select_from(sa_table(table))).fetchall()
     except Exception:
         _rollback(conn)  # already moved, or never created
         return
@@ -104,7 +106,7 @@ def _migrate(conn, table: str, columns: str, target: str) -> None:
     # Out of the way, so a later start doesn't copy revoked acceptances back in. Kept, not dropped.
     for name in (f"{table}_legacy", f"{table}_legacy_{int(time.time())}"):
         try:
-            conn.execute(f"ALTER TABLE {table} RENAME TO {name}")
+            conn.run(text(f"ALTER TABLE {table} RENAME TO {name}"))
             conn.commit()
             logger.info("Moved %d row(s) of %s into user_settings; old table is now %s", len(rows), table, name)
             return

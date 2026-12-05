@@ -232,7 +232,9 @@ def discord_synced_island_roles(island_name: str | None) -> list[str]:
         try:
             from utils.database import connect_db
             with connect_db() as conn:
-                for row in conn.execute("SELECT name, required_roles FROM islands").fetchall():
+                from sqlalchemy import select
+                from utils.db_models import Island
+                for row in conn.run(select(Island.name, Island.required_roles)).fetchall():
                     try:
                         roles = json.loads(row.get("required_roles") or "[]")
                     except (TypeError, ValueError):

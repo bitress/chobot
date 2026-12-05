@@ -16,9 +16,12 @@ not as SQL that only breaks on the production database.
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Iterable, Mapping
 
-from sqlalchemy import Table, case, literal_column
+from sqlalchemy import Integer, String, Table, case, literal, literal_column
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.expression import FunctionElement
 from sqlalchemy.dialects import mysql, sqlite
 
 from utils.database import get_backend
@@ -98,3 +101,107 @@ def insert_ignore(model_or_table, values: Mapping[str, Any] | list[Mapping[str, 
         select = select.where(literal_column("1") == 1)
     stmt = build(sqlite.insert(table))
     return stmt.on_conflict_do_nothing(index_elements=list(key) if key else None)
+
+
+# ---------------------------------------------------------------------------
+# Manila (UTC+8, no daylight saving) calendar fields of an epoch-seconds column.
+# MySQL: TIMESTAMPADD from the epoch, so the server's time_zone does not shift the result
+# (FROM_UNIXTIME converts to the session time zone). Formats are bound, keeping % out of the SQL.
+
+MANILA_OFFSET = 8 * 3600
+
+
+class _ManilaField(FunctionElement):
+    inherit_cache = True
+
+
+class local_day(_ManilaField):
+    """'YYYY-MM-DD' in Manila (a string on both databases, so jsonify never sees a date object)."""
+    type = String()
+    name = "local_day"
+    inherit_cache = True
+
+
+class local_datetime(_ManilaField):
+    """'YYYY-MM-DD HH:MM:SS' in Manila."""
+    type = String()
+    name = "local_datetime"
+    inherit_cache = True
+
+
+class local_hour(_ManilaField):
+    """0-23 in Manila."""
+    type = Integer()
+    name = "local_hour"
+    inherit_cache = True
+
+
+class local_weekday(_ManilaField):
+    """0 = Sunday ... 6 = Saturday in Manila (SQLite's %w)."""
+    type = Integer()
+    name = "local_weekday"
+    inherit_cache = True
+
+
+def _mysql_manila(compiler, element, **kw):
+    return f"TIMESTAMPADD(SECOND, {compiler.process(list(element.clauses)[0], **kw)} + {MANILA_OFFSET}, '1970-01-01')"
+
+
+def _bound(compiler, value, **kw):
+    return compiler.process(literal(value, String()), **kw)
+
+
+@compiles(local_day, "mysql")
+def _local_day_mysql(element, compiler, **kw):
+    return f"DATE_FORMAT({_mysql_manila(compiler, element, **kw)}, {_bound(compiler, '%Y-%m-%d', **kw)})"
+
+
+@compiles(local_datetime, "mysql")
+def _local_datetime_mysql(element, compiler, **kw):
+    return f"DATE_FORMAT({_mysql_manila(compiler, element, **kw)}, {_bound(compiler, '%Y-%m-%d %H:%i:%s', **kw)})"
+
+
+@compiles(local_hour, "mysql")
+def _local_hour_mysql(element, compiler, **kw):
+    return f"HOUR({_mysql_manila(compiler, element, **kw)})"
+
+
+@compiles(local_weekday, "mysql")
+def _local_weekday_mysql(element, compiler, **kw):
+    return f"(DAYOFWEEK({_mysql_manila(compiler, element, **kw)}) - 1)"
+
+
+def _sqlite_manila(fn: str, element, compiler, fmt: str | None = None, **kw) -> str:
+    first = f"'{fmt}', " if fmt else ""
+    return f"{fn}({first}{compiler.process(list(element.clauses)[0], **kw)}, 'unixepoch', '+8 hours')"
+
+
+@compiles(local_day, "sqlite")
+def _local_day_sqlite(element, compiler, **kw):
+    return _sqlite_manila("date", element, compiler, **kw)
+
+
+@compiles(local_datetime, "sqlite")
+def _local_datetime_sqlite(element, compiler, **kw):
+    return _sqlite_manila("datetime", element, compiler, **kw)
+
+
+@compiles(local_hour, "sqlite")
+def _local_hour_sqlite(element, compiler, **kw):
+    return f"CAST({_sqlite_manila('strftime', element, compiler, fmt='%H', **kw)} AS INTEGER)"
+
+
+@compiles(local_weekday, "sqlite")
+def _local_weekday_sqlite(element, compiler, **kw):
+    return f"CAST({_sqlite_manila('strftime', element, compiler, fmt='%w', **kw)} AS INTEGER)"
+
+
+def days_ago(days: float, now: float | None = None) -> int:
+    """Epoch seconds `days` days before now: the cutoff for "the last N days"."""
+    return int((time.time() if now is None else now) - days * 86400)
+
+
+def manila_day_start(now: float | None = None) -> int:
+    """Epoch seconds of today's midnight in Manila."""
+    now = time.time() if now is None else now
+    return int((now + MANILA_OFFSET) // 86400 * 86400 - MANILA_OFFSET)

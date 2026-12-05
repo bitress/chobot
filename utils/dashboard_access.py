@@ -66,17 +66,16 @@ def user_discord_id(user: Optional[dict]) -> Optional[str]:
 
 
 def _load_grants() -> dict[str, str]:
+    from sqlalchemy import select
     from utils.database import connect_db
+    from utils.db_models import DashboardStaffGrant as G
 
-    conn = connect_db()
-    try:
+    with connect_db() as conn:
         return {
             str(did): str(access)
-            for did, access in conn.execute("SELECT discord_id, access FROM dashboard_staff_grants").fetchall()
+            for did, access in conn.run(select(G.discord_id, G.access)).fetchall()
             if access in ACCESS_LEVELS
         }
-    finally:
-        conn.close()
 
 
 def staff_grants() -> dict[str, str]:

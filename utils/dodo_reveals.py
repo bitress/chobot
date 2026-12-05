@@ -13,6 +13,9 @@ import logging
 import time
 from typing import Any
 
+from sqlalchemy import select
+
+from utils.db_models import DodoRevealMessage
 from utils.helpers import clean_text
 
 logger = logging.getLogger("DodoReveals")
@@ -58,26 +61,18 @@ def reveal_status(
     out = {"checked": False, "by_traveler": None, "by_others": [], "island_reveals": 0}
     if not island_key:
         return out
+    R = DodoRevealMessage
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                "SELECT user_id, message_url, username, nickname, created_at, source FROM dodo_reveal_messages "
-                "WHERE island_clean = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 200",
-                (island_key, ts - window, ts + REVEAL_GRACE_SECONDS),
+            rows = conn.run(
+                select(R.user_id, R.message_url, R.username, R.nickname, R.created_at, R.source)
+                .where(R.island_clean == island_key,
+                       R.created_at.between(ts - window, ts + REVEAL_GRACE_SECONDS))
+                .order_by(R.created_at.desc()).limit(200)
             ).fetchall()
-    except Exception:
-        try:
-            with connect_db() as conn:
-                rows = [
-                    (*r, None) for r in conn.execute(
-                        "SELECT user_id, message_url, username, nickname, created_at FROM dodo_reveal_messages "
-                        "WHERE island_clean = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 200",
-                        (island_key, ts - window, ts + REVEAL_GRACE_SECONDS),
-                    ).fetchall()
-                ]
-        except Exception as exc:
-            logger.debug("Reveal lookup failed for %s: %s", destination, exc)
-            return out
+    except Exception as exc:
+        logger.debug("Reveal lookup failed for %s: %s", destination, exc)
+        return out
 
     out["checked"] = True
     out["island_reveals"] = len(rows)

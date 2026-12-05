@@ -73,14 +73,15 @@ def count_recent_reveals(user_id: str, island_name: str, window: int = REPEAT_WI
     if not user_id or not keys:
         return 0
     try:
+        from sqlalchemy import func, select
         from utils.database import connect_db
+        from utils.db_models import DodoRevealMessage as R
 
-        ph = ",".join("?" for _ in keys)
         with connect_db() as conn:
-            row = conn.execute(
-                f"SELECT COUNT(*) AS n FROM dodo_reveal_messages "
-                f"WHERE user_id = ? AND island_clean IN ({ph}) AND created_at >= ?",
-                [str(user_id), *keys, int(time.time()) - int(window)],
+            row = conn.run(
+                select(func.count().label("n"))
+                .where(R.user_id == str(user_id), R.island_clean.in_(list(keys)),
+                       R.created_at >= int(time.time()) - int(window))
             ).fetchone()
         return int(row["n"] or 0) if row else 0
     except Exception as exc:

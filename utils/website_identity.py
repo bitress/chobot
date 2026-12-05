@@ -11,6 +11,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable
 
+from sqlalchemy import insert, select
+
+from utils.db_models import UserSavedCharacter
 from utils.helpers import clean_text
 
 logger = logging.getLogger("WebsiteIdentity")
@@ -70,6 +73,11 @@ def website_only_account(user_id: Any) -> dict | None:
     return account if is_website_only(account) else None
 
 
+def _characters_of(ids: list[str]):
+    C = UserSavedCharacter
+    return select(C.ign, C.island_name).where(C.user_id.in_(ids))
+
+
 def _saved_character_pairs(user_or_id: Any) -> list[tuple[str, str]] | None:
     """(ign, island) of every saved character on the account (all linked IDs), cleaned.
     None when the lookup failed."""
@@ -80,11 +88,8 @@ def _saved_character_pairs(user_or_id: Any) -> list[tuple[str, str]] | None:
         ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
         if not ids:
             return []
-        ph = ",".join("?" for _ in ids)
         with connect_db() as conn:
-            rows = conn.execute(
-                f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({ph})", ids,
-            ).fetchall()
+            rows = conn.run(_characters_of(ids)).fetchall()
     except Exception as exc:
         logger.debug("Saved character lookup failed for %s: %s", user_or_id, exc)
         return None
@@ -126,9 +131,7 @@ def save_admitted_character(user_or_id: Any, ign: str, origin: str, conn=None) -
         ids = [str(i) for i in resolve_all_user_ids(user_or_id) if i]
         if not ids:
             return "failed"
-        rows = conn.execute(
-            f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({','.join('?' for _ in ids)})", ids,
-        ).fetchall()
+        rows = conn.run(_characters_of(ids)).fetchall()
         pairs = [(clean_text(r[0]), clean_text(r[1])) for r in rows]
     else:
         pairs = _saved_character_pairs(user_or_id)
@@ -143,19 +146,17 @@ def save_admitted_character(user_or_id: Any, ign: str, origin: str, conn=None) -
     if not owner:
         return "failed"
     now_iso = _dt.datetime.utcnow().isoformat()
-    params = (owner, f"char_admit_{int(_time.time() * 1000)}", ign, origin, "Island Resident", "fa-leaf",
-              0 if pairs else 1, now_iso, now_iso)
-    sql = ("INSERT INTO user_saved_characters "
-           "(user_id, id, ign, island_name, title, icon, is_default, created_at, updated_at) "
-           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    stmt = insert(UserSavedCharacter).values(
+        user_id=owner, id=f"char_admit_{int(_time.time() * 1000)}", ign=ign, island_name=origin,
+        title="Island Resident", icon="fa-leaf", is_default=0 if pairs else 1, created_at=now_iso, updated_at=now_iso,
+    )
     try:
         if conn is not None:
-            conn.execute(sql, params)
+            conn.run(stmt)
         else:
             from utils.database import connect_db
             with connect_db() as own:
-                own.execute(sql, params)
-                own.commit()
+                own.run(stmt)
     except Exception as exc:
         logger.warning("Could not save admitted character %s/%s for %s: %s", ign, origin, owner, exc)
         return "failed"

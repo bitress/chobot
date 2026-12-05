@@ -19,6 +19,8 @@ import urllib3.exceptions
 
 from utils.config import Config
 from utils.database import connect_db
+from sqlalchemy import func, select, update
+
 from utils.db_core import upsert
 from utils.db_models import OrderBotQueue
 from utils.cache import bundles_cache, bot_status_cache
@@ -566,29 +568,11 @@ class SysBotClient:
             now_ts = int(time.time())
             try:
                 with connect_db() as conn:
-                    conn.execute(
-                        """
-                        UPDATE order_bot_queue
-                        SET status = ?,
-                            queue_position = COALESCE(?, queue_position),
-                            estimated_minutes = COALESCE(?, estimated_minutes),
-                            dodo_code = COALESCE(?, dodo_code),
-                            island_name = COALESCE(?, island_name),
-                            message = COALESCE(?, message),
-                            updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            data.get("status"),
-                            data.get("queue_position"),
-                            data.get("estimated_minutes"),
-                            data.get("dodo_code"),
-                            data.get("island_name"),
-                            data.get("message"),
-                            now_ts,
-                            order_id,
-                        ),
-                    )
+                    Q = OrderBotQueue.__table__
+                    keep = {c: func.coalesce(data.get(c), Q.c[c])  # a field SysBot left out keeps its value
+                            for c in ("queue_position", "estimated_minutes", "dodo_code", "island_name", "message")}
+                    conn.run(update(Q).where(Q.c.id == order_id)
+                             .values(status=data.get("status"), updated_at=now_ts, **keep))
                     conn.commit()
             except Exception as exc:
                 logger.warning(f"[SysBotAPI] Failed to update order status for {order_id}: {exc}")
@@ -603,10 +587,8 @@ class SysBotClient:
         result, code = await asyncio.to_thread(self._post, "/api/order/cancel", {"id": order_id})
         try:
             with connect_db() as conn:
-                conn.execute(
-                    "UPDATE order_bot_queue SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (int(time.time()), order_id),
-                )
+                conn.run(update(OrderBotQueue).where(OrderBotQueue.id == order_id)
+                         .values(status="cancelled", updated_at=int(time.time())))
                 conn.commit()
         except Exception as exc:
             logger.warning(f"[SysBotAPI] Failed to mark order {order_id} as cancelled: {exc}")
@@ -740,20 +722,15 @@ class SysBotClient:
             if not cands:
                 cands = [str(user_id)]
 
-            placeholders = ",".join("?" for _ in cands)
+            Q = OrderBotQueue
             try:
                 with connect_db() as conn:
-                    cur = conn.execute(
-                        f"""
-                        SELECT id, user_id, username, command, order_type, status,
-                               queue_position, estimated_minutes, dodo_code, island_name,
-                               message, created_at, updated_at
-                        FROM order_bot_queue
-                        WHERE user_id IN ({placeholders})
-                        ORDER BY created_at DESC
-                        LIMIT ?
-                        """,
-                        tuple(cands) + (limit,),
+                    cur = conn.run(
+                        select(Q.id, Q.user_id, Q.username, Q.command, Q.order_type, Q.status, Q.queue_position,
+                               Q.estimated_minutes, Q.dodo_code, Q.island_name, Q.message, Q.created_at,
+                               Q.updated_at)
+                        .where(Q.user_id.in_([str(c) for c in cands]))
+                        .order_by(Q.created_at.desc()).limit(limit)
                     )
                     rows = cur.fetchall()
                     for r in rows:

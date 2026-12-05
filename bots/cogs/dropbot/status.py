@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import aiohttp
 import asyncio
-import contextlib
 import discord
 import json
 import logging
@@ -14,7 +13,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 from utils.config import Config
+from sqlalchemy import func, insert, or_, select, update
+
 from utils.database import connect_db
+from utils.db_models import DodoRevealMessage, Island, UserSavedCharacter
 from utils.dodo_log_embed import build_dodo_log_embed, count_recent_reveals
 from utils.nickname_format import nickname_warning_for
 from utils.sysbot_api import _INVALID_DODO_CODES, get_island_sysbot_client
@@ -49,38 +51,17 @@ def _persist_dodo_reveal_message(
     try:
         with connect_db() as conn:
             clean = re.sub(r"[^a-zA-Z0-9]", "", island_name.lower())
-            values = (
-                str(user_id),
-                clean,
-                str(channel_id) if channel_id else None,
-                # "" not NULL: message_url is NOT NULL where the table came from the ORM or flight logger
-                message_url or "",
-                username or "",
-                nickname or "",
-                int(time.time()),
-            )
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO dodo_reveal_messages
-                    (user_id, island_clean, channel_id, message_url, username, nickname, created_at, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'discord')
-                    """,
-                    values,
-                )
-            except Exception as exc:
-                # Source column not migrated yet: still record the reveal for the flight logger
-                logger.warning("[DropBot] dodo_reveal_messages insert with source failed, retrying without: %s", exc)
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                cur = conn.execute(
-                    """
-                    INSERT INTO dodo_reveal_messages
-                    (user_id, island_clean, channel_id, message_url, username, nickname, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    values,
-                )
+            cur = conn.run(insert(DodoRevealMessage).values(
+                user_id=str(user_id),
+                island_clean=clean,
+                channel_id=str(channel_id) if channel_id else None,
+                # "" not NULL: message_url is NOT NULL
+                message_url=message_url or "",
+                username=username or "",
+                nickname=nickname or "",
+                created_at=int(time.time()),
+                source="discord",
+            ))
             conn.commit()
             return getattr(cur, "lastrowid", None)
     except Exception as exc:
@@ -91,10 +72,8 @@ def _persist_dodo_reveal_message(
 def _update_dodo_reveal_url(row_id: int, message_url: str) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                "UPDATE dodo_reveal_messages SET message_url = ? WHERE id = ?",
-                (message_url, row_id),
-            )
+            conn.run(update(DodoRevealMessage).where(DodoRevealMessage.id == row_id)
+                     .values(message_url=message_url))
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Could not update dodo_reveal_url: %s", exc)
@@ -103,13 +82,11 @@ def _update_dodo_reveal_url(row_id: int, message_url: str) -> None:
 def _lookup_saved_character(user_id: str) -> tuple[str, str] | None:
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                """
-                SELECT ign, island_name FROM user_saved_characters
-                WHERE user_id = ? OR user_id = ? OR user_id = ?
-                ORDER BY is_default DESC, updated_at DESC LIMIT 1
-                """,
-                (str(user_id), f"dc_{user_id}", f"cp_usr_{user_id}"),
+            C = UserSavedCharacter
+            row = conn.run(
+                select(C.ign, C.island_name)
+                .where(C.user_id.in_([str(user_id), f"dc_{user_id}", f"cp_usr_{user_id}"]))
+                .order_by(C.is_default.desc(), C.updated_at.desc()).limit(1)
             ).fetchone()
             if row and row["ign"]:
                 return row["ign"], row["island_name"] or ""
@@ -511,9 +488,9 @@ def _get_island_db_info(island_name: str, ttl: float = 60.0) -> dict[str, str]:
     info: dict[str, str] = {"description": "", "type": "", "map_url": ""}
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT description, type, map_url FROM islands WHERE LOWER(id) = ? OR LOWER(name) = ? LIMIT 1",
-                (slug, slug),
+            row = conn.run(
+                select(Island.description, Island.type, Island.map_url)
+                .where(or_(func.lower(Island.id) == slug, func.lower(Island.name) == slug)).limit(1)
             ).fetchone()
             if row:
                 info["description"] = (row.get("description") or "").strip()

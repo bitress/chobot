@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from utils.config import Config
+from sqlalchemy import literal, select
+
 from utils.database import DEFAULT_SQLITE_PATH, connect_db, get_backend
 from utils import settings_store
 from utils.db_migration import backup_sqlite_database
@@ -255,7 +257,7 @@ def database_health() -> dict[str, Any]:
     try:
         db = connect_db()
         try:
-            db.execute("SELECT 1").fetchone()
+            db.run(select(literal(1))).fetchone()
         finally:
             db.close()
         return {

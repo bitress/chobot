@@ -20,8 +20,13 @@ import logging
 import time
 from typing import Any, Iterable, Optional
 
+from sqlalchemy import and_, func, insert, or_, select
+
 from utils.database import connect_db
+from utils.db_models import ModerationBanIdentifier, UserInAppNotification, UserModerationStatus, UserSavedCharacter
 from utils.helpers import clean_text
+
+B = ModerationBanIdentifier.__table__
 
 logger = logging.getLogger("BanIdentifiers")
 
@@ -88,9 +93,9 @@ def collect(user_id: Any = None, discord_id: Any = None, ign: Optional[str] = No
     if ids:
         try:
             with connect_db() as conn:
-                ph = ",".join("?" for _ in ids)
-                for row in conn.execute(
-                    f"SELECT ign FROM user_saved_characters WHERE user_id IN ({ph}) AND TRIM(ign) != ''", ids,
+                C = UserSavedCharacter
+                for row in conn.run(
+                    select(C.ign).where(C.user_id.in_(ids), func.trim(C.ign) != "")
                 ).fetchall():
                     pairs.append(("ign", row[0]))
         except Exception as exc:
@@ -104,11 +109,9 @@ def record(conn, status_id: Any, user_id: Any = None, discord_id: Any = None, ig
         return 0
     account_id, pairs = collect(user_id, discord_id, ign)
     now = int(time.time())
-    for kind, value in pairs:
-        conn.execute(
-            "INSERT INTO moderation_ban_identifiers (status_id, account_id, kind, value, created_at) VALUES (?, ?, ?, ?, ?)",
-            (int(status_id), account_id, kind, value[:255], now),
-        )
+    if pairs:
+        conn.run(insert(B), [{"status_id": int(status_id), "account_id": account_id, "kind": kind,
+                              "value": value[:255], "created_at": now} for kind, value in pairs])
     return len(pairs)
 
 
@@ -119,21 +122,17 @@ def active_match(pairs: Iterable[tuple[str, Any]], exclude_ids: Iterable[str] = 
     if not norm:
         return None
     excluded = {str(i) for i in exclude_ids if i}
-    where = " OR ".join("(b.kind = ? AND b.value = ?)" for _ in norm)
-    params: list[Any] = [v for pair in norm for v in pair]
+    S = UserModerationStatus.__table__
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT b.status_id, b.account_id, b.kind, b.value, s.user_id, s.discord_id, s.reason, s.created_at
-                FROM moderation_ban_identifiers b
-                JOIN user_moderation_status s ON s.id = b.status_id
-                WHERE s.is_active = 1 AND s.action_type = 'BAN'
-                  AND (s.expires_at IS NULL OR s.expires_at > ?)
-                  AND ({where})
-                ORDER BY s.created_at DESC
-                """,
-                [int(time.time()), *params],
+            rows = conn.run(
+                select(B.c.status_id, B.c.account_id, B.c.kind, B.c.value, S.c.user_id, S.c.discord_id,
+                       S.c.reason, S.c.created_at)
+                .join(S, S.c.id == B.c.status_id)
+                .where(S.c.is_active == 1, S.c.action_type == "BAN",
+                       or_(S.c.expires_at.is_(None), S.c.expires_at > int(time.time())),
+                       or_(*(and_(B.c.kind == kind, B.c.value == value) for kind, value in norm)))
+                .order_by(S.c.created_at.desc())
             ).fetchall()
     except Exception as exc:
         logger.warning("Ban identifier lookup failed: %s", exc)
@@ -180,13 +179,10 @@ def notify_account(user_id: Any, title: str, body: str = "", ntype: str = "info"
         return False
     try:
         with connect_db() as conn:
-            conn.execute(
-                "INSERT INTO user_in_app_notifications (id, user_id, title, body, type, is_read, timestamp) "
-                "VALUES (?, ?, ?, ?, ?, 0, ?)",
-                (f"notif_{int(time.time() * 1000)}_{secrets.token_hex(4)}", uid, title[:255], body, ntype[:32],
-                 int(time.time() * 1000)),
-            )
-            conn.commit()
+            conn.run(insert(UserInAppNotification).values(
+                id=f"notif_{int(time.time() * 1000)}_{secrets.token_hex(4)}", user_id=uid, title=title[:255],
+                body=body, type=ntype[:32], is_read=0, timestamp=int(time.time() * 1000),
+            ))
         return True
     except Exception as exc:
         logger.warning("Could not add notice for %s: %s", uid, exc)

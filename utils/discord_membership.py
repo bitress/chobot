@@ -377,12 +377,12 @@ def revoke_sub_rules_acceptance(user_id: int | str) -> bool:
     # Only real Discord IDs: the aliases also hold numeric Twitch/YouTube/Patreon IDs.
     discord_uids = [uid] if uid.isdigit() else []
     try:
+        from sqlalchemy import select
         from utils.database import connect_db
+        from utils.db_models import UserProviderLink as L
         with connect_db() as conn:
-            del_ph = ",".join("?" for _ in cand_ids)
-            rows = conn.execute(
-                f"SELECT provider_user_id FROM user_provider_links WHERE provider = 'discord' AND unified_user_id IN ({del_ph})",
-                cand_ids,
+            rows = conn.run(
+                select(L.provider_user_id).where(L.provider == "discord", L.unified_user_id.in_(list(cand_ids)))
             ).fetchall()
             for r in rows:
                 p_uid = str(r["provider_user_id"] or "").strip()

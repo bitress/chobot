@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Iterable
 
-from sqlalchemy import column, delete, func, literal, select
+from sqlalchemy import column, delete, func, literal, select, text
 from sqlalchemy import table as sa_table
 
 from utils.db_core import insert_ignore
@@ -54,7 +54,7 @@ def ensure(conn) -> None:
 
 def _migrate(conn, table: str, kind: str) -> None:
     try:
-        conn.execute(f"SELECT id FROM {table} LIMIT 1").fetchall()
+        conn.run(select(column("id")).select_from(sa_table(table)).limit(1)).fetchall()
     except Exception:
         _rollback(conn)  # already moved, or never created
         return
@@ -72,7 +72,7 @@ def _migrate(conn, table: str, kind: str) -> None:
         return
     for name in (f"{table}_legacy", f"{table}_legacy_{int(time.time())}"):
         try:
-            conn.execute(f"ALTER TABLE {table} RENAME TO {name}")
+            conn.run(text(f"ALTER TABLE {table} RENAME TO {name}"))
             conn.commit()
             logger.info("Moved %s into user_items; old table is now %s", table, name)
             return

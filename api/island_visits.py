@@ -15,7 +15,12 @@ import time
 
 from flask import Blueprint, jsonify, request
 
+from sqlalchemy import and_, case, func, or_, select
+
 from utils.database import connect_db
+from utils.db_models import IslandVisit
+
+V = IslandVisit
 
 logger = logging.getLogger(__name__)
 
@@ -42,27 +47,26 @@ def _ids_for(user: dict) -> tuple[list[int], list[str]]:
     return [int(d) for d in dict.fromkeys(discord)], list(dict.fromkeys(website))
 
 
-def _matches(discord: list[int], website: list[str]) -> list[tuple[str, list]]:
+def _matches(discord: list[int], website: list[str]) -> list:
     """WHERE clauses that pick this member's flights. They never overlap (user_id set vs NULL),
     so each one is queried on its own and the results added up; that keeps the user_id index usable."""
-    parts: list[tuple[str, list]] = []
+    parts: list = []
     if discord:
-        parts.append((f"user_id IN ({','.join('?' for _ in discord)})", list(discord)))
+        parts.append(V.user_id.in_(discord))
     if website:
-        likes = " OR ".join("logger_detail LIKE ?" for _ in website)
-        parts.append((f"user_id IS NULL AND ({likes})", [f'%"id": "{w}"%' for w in website]))
+        parts.append(and_(V.user_id.is_(None),
+                          or_(*(V.logger_detail.contains(f'"id": "{w}"', autoescape=True) for w in website))))
     return parts
 
 
-def _summary(conn, parts: list[tuple[str, list]], now: int) -> dict:
+def _summary(conn, parts: list, now: int) -> dict:
     since = now - RECENT_WINDOW_DAYS * 86400
     islands: dict[str, dict] = {}
-    for where, params in parts:
-        rows = conn.execute(
-            "SELECT destination, COUNT(*), MIN(timestamp), MAX(timestamp), "
-            "SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) "
-            f"FROM island_visits WHERE {where} GROUP BY destination",
-            (since, *params),
+    for where in parts:
+        rows = conn.run(
+            select(V.destination, func.count(), func.min(V.timestamp), func.max(V.timestamp),
+                   func.sum(case((V.timestamp >= since, 1), else_=0)))
+            .where(where).group_by(V.destination)
         ).fetchall()
         for dest, n, first, last, recent in rows:
             name = str(dest or "").strip()
@@ -90,18 +94,13 @@ def _summary(conn, parts: list[tuple[str, list]], now: int) -> dict:
     }
 
 
-def _page(conn, parts: list[tuple[str, list]], before: int | None, limit: int) -> tuple[list[dict], int | None]:
+def _page(conn, parts: list, before: int | None, limit: int) -> tuple[list[dict], int | None]:
     rows: list[tuple] = []
-    for where, params in parts:
-        page_where, page_params = where, list(params)
+    for where in parts:
+        stmt = select(V.id, V.destination, V.island_type, V.ign, V.origin_island, V.timestamp).where(where)
         if before:
-            page_where += " AND id < ?"
-            page_params.append(before)
-        rows += conn.execute(
-            "SELECT id, destination, island_type, ign, origin_island, timestamp "
-            f"FROM island_visits WHERE {page_where} ORDER BY id DESC LIMIT ?",
-            (*page_params, limit + 1),
-        ).fetchall()
+            stmt = stmt.where(V.id < before)
+        rows += conn.run(stmt.order_by(V.id.desc()).limit(limit + 1)).fetchall()
     rows.sort(key=lambda r: int(r[0]), reverse=True)
     visits = [{
         "id": int(r[0]),
