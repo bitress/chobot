@@ -33,7 +33,6 @@ from flask_cors import CORS
 from thefuzz import process, fuzz
 
 from werkzeug.middleware.proxy_fix import ProxyFix
-from werkzeug.serving import ThreadedWSGIServer
 
 from utils import island_residents
 from utils.config import Config
@@ -883,10 +882,21 @@ def _presence_session_for(session_id: str, auth_user: dict | None) -> str:
     return session_id if uid and session_id == f"usr_{uid}" else ""
 
 
+def _is_api_path(path: str) -> bool:
+    return path.startswith("/api/") or path.startswith("/dashboard/api/")
+
+
 @app.errorhandler(Exception)
 def _handle_unexpected_error(exc):
     from werkzeug.exceptions import HTTPException
     if isinstance(exc, HTTPException):
+        # API clients get JSON (an unknown /api path used to answer with Flask's HTML 404 page)
+        if _is_api_path(request.path) and exc.code and exc.code >= 400:
+            resp = jsonify({"ok": False, "success": False, "error": exc.name, "code": exc.code})
+            resp.status_code = exc.code
+            if exc.code == 405 and getattr(exc, "valid_methods", None):
+                resp.headers["Allow"] = ", ".join(exc.valid_methods)
+            return resp
         return exc
     logging.getLogger("flask_api").exception("Unhandled error on %s", request.path)
     return jsonify({"ok": False, "success": False, "error": "Internal server error"}), 500
@@ -8727,8 +8737,35 @@ def _warm_stream_status() -> None:
         logger.debug("Stream status warm-up skipped: %s", exc)
 
 
-def run_flask_app(host='0.0.0.0', port=8100):
-    """Run Flask app with retry logic for port binding after OTA restart."""
+def _serve(host: str, port: int):
+    """A Waitress server for the app (not Werkzeug's development server).
+
+    Each live presence stream (/api/presence/stream) holds a worker thread while it is open, so
+    there are enough threads for every stream the hub accepts plus API_THREADS for everything
+    else. On Windows, Waitress waits with select(), which handles at most 512 sockets: the
+    connection limit stays under it.
+    """
+    from waitress import create_server
+
+    from utils.presence_hub import MAX_SUBSCRIBERS
+
+    threads = MAX_SUBSCRIBERS + max(int(Config.API_THREADS or 48), 8)
+    return create_server(
+        app, host=host, port=port, ident="chobot",
+        threads=threads,
+        connection_limit=min(threads + 64, 500),
+        channel_timeout=120,              # idle sockets; presence streams send a keepalive every 15s
+        # ProxyFix (above) reads cloudflared's X-Forwarded-* headers; Waitress would strip them
+        clear_untrusted_proxy_headers=False,
+    )
+
+
+def run_flask_app(host: str | None = None, port: int | None = None):
+    """Serve the API with Waitress, retrying the bind while an OTA restart's old process lets go
+    of the port. Bound to API_HOST (127.0.0.1 by default: the Cloudflare Tunnel connects locally,
+    and rate limits trust CF-Connecting-IP, which only the tunnel may set)."""
+    host = host or Config.API_HOST
+    port = int(port or Config.API_PORT)
     logger.info(f"[FLASK] Starting API server on {host}:{port}...")
     threading.Thread(target=_warm_stream_status, name="WarmStreamStatus", daemon=True).start()
     from utils import stall_watchdog
@@ -8737,13 +8774,9 @@ def run_flask_app(host='0.0.0.0', port=8100):
     retry_delay = 3  # seconds between attempts
     for attempt in range(1, max_retries + 1):
         try:
-            # ThreadedWSGIServer already sets SO_REUSEADDR before binding.
-            # Using it directly (instead of app.run) gives explicit control
-            # and allows retrying when the port is still in TIME_WAIT after
-            # an os.execv()-based OTA restart.
-            server = ThreadedWSGIServer(host, port, app)
-            logger.info(f"[FLASK] API server listening on {host}:{port}")
-            server.serve_forever()
+            server = _serve(host, port)
+            logger.info(f"[FLASK] API server listening on {host}:{port} (waitress, {server.adj.threads} threads)")
+            server.run()
             return
         except OSError as e:
             if attempt < max_retries:

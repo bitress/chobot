@@ -357,7 +357,7 @@ def run_flask(data_manager: DataManager):
             except Exception as exc:
                 logger.warning(f"[FLASK] Could not start SysBot telemetry worker: {exc}")
             record_service_status("flask", mode="api", status="running")
-            run_flask_app(host="0.0.0.0", port=8100)
+            run_flask_app()
             if STOP_EVENT.is_set():
                 break
         except Exception as e:

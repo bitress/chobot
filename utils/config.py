@@ -132,7 +132,19 @@ class Config:
     DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
     WEBSITE_LOGIN_LOG_CHANNEL_ID = _get_int("WEBSITE_LOGIN_LOG_CHANNEL_ID", 1510672689998860440)
     API_BASE_URL = os.getenv("API_BASE_URL", "https://console.chopaeng.com").strip().rstrip("/")
-    _FRONTEND_ORIGINS_ENV = "https://www.chopaeng.com,https://chopaeng.com,http://localhost:5173,http://localhost:3000,https://beta.chopaeng.com"
+    # Where the API listens. The Cloudflare Tunnel connects to localhost; 0.0.0.0 would let anyone
+    # who can reach this machine skip Cloudflare and set their own CF-Connecting-IP.
+    API_HOST = os.getenv("API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    API_PORT = _get_int("API_PORT", 8100)
+    API_THREADS = _get_int("API_THREADS", 48)   # worker threads besides the ones live presence streams hold
+    # Sites allowed to call the API with the visitor's cookie (CORS, the cookie CSRF check and
+    # /api/auth/session). The localhost entries are the Vite dev server: it proxies /api to this
+    # API and forwards Origin: http://localhost:3000, so without them local sign-in fails.
+    # Set FRONTEND_ORIGINS (comma-separated) to drop them once nobody develops against this API.
+    _FRONTEND_ORIGINS_ENV = os.getenv(
+        "FRONTEND_ORIGINS",
+        "https://www.chopaeng.com,https://chopaeng.com,http://localhost:5173,http://localhost:3000,https://beta.chopaeng.com",
+    )
     FRONTEND_ORIGINS = [
         origin.strip()
         for origin in _FRONTEND_ORIGINS_ENV.split(",")
