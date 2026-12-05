@@ -77,8 +77,7 @@ import discord  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from utils import Config, DataManager
-from utils.db_migration import migrate_sqlite_to_mariadb_detailed
-from utils.ops_status import backup_dir_path, record_service_status, start_backup_scheduler
+from utils.ops_status import record_service_status, start_backup_scheduler
 from bots import TwitchBot, DiscordCommandBot
 from bots.flight_logger import FlightLoggerCog, FreeFlightCog
 from api import run_flask_app, set_data_manager
@@ -92,7 +91,6 @@ VALID_SERVICES = {
     "all", "flask",
     "twitch", "twitch-find",
     "discord", "discord-find", "flight-logger",
-    "migrate-mariadb",
 }
 
 SERVICE_DESCRIPTIONS = {
@@ -103,7 +101,6 @@ SERVICE_DESCRIPTIONS = {
     "discord":        "Discord bot (all cogs including FlightLogger)",
     "discord-find":   "Discord bot (find/search cogs only)",
     "flight-logger":  "Discord bot with FlightLoggerCog only",
-    "migrate-mariadb": "Migrate local SQLite database to MariaDB",
 }
 
 # ============================================================================
@@ -570,33 +567,6 @@ def main():
     configure_ssl_cert_bundle()
     data_manager: Optional[DataManager] = None
 
-    # One-shot utility mode: migrate sqlite data into MariaDB and exit.
-    if len(sys.argv) > 1 and sys.argv[1].strip().lower() == "migrate-mariadb":
-        sqlite_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chobot.db")
-        try:
-            summary = migrate_sqlite_to_mariadb_detailed(
-                sqlite_path=sqlite_path,
-                host=Config.MARIADB_HOST,
-                port=Config.MARIADB_PORT,
-                user=Config.MARIADB_USER,
-                password=Config.MARIADB_PASSWORD,
-                database=Config.MARIADB_DATABASE,
-                truncate_before_import=Config.MARIADB_TRUNCATE_BEFORE_IMPORT,
-                backup_dir=backup_dir_path(),
-            )
-            total_rows = summary["total_rows_copied"]
-            logger.info(
-                "[MIGRATE] Success: %d tables, %d rows copied. Backup: %s. Validation: %s.",
-                len(summary["tables"]),
-                total_rows,
-                summary.get("backup_path") or "skipped",
-                "passed" if summary.get("validation", {}).get("ok") else "check warnings",
-            )
-            return
-        except Exception as exc:
-            logger.critical(f"[MIGRATE] Failed: {exc}")
-            logger.critical(traceback.format_exc())
-            sys.exit(1)
 
     # ---- Parse CLI ---------------------------------------------------------
     services = parse_services(sys.argv)

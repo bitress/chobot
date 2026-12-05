@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import json
 import threading
 import time
@@ -15,7 +16,6 @@ from sqlalchemy import literal, select
 
 from utils.database import DEFAULT_SQLITE_PATH, connect_db, get_backend
 from utils import settings_store
-from utils.db_migration import backup_sqlite_database
 
 APP_STARTED_AT = time.time()
 MAINTENANCE_KEYS = {
@@ -394,6 +394,18 @@ def sqlite_database_path() -> str:
 def safe_backup_dir_label() -> str:
     path = Path(backup_dir_path())
     return path.name or "backups"
+
+
+def backup_sqlite_database(sqlite_path: str, backup_dir: str) -> str:
+    """Copy the SQLite file into a timestamped backup and return the backup path."""
+    if not os.path.exists(sqlite_path):
+        raise FileNotFoundError(f"SQLite database not found: {sqlite_path}")
+    os.makedirs(backup_dir, exist_ok=True)
+    stem, ext = os.path.splitext(os.path.basename(sqlite_path))
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = os.path.join(backup_dir, f"{stem}-{timestamp}{ext or '.db'}")
+    shutil.copy2(sqlite_path, backup_path)
+    return backup_path
 
 
 def create_sqlite_backup(reason: str = "manual") -> dict[str, Any]:

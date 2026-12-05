@@ -164,7 +164,6 @@ class Config:
     MARIADB_USER = MYSQL_USER
     MARIADB_PASSWORD = MYSQL_PASSWORD
     MARIADB_DATABASE = MYSQL_DATABASE
-    MARIADB_TRUNCATE_BEFORE_IMPORT = os.getenv("MARIADB_TRUNCATE_BEFORE_IMPORT", "true").strip().lower() == "true"
 
     # Google Sheets
     WORKBOOK_NAME = os.getenv('WORKBOOK_NAME')

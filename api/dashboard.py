@@ -98,12 +98,6 @@ from utils.discord_membership import (
     refresh_user_payload,
     should_refresh,
 )
-from utils.db_migration import (
-    backup_sqlite_database,
-    dry_run_sqlite_to_mariadb,
-    inspect_sqlite_source,
-    migrate_sqlite_to_mariadb_detailed,
-)
 from utils.ops_status import (
     backup_dir_path,
     build_health_payload,
@@ -166,8 +160,6 @@ _DOW_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 MAX_MAP_SIZE      = 5 * 1024 * 1024
 ALLOWED_MAP_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
-_mariadb_migration_lock = threading.Lock()
-_mariadb_migration_last_result: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2057,12 +2049,8 @@ def analytics():
 @dashboard.route("/database")
 @admin_required
 def database():
-    """Admin database tools: inspect DB backend and run SQLite -> MariaDB copy."""
-    return _dashboard_frontend_response(
-        "dashboard/database.html",
-        db_backend=get_backend(),
-        mariadb=_mariadb_settings_payload(),
-    )
+    """Admin database tools."""
+    return _dashboard_frontend_response("dashboard/database.html", db_backend=get_backend())
 
 
 @dashboard.route("/ops")
@@ -2195,152 +2183,6 @@ def _record_audit_event(action: str, target: str | None = None, details: dict | 
         db.close()
 
 
-def _sqlite_table_counts() -> dict[str, int]:
-    source = inspect_sqlite_source(_DB_PATH)
-    return {name: int(meta["rows"] or 0) for name, meta in source["tables"].items()}
-
-
-def _mariadb_settings_payload() -> dict:
-    missing = []
-    if not Config.MYSQL_HOST:
-        missing.append("MYSQL_HOST")
-    if not Config.MYSQL_USER:
-        missing.append("MYSQL_USER")
-    if not Config.MYSQL_DATABASE:
-        missing.append("MYSQL_DATABASE")
-
-    return {
-        "configured": not missing,
-        "missing": missing,
-        "host": Config.MYSQL_HOST,
-        "port": Config.MYSQL_PORT,
-        "user": Config.MYSQL_USER,
-        "database": Config.MYSQL_DATABASE,
-        "default_truncate_before_import": Config.MARIADB_TRUNCATE_BEFORE_IMPORT,
-    }
-
-
-@dashboard.route("/api/mariadb-migration/status", methods=["GET"])
-@ops_owner_required()
-def api_mariadb_migration_status():
-    """Return SQLite source counts and MariaDB migration configuration status."""
-    try:
-        source = inspect_sqlite_source(_DB_PATH)
-        source_tables = {name: int(meta["rows"] or 0) for name, meta in source["tables"].items()}
-    except Exception as exc:
-        return jsonify({"error": f"Could not inspect SQLite database: {exc}"}), 500
-
-    return jsonify({
-        "runtime_database": get_backend(),
-        "sqlite_path": _DB_PATH,
-        "sqlite_exists": os.path.exists(_DB_PATH),
-        "source_tables": source_tables,
-        "source_total_rows": source["total_rows"],
-        "persistent_total_rows": source["persistent_rows"],
-        "skipped_tables": [name for name, meta in source["tables"].items() if meta["skipped"]],
-        "mariadb": _mariadb_settings_payload(),
-        "migration_running": _mariadb_migration_lock.locked(),
-        "last_result": _mariadb_migration_last_result,
-        "note": "Use DB_BACKEND=mysql to run ChoBot against MariaDB/MySQL after migrating data.",
-    })
-
-
-@dashboard.route("/api/mariadb-migration", methods=["POST"])
-@ops_owner_required()
-def api_mariadb_migration_run():
-    """Copy existing SQLite data into MariaDB without changing the running SQLite flow."""
-    global _mariadb_migration_last_result
-
-    data = request.get_json(silent=True) or {}
-    dry_run = _parse_bool(data.get("dry_run"), False)
-    truncate_before_import = _parse_bool(
-        data.get("truncate_before_import"),
-        Config.MARIADB_TRUNCATE_BEFORE_IMPORT,
-    )
-
-    if not _mariadb_migration_lock.acquire(blocking=False):
-        return jsonify({"error": "MariaDB migration is already running"}), 409
-
-    started_at = datetime.now(timezone.utc).isoformat()
-    try:
-        if dry_run:
-            report = dry_run_sqlite_to_mariadb(
-                sqlite_path=_DB_PATH,
-                host=Config.MARIADB_HOST,
-                port=Config.MARIADB_PORT,
-                user=Config.MARIADB_USER,
-                password=Config.MARIADB_PASSWORD,
-                database=Config.MARIADB_DATABASE,
-            )
-            source_tables = {
-                name: int(meta["rows"] or 0)
-                for name, meta in report["source"]["tables"].items()
-            }
-            _mariadb_migration_last_result = {
-                "ok": True,
-                "dry_run": True,
-                "started_at": started_at,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                "source_tables": source_tables,
-                "source_total_rows": report["source"]["total_rows"],
-                "persistent_total_rows": report["source"]["persistent_rows"],
-                "target_database_exists": report["target_database_exists"],
-                "target_tables": report["target_tables"],
-                "schema_drift": report["schema_drift"],
-                "warnings": report["warnings"],
-                "mariadb": _mariadb_settings_payload(),
-            }
-            _record_audit_event(
-                "mariadb_migration_dry_run",
-                Config.MARIADB_DATABASE,
-                {
-                    "source_total_rows": report["source"]["total_rows"],
-                    "schema_drift_tables": sorted(report["schema_drift"]),
-                },
-            )
-            return jsonify(_mariadb_migration_last_result)
-
-        summary = migrate_sqlite_to_mariadb_detailed(
-            sqlite_path=_DB_PATH,
-            host=Config.MARIADB_HOST,
-            port=Config.MARIADB_PORT,
-            user=Config.MARIADB_USER,
-            password=Config.MARIADB_PASSWORD,
-            database=Config.MARIADB_DATABASE,
-            truncate_before_import=truncate_before_import,
-            backup_dir=backup_dir_path(),
-        )
-        _mariadb_migration_last_result = {
-            **summary,
-            "runtime_database": get_backend(),
-            "sqlite_preserved": True,
-            "note": "Migration copied data to MariaDB. Set DB_BACKEND=mysql to use it as the app database.",
-        }
-        _record_audit_event(
-            "mariadb_migration_run",
-            Config.MARIADB_DATABASE,
-            {
-                "truncate_before_import": truncate_before_import,
-                "total_rows_copied": summary["total_rows_copied"],
-                "backup_path": summary["backup_path"],
-                "validation_ok": bool(summary.get("validation", {}).get("ok")),
-            },
-        )
-        return jsonify(_mariadb_migration_last_result)
-    except Exception as exc:
-        logger.exception("MariaDB migration failed")
-        _mariadb_migration_last_result = {
-            "ok": False,
-            "dry_run": dry_run,
-            "started_at": started_at,
-            "finished_at": datetime.now(timezone.utc).isoformat(),
-            "error": str(exc),
-        }
-        return jsonify(_mariadb_migration_last_result), 500
-    finally:
-        _mariadb_migration_lock.release()
-
-
 @dashboard.route("/api/database/maintenance", methods=["POST"])
 @ops_owner_required()
 def api_database_maintenance():
@@ -2352,10 +2194,8 @@ def api_database_maintenance():
     now = int(time.time())
     backup_file = None
     if get_backend() == "sqlite":
-        try:
-            backup_file = os.path.basename(backup_sqlite_database(_DB_PATH, backup_dir_path()))
-        except Exception as exc:
-            logger.warning("Could not create pre-maintenance backup: %s", exc)
+        backup = create_sqlite_backup("pre_maintenance")
+        backup_file = backup.get("file")
 
     deleted: dict[str, int] = {}
     db = get_db()
@@ -2520,7 +2360,7 @@ def api_maintenance_mode():
 # Audit actions shown as "Recent ops activity" on the Ops page
 OPS_AUDIT_ACTIONS = (
     "ota_update", "ops_restart", "backup_download", "database_maintenance", "maintenance_mode_update",
-    "mariadb_migration_dry_run", "mariadb_migration_run",
+    "mariadb_migration_dry_run", "mariadb_migration_run",   # past runs of the removed SQLite -> MariaDB copy
     "SETTING_CREATE", "SETTING_UPDATE", "SETTING_DELETE",
 )
 
