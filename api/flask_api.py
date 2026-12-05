@@ -7442,27 +7442,69 @@ def _ensure_presence_table(conn):
         pass
 
 
+_waves_table_ready = False
+WAVE_TTL_SECONDS = 120
+
+
+def _wave_account_key(user_id: str) -> str:
+    """Live-stream key for every tab of one account (session ids are the other keys)."""
+    return f"uid:{user_id}" if user_id else ""
+
+
 def _ensure_waves_table(conn):
-    """Ensure user_waves table exists for real-time cross-user wave delivery."""
+    """user_waves: who waved at whom, by account id (guests: by public presence id), for 2 minutes.
+
+    Names and avatars are looked up when a wave is delivered instead of copied in. The old layout
+    addressed waves by username; its rows expire within two minutes, so it is dropped, not moved."""
+    global _waves_table_ready
+    if _waves_table_ready:
+        return
+    if _has_column(conn, "user_waves", "from_username"):
+        conn.execute("DROP TABLE user_waves")
+        conn.commit()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS user_waves (
-            id                VARCHAR(64) PRIMARY KEY,
-            from_username     VARCHAR(255) NOT NULL,
-            from_display_name VARCHAR(255) NOT NULL,
-            from_avatar_url   TEXT,
-            to_username       VARCHAR(255) NOT NULL,
-            to_display_name   VARCHAR(255),
-            to_session_id     VARCHAR(64),
-            status            VARCHAR(32) DEFAULT 'pending',
-            created_at        INTEGER NOT NULL,
-            expires_at        INTEGER NOT NULL
+            id              VARCHAR(64) PRIMARY KEY,
+            from_user_id    VARCHAR(64) NOT NULL,
+            from_session_id VARCHAR(64),
+            to_user_id      VARCHAR(64),
+            to_session_id   VARCHAR(64),
+            status          VARCHAR(32) DEFAULT 'pending',
+            created_at      INTEGER NOT NULL,
+            expires_at      INTEGER NOT NULL
         )
     """)
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_waves_to_user ON user_waves (to_username, status, created_at)")
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_waves_to_sess ON user_waves (to_session_id, status, created_at)")
-    except Exception:
-        pass
+    conn.commit()
+    _create_index(conn, "ix_waves_to_uid", "user_waves", "to_user_id, status, created_at")
+    _create_index(conn, "ix_waves_to_sess", "user_waves", "to_session_id, status, created_at")
+    _waves_table_ready = True
+
+
+def _wave_payloads(conn, now: int, waves: list[dict]) -> list[dict]:
+    """The site's wave shape, with names and avatars as they are now."""
+    cards = _member_cards(conn, now, {w["from_user_id"] for w in waves} | {w.get("to_user_id") for w in waves})
+    guests = {_public_presence_id(r["session_id"]): r for r in _online_presence_rows(conn, now)}
+    out = []
+    for w in waves:
+        sender = cards.get(str(w["from_user_id"])) or {}
+        to_sess = w.get("to_session_id") or ""
+        target = cards.get(str(w.get("to_user_id") or "")) or {
+            "username": (guests.get(to_sess) or {}).get("username") or "",
+            "display_name": (guests.get(to_sess) or {}).get("display_name") or "",
+        }
+        out.append({
+            "id": w["id"],
+            "fromUsername": sender.get("username") or "",
+            "fromDisplayName": sender.get("display_name") or sender.get("username") or "",
+            "fromAvatarUrl": sender.get("avatar") or "https://acnhcdn.com/latest/NpcIcon/der00.png",
+            # The sender's roster id: waving back goes to this exact tab
+            "fromSessionId": w.get("from_session_id") or "",
+            "toUsername": target.get("username") or "",
+            "toDisplayName": target.get("display_name") or target.get("username") or "",
+            "toSessionId": to_sess,
+            "timestamp": int(w["created_at"]) * 1000,
+        })
+    return out
 
 
 PRESENCE_ACTIVE_SECONDS = 75   # a session counts as online while its last beat is this recent
@@ -7835,31 +7877,22 @@ def _build_radar_payload() -> dict:
         conn.close()
 
 
-def _claim_pending_waves(conn, now: int, username: str, session_id: str) -> list[dict]:
-    """Return waves queued for this user/session and mark them delivered."""
+def _claim_pending_waves(conn, now: int, user_id: str, session_id: str) -> list[dict]:
+    """Return waves queued for this account/session and mark them delivered."""
     _ensure_waves_table(conn)
     rows = conn.execute("""
         SELECT * FROM user_waves
         WHERE status = 'pending'
           AND expires_at >= ?
           AND (
-              (to_username IS NOT NULL AND to_username != '' AND LOWER(to_username) = LOWER(?))
+              (to_user_id IS NOT NULL AND to_user_id != '' AND to_user_id = ?)
               OR (to_session_id IS NOT NULL AND to_session_id != '' AND to_session_id IN (?, ?))
           )
         ORDER BY created_at ASC
-    """, (now, username, session_id, _public_presence_id(session_id))).fetchall()
+    """, (now, user_id or "", session_id, _public_presence_id(session_id) if session_id else "")).fetchall()
     if not rows:
         return []
-    waves = [{
-        "id": w["id"],
-        "fromUsername": w["from_username"],
-        "fromDisplayName": w["from_display_name"],
-        "fromAvatarUrl": w["from_avatar_url"] or "",
-        "toUsername": w["to_username"],
-        "toDisplayName": w["to_display_name"] or "",
-        "toSessionId": w["to_session_id"] or "",
-        "timestamp": w["created_at"] * 1000,
-    } for w in rows]
+    waves = _wave_payloads(conn, now, [dict(r) for r in rows])
     marks = ",".join(["?"] * len(waves))
     conn.execute(f"UPDATE user_waves SET status = 'delivered' WHERE id IN ({marks})", [w["id"] for w in waves])
     conn.commit()
@@ -8121,7 +8154,7 @@ def api_presence_heartbeat():
 
         incoming_waves = []
         try:
-            incoming_waves = _claim_pending_waves(conn, now, username, session_id)
+            incoming_waves = _claim_pending_waves(conn, now, _auth_user_id(auth_user), session_id)
         except Exception as wave_err:
             logger.warning("[Presence] Error checking waves on heartbeat: %s", wave_err)
 
@@ -8182,23 +8215,183 @@ def api_presence_leave():
 FRIENDS_MAX = 200
 
 
+def _create_index(conn, name: str, table: str, columns: str) -> None:
+    """IF NOT EXISTS is SQLite-only; MySQL takes the plain form (the DB wrapper ignores 'already there')."""
+    for sql in (f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})",
+                f"CREATE INDEX {name} ON {table} ({columns})"):
+        try:
+            conn.execute(sql)
+            conn.commit()
+            return
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
+def _has_column(conn, table: str, column: str) -> bool:
+    try:
+        conn.execute(f"SELECT {column} FROM {table} LIMIT 1").fetchall()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _online_presence_rows(conn, now: int) -> list[dict]:
+    """Every active presence row (one per tab), newest first. Unlike _presence_people, not one per person,
+    so a wave back can reach the exact tab that waved."""
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT session_id, user_id, username, display_name, avatar_url, is_guest FROM user_online_presence "
+            "WHERE last_heartbeat >= ? ORDER BY last_heartbeat DESC LIMIT 1000",
+            (now - PRESENCE_ACTIVE_SECONDS,),
+        ).fetchall()]
+    except Exception:
+        try:
+            conn.rollback()  # no presence table yet: nobody online
+        except Exception:
+            pass
+        return []
+
+
+def _resolve_resident(conn, now: int, presence_id: str = "", username: str = "") -> tuple[str, dict | None]:
+    """(account user id, presence row) of a resident named by their roster id, or by name.
+
+    The roster never shows account ids, so the site names people by their public presence id (exact)
+    or their display username. Usernames aren't unique: a name matching more than one account
+    resolves to nobody rather than to the wrong person. Guests and hidden members have no account
+    id; their presence row is still returned when found by roster id."""
+    rows = _online_presence_rows(conn, now)
+    presence_id = (presence_id or "").strip()
+    if presence_id:
+        for r in rows:
+            if _public_presence_id(r["session_id"]) == presence_id:
+                return str(r.get("user_id") or ""), r
+        return "", None
+    name = (username or "").strip().lower()
+    if not name:
+        return "", None
+    matches = {str(r["user_id"]): r for r in rows
+               if r.get("user_id") and not r.get("is_guest") and str(r.get("username") or "").lower() == name}
+    if len(matches) == 1:
+        uid, row = next(iter(matches.items()))
+        return uid, row
+    if not matches:
+        try:
+            found = conn.execute(
+                "SELECT unified_user_id FROM unified_accounts WHERE LOWER(primary_username) = ? LIMIT 2", (name,)
+            ).fetchall()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            found = []
+        if len(found) == 1:
+            return str(found[0][0]), None
+    return "", None
+
+
+def _member_cards(conn, now: int, user_ids) -> dict[str, dict]:
+    """{user id: {"username", "display_name", "avatar"}}: from their newest presence row while online,
+    else from their account."""
+    wanted = {str(u) for u in user_ids if u}
+    cards: dict[str, dict] = {}
+    if not wanted:
+        return cards
+    for r in _online_presence_rows(conn, now):
+        uid = str(r.get("user_id") or "")
+        if uid in wanted and uid not in cards:
+            cards[uid] = {"username": r.get("username") or "", "display_name": r.get("display_name") or "",
+                          "avatar": r.get("avatar_url") or ""}
+    rest = sorted(wanted - set(cards))
+    for i in range(0, len(rest), 500):
+        chunk = rest[i:i + 500]
+        try:
+            for r in conn.execute(
+                f"SELECT unified_user_id, primary_username, primary_avatar FROM unified_accounts "
+                f"WHERE unified_user_id IN ({','.join('?' * len(chunk))})", tuple(chunk),
+            ).fetchall():
+                cards[str(r[0])] = {"username": r[1] or "", "display_name": r[1] or "", "avatar": r[2] or ""}
+        except Exception as exc:
+            logger.debug("[Presence] Account lookup for cards failed: %s", exc)
+    return cards
+
+
+_friends_table_ready = False
+
+
 def _ensure_friends_table(conn):
+    """user_friends(user_id, friend_user_id). The old layout keyed friends by username, which broke on a
+    rename and could point at a different person with the same name. Its rows are moved over once,
+    resolving each name to an account where that name is unambiguous; the old table is kept as
+    user_friends_legacy."""
+    global _friends_table_ready
+    if _friends_table_ready:
+        return
+    old_rows = None
+    if _has_column(conn, "user_friends", "friend_username"):
+        old_rows = [dict(r) for r in conn.execute(
+            "SELECT user_id, friend_username, created_at FROM user_friends").fetchall()]
+        for name in ("user_friends_legacy", f"user_friends_legacy_{int(time.time())}"):
+            try:
+                conn.execute(f"ALTER TABLE user_friends RENAME TO {name}")
+                conn.commit()
+                break
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        else:
+            logger.warning("[Friends] Could not set the old user_friends table aside; friends stay unavailable")
+            return
     conn.execute("""
         CREATE TABLE IF NOT EXISTS user_friends (
-            user_id         VARCHAR(64) NOT NULL,
-            friend_username VARCHAR(255) NOT NULL,
-            created_at      INTEGER NOT NULL,
-            PRIMARY KEY (user_id, friend_username)
+            user_id        VARCHAR(64) NOT NULL,
+            friend_user_id VARCHAR(64) NOT NULL,
+            created_at     INTEGER NOT NULL,
+            PRIMARY KEY (user_id, friend_user_id)
         )
     """)
+    conn.commit()
+    if old_rows:
+        now = int(time.time())
+        # Resolve every name before writing: a failed lookup rolls the connection back
+        resolved = []
+        for row in old_rows:
+            owner = str(row.get("user_id") or "")
+            friend_id, _ = _resolve_resident(conn, now, username=str(row.get("friend_username") or ""))
+            if owner and friend_id and friend_id != owner:
+                resolved.append((owner, friend_id, int(row.get("created_at") or now)))
+        for values in resolved:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_friends (user_id, friend_user_id, created_at) VALUES (?, ?, ?)", values,
+            )
+        conn.commit()
+        moved = len(resolved)
+        logger.info("[Friends] Moved %d of %d friend(s) to account ids; the rest stay in user_friends_legacy",
+                    moved, len(old_rows))
+    _friends_table_ready = True
 
 
-def _friend_usernames(conn, user_id: str) -> set[str]:
+def _friend_ids(conn, user_id: str) -> set[str]:
     if not user_id:
         return set()
     _ensure_friends_table(conn)
-    rows = conn.execute("SELECT friend_username FROM user_friends WHERE user_id = ?", (user_id,)).fetchall()
-    return {str(r["friend_username"]).lower() for r in rows}
+    rows = conn.execute("SELECT friend_user_id FROM user_friends WHERE user_id = ?", (user_id,)).fetchall()
+    return {str(r[0]) for r in rows}
+
+
+def _friend_names(conn, now: int, user_id: str) -> dict[str, str]:
+    """{current username, lowercased: friend's account id}. The site marks roster entries by name."""
+    cards = _member_cards(conn, now, _friend_ids(conn, user_id))
+    return {c["username"].lower(): uid for uid, c in cards.items() if c.get("username")}
 
 
 def _auth_user_id(auth_user: dict | None) -> str:
@@ -8215,36 +8408,46 @@ def api_user_friends():
     if not user_id:
         return jsonify({"ok": False, "error": "Authentication required"}), 401
 
+    now = int(time.time())
     conn = get_db()
     try:
         _ensure_friends_table(conn)
         if request.method == "GET":
-            return jsonify({"ok": True, "friends": sorted(_friend_usernames(conn, user_id))})
+            return jsonify({"ok": True, "friends": sorted(_friend_names(conn, now, user_id))})
 
+        # The resident's roster id (exact) and/or their username (matched only when unambiguous)
         data = request.get_json(silent=True) or {}
         username = str(data.get("username") or request.args.get("username") or "").strip().lower()
-        if not username or len(username) > 64:
+        presence_id = str(data.get("id") or request.args.get("id") or "").strip()
+        if (not username and not presence_id) or len(username) > 64 or len(presence_id) > 64:
             return jsonify({"ok": False, "error": "A valid username is required"}), 400
 
         if request.method == "POST":
-            own = str(auth_user.get("username") or auth_user.get("discord_name") or "").strip().lower()
-            if username == own:
+            friend_id, _ = _resolve_resident(conn, now, presence_id, username)
+            if not friend_id:
+                return jsonify({"ok": False, "error": "Couldn't find that resident. Try again while they're online."}), 404
+            if friend_id == user_id:
                 return jsonify({"ok": False, "error": "You cannot add yourself"}), 400
-            friends = _friend_usernames(conn, user_id)
-            if username not in friends:
+            friends = _friend_ids(conn, user_id)
+            if friend_id not in friends:
                 if len(friends) >= FRIENDS_MAX:
                     return jsonify({"ok": False, "error": f"Friends list is full ({FRIENDS_MAX})"}), 400
                 conn.execute(
-                    "INSERT INTO user_friends (user_id, friend_username, created_at) VALUES (?, ?, ?)",
-                    (user_id, username, int(time.time())),
+                    "INSERT INTO user_friends (user_id, friend_user_id, created_at) VALUES (?, ?, ?)",
+                    (user_id, friend_id, now),
                 )
                 conn.commit()
         else:
-            conn.execute(
-                "DELETE FROM user_friends WHERE user_id = ? AND friend_username = ?", (user_id, username)
-            )
-            conn.commit()
-        return jsonify({"ok": True, "friends": sorted(_friend_usernames(conn, user_id))})
+            # A friend who is offline can only be named by their current name, so look in the list first
+            friend_id = _friend_names(conn, now, user_id).get(username) if username else None
+            if not friend_id:
+                friend_id, _ = _resolve_resident(conn, now, presence_id, username)
+            if friend_id:
+                conn.execute(
+                    "DELETE FROM user_friends WHERE user_id = ? AND friend_user_id = ?", (user_id, friend_id)
+                )
+                conn.commit()
+        return jsonify({"ok": True, "friends": sorted(_friend_names(conn, now, user_id))})
     except Exception as exc:
         logger.warning("[Friends] Error handling friends request: %s", exc)
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
@@ -8323,10 +8526,10 @@ def api_presence_online():
         residents = [to_resident(r) for r in people[:PRESENCE_ROSTER_LIMIT]] if signed_in else []
 
         # Friends are returned in full so one past the roster cap is not missed.
-        friend_names = _friend_usernames(conn, viewer_uid) if signed_in else set()
+        friend_ids = _friend_ids(conn, viewer_uid) if signed_in else set()
         friends_online = [
             to_resident(r) for r in people
-            if not r.get("is_guest") and str(r.get("username") or "").lower() in friend_names
+            if not r.get("is_guest") and str(r.get("user_id") or "") in friend_ids
         ]
 
         radar = _radar_summary(people)
@@ -8393,10 +8596,9 @@ def api_presence_stream():
         str(request.headers.get("x-session-id") or request.args.get("sessionId") or "").strip(),
         auth_user,
     )
-    username = ""
-    if auth_user:
-        username = str(auth_user.get("username") or auth_user.get("discord_name") or "").strip()
-    keys = [k for k in (session_id, _public_presence_id(session_id) if session_id else "", username) if k]
+    account_id = _auth_user_id(auth_user)
+    keys = [k for k in (session_id, _public_presence_id(session_id) if session_id else "",
+                        _wave_account_key(account_id)) if k]
     if not keys:
         return jsonify({"ok": False, "error": "Session required"}), 400
 
@@ -8415,7 +8617,7 @@ def api_presence_stream():
         hello = {
             "radar": radar if signed_in else redact_radar(radar),
             "traffic": _site_traffic(conn, now),
-            "waves": _claim_pending_waves(conn, now, username, session_id),
+            "waves": _claim_pending_waves(conn, now, account_id, session_id),
         }
     except Exception as exc:
         presence_hub.unsubscribe(sub)
@@ -8449,61 +8651,56 @@ def api_presence_stream():
 @app.route("/api/presence/wave", methods=["POST"])
 @app.route("/api/community/wave", methods=["POST"])
 def api_presence_send_wave():
-    """Receive an incoming wave directed to another user/resident."""
+    """Wave at another resident, named by roster id (toSessionId) and/or username (toUsername)."""
     data = request.get_json(silent=True) or {}
     to_username = str(data.get("toUsername") or data.get("to_username") or "").strip()
-    to_display_name = str(data.get("toDisplayName") or data.get("to_display_name") or "").strip()
-    to_session_id = str(data.get("toSessionId") or data.get("to_session_id") or "").strip()
+    to_presence_id = str(data.get("toSessionId") or data.get("to_session_id") or "").strip()
 
-    if not to_username and not to_session_id:
+    if not to_username and not to_presence_id:
         return jsonify({"ok": False, "error": "Target user or session is required"}), 400
 
     auth_user = _current_auth_user()
-    if not _auth_user_id(auth_user):
+    from_user_id = _auth_user_id(auth_user)
+    if not from_user_id:
         return jsonify({"ok": False, "error": "Sign in to wave at residents"}), 401
     now = int(time.time())
-
-    # Sender identity comes only from the signed-in account, never the request body.
-    from_username = str(auth_user.get("username") or auth_user.get("discord_name") or "").strip()
-    from_display_name = str(auth_user.get("nickname") or auth_user.get("name") or from_username).strip()
-    from_avatar_url = str(auth_user.get("avatar") or auth_user.get("avatar_url") or "").strip()
-    if not from_username:
-        return jsonify({"ok": False, "error": "Your account has no username"}), 400
-    if not from_display_name:
-        from_display_name = from_username
-    if not from_avatar_url:
-        from_avatar_url = "https://acnhcdn.com/latest/NpcIcon/der00.png"
-
-    wave_id = "wave_" + hashlib.sha256(f"{from_username}:{to_username}:{to_session_id}:{now}:{time.time()}".encode()).hexdigest()[:16]
-    expires_at = now + 120  # Wave valid for 2 minutes
+    # Sender identity comes only from the signed-in account and its own session, never the body.
+    from_session = _presence_session_for(
+        str(request.headers.get("x-session-id") or data.get("sessionId") or "").strip(), auth_user,
+    )
 
     conn = get_db()
     try:
         _ensure_waves_table(conn)
+        to_user_id, row = _resolve_resident(conn, now, presence_id=to_presence_id)
+        to_session_id = to_presence_id if row else ""
+        if not row and to_username:
+            to_user_id, _ = _resolve_resident(conn, now, username=to_username)
+        if not to_user_id and not to_session_id:
+            return jsonify({"ok": False, "error": "That resident isn't online any more"}), 404
+
+        wave = {
+            "id": "wave_" + _secrets.token_hex(8),
+            "from_user_id": from_user_id,
+            "from_session_id": _public_presence_id(from_session) if from_session else "",
+            "to_user_id": to_user_id or None,
+            "to_session_id": to_session_id or None,
+            "created_at": now,
+        }
         conn.execute("""
             INSERT INTO user_waves (
-                id, from_username, from_display_name, from_avatar_url,
-                to_username, to_display_name, to_session_id, status, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                id, from_user_id, from_session_id, to_user_id, to_session_id, status, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
         """, (
-            wave_id, from_username, from_display_name, from_avatar_url,
-            to_username, to_display_name, to_session_id, now, expires_at
+            wave["id"], from_user_id, wave["from_session_id"], wave["to_user_id"], wave["to_session_id"],
+            now, now + WAVE_TTL_SECONDS,
         ))
         conn.commit()
 
-        wave_payload = {
-            "id": wave_id,
-            "fromUsername": from_username,
-            "fromDisplayName": from_display_name,
-            "fromAvatarUrl": from_avatar_url,
-            "toUsername": to_username,
-            "toDisplayName": to_display_name,
-            "toSessionId": to_session_id,
-            "timestamp": now * 1000,
-        }
+        wave_payload = _wave_payloads(conn, now, [wave])[0]
         # Live listeners get it instantly; otherwise it stays pending for the next heartbeat.
-        if presence_hub.publish_to([to_username, to_session_id], "wave", wave_payload):
-            conn.execute("UPDATE user_waves SET status = 'delivered' WHERE id = ?", (wave_id,))
+        if presence_hub.publish_to([_wave_account_key(to_user_id), to_session_id], "wave", wave_payload):
+            conn.execute("UPDATE user_waves SET status = 'delivered' WHERE id = ?", (wave["id"],))
             conn.commit()
         return jsonify({
             "ok": True,
@@ -8520,23 +8717,21 @@ def api_presence_send_wave():
 @app.route("/api/presence/waves", methods=["GET"])
 @app.route("/api/community/waves", methods=["GET"])
 def api_presence_poll_waves():
-    """Poll for pending waves directed to this user/session."""
+    """Poll for pending waves directed to this account/session."""
     auth_user = _current_auth_user()
     now = int(time.time())
     session_id = _presence_session_for(
         str(request.headers.get("x-session-id") or request.args.get("sessionId") or "").strip(),
         auth_user,
     )
-    username = ""
-    if auth_user:
-        username = str(auth_user.get("username") or auth_user.get("discord_name") or "").strip()
+    account_id = _auth_user_id(auth_user)
 
-    if not username and not session_id:
+    if not account_id and not session_id:
         return jsonify({"ok": True, "waves": []})
 
     conn = get_db()
     try:
-        waves = _claim_pending_waves(conn, now, username, session_id)
+        waves = _claim_pending_waves(conn, now, account_id, session_id)
 
         return jsonify({"ok": True, "success": True, "waves": waves})
     except Exception as exc:
