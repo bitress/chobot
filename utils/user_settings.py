@@ -1,12 +1,15 @@
-"""One row of settings per user id: rule acceptances, Who's online privacy, catalog language.
+"""One row of settings per user id: rule acceptances, Who's online privacy, catalog language,
+passport frame.
 
-Replaces four one-row-per-user tables, whose rows are copied in once and the old tables then
+Replaces one-row-per-user tables, whose rows are copied in once and the old tables then
 renamed to <name>_legacy:
 
     user_sub_rules_accepted    -> sub_rules_accepted_at
     user_order_rules_accepted  -> order_rules_accepted_at
     user_privacy_settings      -> hide_presence
     user_catalog_prefs         -> catalog_language
+    user_passport_progress     -> passport_frame (its streak totals are replayed from
+                                  user_checkins instead, see utils.passport_stamps)
 
 Rule acceptance is stored under every id a person goes by (Discord id and website account id,
 see utils.unified_auth.resolve_all_user_ids), so its readers take a list of ids. Revoking an
@@ -34,9 +37,14 @@ _LEGACY = (
     ("user_order_rules_accepted", "user_id, accepted_at", "order_rules_accepted_at"),
     ("user_privacy_settings", "user_id, hide_presence", "hide_presence"),
     ("user_catalog_prefs", "user_id, language", "catalog_language"),
+    ("user_passport_progress", "user_id, equipped_frame", "passport_frame"),
 )
 
+# Columns added after the table first shipped: (name, DDL)
+_ADDED_COLUMNS = (("passport_frame", "VARCHAR(32) DEFAULT NULL"),)
+
 _ready = False
+_retry_at = 0.0  # after a failed ALTER, wait before trying again
 _ready_lock = threading.Lock()
 
 
@@ -53,11 +61,11 @@ def _rollback(conn) -> None:
 
 def _ensure(conn) -> None:
     """Create the table (also declared in utils/db_models.py) and move the old tables' rows in, once per process."""
-    global _ready
-    if _ready:
+    global _ready, _retry_at
+    if _ready or time.time() < _retry_at:
         return
     with _ready_lock:
-        if _ready:
+        if _ready or time.time() < _retry_at:
             return
         conn.execute(
             "CREATE TABLE IF NOT EXISTS user_settings ("
@@ -66,9 +74,24 @@ def _ensure(conn) -> None:
             "order_rules_accepted_at VARCHAR(64) DEFAULT NULL, "
             "hide_presence INTEGER NOT NULL DEFAULT 0, "
             "catalog_language VARCHAR(16) DEFAULT NULL, "
+            "passport_frame VARCHAR(32) DEFAULT NULL, "
             "updated_at BIGINT NOT NULL DEFAULT 0)"
         )
         conn.commit()
+        for name, ddl in _ADDED_COLUMNS:
+            try:
+                conn.execute(f"SELECT {name} FROM user_settings LIMIT 0").fetchall()
+            except Exception:
+                _rollback(conn)
+                try:
+                    conn.execute(f"ALTER TABLE user_settings ADD COLUMN {name} {ddl}")
+                    conn.commit()
+                except Exception as exc:
+                    # Not ready: the old tables stay where they are and this is retried next time
+                    _rollback(conn)
+                    logger.warning("Could not add user_settings.%s (retrying in 10 minutes): %s", name, exc)
+                    _retry_at = time.time() + 600
+                    return
         for table, columns, target in _LEGACY:
             _migrate(conn, table, columns, target)
         _ready = True
@@ -223,3 +246,18 @@ def set_catalog_language(user_id, language: str) -> None:
         _ensure(conn)
         _set(conn, user_id, "catalog_language", language)
         conn.commit()
+
+
+# ── Passport frame ────────────────────────────────────────────────────────────
+
+def passport_frame(conn, user_id: str) -> Optional[str]:
+    """On the caller's connection: the passport endpoints read it inside their own transaction."""
+    _ensure(conn)
+    row = conn.execute("SELECT passport_frame FROM user_settings WHERE user_id = ?", (str(user_id),)).fetchone()
+    return row[0] if row else None
+
+
+def set_passport_frame(conn, user_id: str, frame: Optional[str]) -> None:
+    """On the caller's connection, which commits."""
+    _ensure(conn)
+    _set(conn, user_id, "passport_frame", frame)

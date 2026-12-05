@@ -98,3 +98,30 @@ def test_settings_share_one_row_and_dont_overwrite_each_other(settings):
     rows = _sql("SELECT user_id, sub_rules_accepted_at, order_rules_accepted_at, hide_presence, catalog_language "
                 "FROM user_settings")
     assert rows == [(DISCORD, None, None, 1, "EUfr")]
+
+
+def test_passport_frame_moves_in_and_older_settings_tables_get_the_column(settings):
+    # A user_settings table from before passport_frame, and the old progress table
+    _sql("DROP TABLE IF EXISTS user_settings")
+    _sql("CREATE TABLE user_settings (user_id VARCHAR(64) PRIMARY KEY, sub_rules_accepted_at VARCHAR(64), "
+         "order_rules_accepted_at VARCHAR(64), hide_presence INTEGER NOT NULL DEFAULT 0, "
+         "catalog_language VARCHAR(16), updated_at BIGINT NOT NULL DEFAULT 0)")
+    _sql("INSERT INTO user_settings (user_id, catalog_language) VALUES (?, 'JPja')", (DISCORD,))
+    _sql("CREATE TABLE user_passport_progress (user_id VARCHAR(64) PRIMARY KEY, current_streak INTEGER, "
+         "longest_streak INTEGER, total_checkins INTEGER, last_checkin_day VARCHAR(10), grace_tickets INTEGER, "
+         "equipped_frame VARCHAR(32), updated_at BIGINT)")
+    _sql("INSERT INTO user_passport_progress VALUES (?, 3, 9, 20, '2026-01-01', 1, 'leaf', 1)", (DISCORD,))
+    _sql("INSERT INTO user_passport_progress VALUES (?, 1, 1, 1, '2026-01-01', 1, NULL, 1)", (WEB,))
+
+    conn = database.connect_db()
+    try:
+        assert settings.passport_frame(conn, DISCORD) == "leaf"
+        assert settings.passport_frame(conn, WEB) is None
+        settings.set_passport_frame(conn, WEB, "gold")
+        conn.commit()
+        assert settings.passport_frame(conn, WEB) == "gold"
+    finally:
+        conn.close()
+    assert settings.catalog_language(DISCORD) == "JPja"   # the existing row kept its other settings
+    tables = _tables()
+    assert "user_passport_progress" not in tables and "user_passport_progress_legacy" in tables

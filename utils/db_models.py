@@ -575,6 +575,7 @@ class UserSettings(Base):
     # 1 = list this member in Who's online only as an anonymous resident
     hide_presence: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     catalog_language: Mapped[str | None] = mapped_column(String(16))
+    passport_frame: Mapped[str | None] = mapped_column(String(32))  # equipped frame id (utils/passport_stamps.py)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
 
 
@@ -634,20 +635,6 @@ class UserCheckin(Base):
     __table_args__ = (
         Index("ix_user_checkins_uid_day", "user_id", "day", unique=True),
     )
-
-
-class UserPassportProgress(Base):
-    """Daily streak totals and the equipped passport frame, one row per member."""
-    __tablename__ = "user_passport_progress"
-
-    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    current_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    longest_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    total_checkins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    last_checkin_day: Mapped[str | None] = mapped_column(String(10))
-    grace_tickets: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    equipped_frame: Mapped[str | None] = mapped_column(String(32))
-    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
 
 
 class UserAchievement(Base):

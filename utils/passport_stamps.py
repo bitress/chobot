@@ -3,8 +3,9 @@
 The website stamps the passport once a day from the Today page (POST /api/user/passport-stamps/check-in)
 and shows the streak and stamps on /me. Everything is decided here, on the server, from the database:
 
-    user_checkins            one row per stamped day (unique per member and day)
-    user_passport_progress   streak totals, grace tickets and the equipped frame
+    user_checkins            one row per stamped day (unique per member and day); the streak, its
+                             totals and the grace tickets are replayed from these (replay_streak)
+    user_settings            the equipped frame (passport_frame)
     user_achievements        stamps earned, kept forever once earned
 
 Streak rules
@@ -154,6 +155,40 @@ def apply_checkin(streak: Streak, day: date) -> CheckinResult:
     )
 
 
+def replay_streak(checkins) -> Streak:
+    """The streak a member's check-in history adds up to: [(day, is_grace)], any order.
+
+    Follows apply_checkin, except that a recorded grace day is taken as fact rather than decided
+    again: a missed day was covered exactly when a grace row exists for it.
+    """
+    grace_days: set[date] = set()
+    days: list[date] = []
+    for raw_day, is_grace in checkins:
+        d = _to_day(raw_day)
+        if d is None:
+            continue
+        if int(is_grace or 0):
+            grace_days.add(d)
+        else:
+            days.append(d)
+    streak = Streak()
+    for d in sorted(set(days)):
+        gap = (d - streak.last_day).days if streak.last_day else None
+        tickets = streak.grace_tickets
+        if gap == 1:
+            current = streak.current + 1
+        elif gap == 2 and (d - timedelta(days=1)) in grace_days:
+            tickets = max(0, tickets - 1)
+            current = streak.current + 1
+        else:
+            current = 1
+        if current % TICKET_EVERY_DAYS == 0 and tickets < MAX_GRACE_TICKETS:
+            tickets += 1
+        streak = Streak(current=current, longest=max(streak.longest, current), total=streak.total + 1,
+                        last_day=d, grace_tickets=tickets)
+    return streak
+
+
 def streak_status(streak: Streak, today: date) -> tuple[str, int]:
     """(status, streak to show) as seen on `today`.
 
@@ -210,36 +245,10 @@ def _to_day(value: Any) -> date | None:
 
 def load_streak(conn, user_id: str) -> tuple[Streak, str | None]:
     """(streak, equipped frame id) for a member; defaults when they have never stamped."""
-    row = conn.execute(
-        "SELECT current_streak, longest_streak, total_checkins, last_checkin_day, grace_tickets, equipped_frame "
-        "FROM user_passport_progress WHERE user_id = ?",
-        (user_id,),
-    ).fetchone()
-    if not row:
-        return Streak(), None
-    return Streak(
-        current=int(row["current_streak"] or 0),
-        longest=int(row["longest_streak"] or 0),
-        total=int(row["total_checkins"] or 0),
-        last_day=_to_day(row["last_checkin_day"]),
-        grace_tickets=int(row["grace_tickets"] if row["grace_tickets"] is not None else STARTING_GRACE_TICKETS),
-    ), row["equipped_frame"]
+    from utils import user_settings
 
-
-def _save_streak(conn, user_id: str, streak: Streak) -> None:
-    now = int(time.time())
-    conn.execute(
-        "INSERT OR IGNORE INTO user_passport_progress "
-        "(user_id, current_streak, longest_streak, total_checkins, last_checkin_day, grace_tickets, updated_at) "
-        "VALUES (?, 0, 0, 0, NULL, ?, ?)",
-        (user_id, STARTING_GRACE_TICKETS, now),
-    )
-    conn.execute(
-        "UPDATE user_passport_progress SET current_streak = ?, longest_streak = ?, total_checkins = ?, "
-        "last_checkin_day = ?, grace_tickets = ?, updated_at = ? WHERE user_id = ?",
-        (streak.current, streak.longest, streak.total,
-         streak.last_day.isoformat() if streak.last_day else None, streak.grace_tickets, now, user_id),
-    )
+    rows = conn.execute("SELECT day, is_grace FROM user_checkins WHERE user_id = ?", (user_id,)).fetchall()
+    return replay_streak((r[0], r[1]) for r in rows), user_settings.passport_frame(conn, user_id)
 
 
 def check_in(conn, user_id: str, day: date) -> CheckinResult:
@@ -262,7 +271,6 @@ def check_in(conn, user_id: str, day: date) -> CheckinResult:
             "INSERT OR IGNORE INTO user_checkins (user_id, day, is_grace, created_at) VALUES (?, ?, 1, ?)",
             (user_id, result.grace_day.isoformat(), now),
         )
-    _save_streak(conn, user_id, result.streak)
     return result
 
 
@@ -433,17 +441,9 @@ def unlocked_frames(earned: dict[str, int]) -> list[str]:
 
 def set_frame(conn, user_id: str, frame: str | None) -> None:
     """Equip a frame (or None to remove it). Caller has checked the member unlocked it, and commits."""
-    now = int(time.time())
-    conn.execute(
-        "INSERT OR IGNORE INTO user_passport_progress "
-        "(user_id, current_streak, longest_streak, total_checkins, last_checkin_day, grace_tickets, updated_at) "
-        "VALUES (?, 0, 0, 0, NULL, ?, ?)",
-        (user_id, STARTING_GRACE_TICKETS, now),
-    )
-    conn.execute(
-        "UPDATE user_passport_progress SET equipped_frame = ?, updated_at = ? WHERE user_id = ?",
-        (frame, now, user_id),
-    )
+    from utils import user_settings
+
+    user_settings.set_passport_frame(conn, user_id, frame)
 
 
 def notify_new_stamps(user_id: str, stamps: list[Stamp]) -> None:
