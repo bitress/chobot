@@ -7426,11 +7426,10 @@ def _presence_day(now: int) -> str:
 
 def _record_site_visit(conn, now: int) -> None:
     """Count one visit when a session first appears (not on every route change)."""
-    conn.execute(
-        "INSERT INTO site_visit_daily (day, visits) VALUES (?, 1) "
-        "ON CONFLICT(day) DO UPDATE SET visits = visits + 1",
-        (_presence_day(now),),
-    )
+    from utils.db_core import upsert
+    from utils.db_models import SiteVisitDaily as V
+    conn.run(upsert(V, {"day": _presence_day(now), "visits": 1}, key=["day"],
+                    update=lambda new: {"visits": V.visits + 1}))
 
 
 _COMMUNITY_COUNT_TTL = 300
@@ -7546,11 +7545,10 @@ def api_community_event():
         _community_event_hits.clear()
     try:
         with connect_db() as conn:
-            conn.execute(
-                "INSERT INTO community_event_daily (day, kind, events) VALUES (?, ?, 1) "
-                "ON CONFLICT(day, kind) DO UPDATE SET events = events + 1",
-                (_presence_day(int(now)), kind),
-            )
+            from utils.db_core import upsert
+            from utils.db_models import CommunityEventDaily as E
+            conn.run(upsert(E, {"day": _presence_day(int(now)), "kind": kind, "events": 1}, key=["day", "kind"],
+                            update=lambda new: {"events": E.events + 1}))
             conn.commit()
     except Exception as exc:
         logger.warning("Community event %s not counted: %s", kind, exc)

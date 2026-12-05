@@ -31,6 +31,7 @@ from api.control_panel import _get_current_user
 from utils.config import Config
 from utils.dashboard_access import FULL, dashboard_access
 from utils.database import connect_db
+from utils import settings_store
 
 logger = logging.getLogger("Announcements")
 
@@ -261,8 +262,7 @@ def _row_out(row: Any, *, admin: bool = False) -> dict[str, Any]:
 
 def _ensure_seeded(conn) -> None:
     """Insert the formerly hardcoded entries once. A settings flag stops them coming back after a delete."""
-    flag = conn.execute("SELECT value FROM settings WHERE key = ?", (SEEDED_KEY,)).fetchone()
-    if flag:
+    if settings_store.get(conn, SEEDED_KEY) is not None:
         return
     now = int(time.time())
     for entry in SEED:
@@ -274,10 +274,7 @@ def _ensure_seeded(conn) -> None:
             (clean["id"], clean["status"], clean["priority"], clean["added_at"],
              json.dumps(clean["content"], ensure_ascii=False), now, now, "system", "Imported"),
         )
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (SEEDED_KEY, str(now)),
-    )
+    settings_store.put(conn, SEEDED_KEY, str(now))
     conn.commit()
 
 

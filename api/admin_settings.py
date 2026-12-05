@@ -24,6 +24,7 @@ from api.control_panel import _get_current_user
 from utils.dashboard_access import can_manage_settings
 from utils.database import connect_db
 from utils.ops_status import AD_PROVIDERS
+from utils import settings_store
 
 logger = logging.getLogger("AdminSettings")
 
@@ -149,8 +150,8 @@ def _audit(conn, action: str, key: str, details: dict) -> None:
 
 
 def _current(conn, key: str) -> str | None:
-    row = conn.execute('SELECT value FROM settings WHERE "key" = ?', (key,)).fetchone()
-    return None if row is None else str(row[0] if row[0] is not None else "")
+    value = settings_store.get(conn, key)
+    return None if value is None else str(value)
 
 
 def _bad_key(key: str):
@@ -169,10 +170,10 @@ def _bad_key(key: str):
 def list_settings():
     conn = connect_db()
     try:
-        rows = conn.execute('SELECT "key", value FROM settings ORDER BY "key"').fetchall()
+        rows = settings_store.all_settings(conn)
     finally:
         conn.close()
-    return jsonify({"settings": [_row_out(str(r[0]), str(r[1] if r[1] is not None else "")) for r in rows]})
+    return jsonify({"settings": [_row_out(str(k), str(v if v is not None else "")) for k, v in rows]})
 
 
 @admin_settings_bp.route("/<key>", methods=["PUT"])
@@ -202,10 +203,7 @@ def save_setting(key: str):
             return jsonify({"error": msg, "code": "conflict", "current": old}), 409
         if old == value:
             return jsonify({"success": True, "setting": _row_out(key, value), "changed": False})
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, value),
-        )
+        settings_store.put(conn, key, value)
         _audit(conn, "SETTING_CREATE" if old is None else "SETTING_UPDATE", key,
                {"old": _clip(old), "new": _clip(value)})
         conn.commit()
@@ -232,7 +230,7 @@ def delete_setting(key: str):
         old = _current(conn, key)
         if old is None:
             return jsonify({"error": "Setting not found", "code": "not_found"}), 404
-        conn.execute('DELETE FROM settings WHERE "key" = ?', (key,))
+        settings_store.remove(conn, key)
         _audit(conn, "SETTING_DELETE", key, {"old": _clip(old)})
         conn.commit()
     except Exception:

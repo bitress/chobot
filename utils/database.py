@@ -93,12 +93,45 @@ class Cursor:
         return [col[0] for col in self._cursor.description or []]
 
 
+class CoreCursor:
+    """A SQLAlchemy result shaped like Cursor: rows answer row["col"], row[0] and row.get()."""
+
+    def __init__(self, result):
+        self._result = result
+        self._keys = list(result.keys()) if result.returns_rows else []
+
+    @property
+    def rowcount(self):
+        return self._result.rowcount
+
+    @property
+    def lastrowid(self):
+        return getattr(self._result, "lastrowid", None)
+
+    def fetchone(self):
+        row = self._result.fetchone()
+        return None if row is None else Row(row, self._keys)
+
+    def fetchall(self):
+        return [Row(row, self._keys) for row in self._result.fetchall()]
+
+    def scalar(self):
+        return self._result.scalar()
+
+
 class Connection:
-    def __init__(self, raw_conn, dialect: str):
-        self._conn = raw_conn
+    """One pooled connection for hand-written SQL (execute) and SQLAlchemy Core (run).
+
+    Both go through the same DBAPI connection, so they share one transaction: a function moved
+    to Core can still be called with a connection the caller opened. execute() rewrites SQLite
+    SQL for MySQL (_adapt_sql); run() needs no rewriting, SQLAlchemy compiles for the database.
+    """
+
+    def __init__(self, sa_conn, dialect: str):
+        self._sa = sa_conn
+        self._conn = sa_conn.connection  # the pooled DBAPI connection under it
         self._dialect = dialect
         self._last_rowcount = 0
-        self.row_factory = None
 
     def __enter__(self):
         return self
@@ -143,6 +176,23 @@ class Connection:
                         continue
                 raise
 
+    def run(self, statement, params: dict | list[dict] | None = None):
+        """Execute a SQLAlchemy Core statement (select/insert/update/delete, or upsert())."""
+        retries = 3
+        while True:
+            try:
+                result = self._sa.execute(statement, params) if params is not None else self._sa.execute(statement)
+                self._last_rowcount = result.rowcount
+                return CoreCursor(result)
+            except Exception as e:
+                if "database is locked" in str(e).lower() and retries > 1:
+                    self.rollback()
+                    retries -= 1
+                    import time
+                    time.sleep(0.15)
+                    continue
+                raise
+
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]):
         rows = list(seq_of_params)
         if not rows:
@@ -154,15 +204,21 @@ class Connection:
         return last_cur
 
     def commit(self):
+        # SQLAlchemy only commits a transaction it began (run()); execute() writes go straight
+        # to the DBAPI connection, so commit that too (a no-op when nothing is pending).
+        if self._sa.in_transaction():
+            self._sa.commit()
         self._conn.commit()
 
     def rollback(self):
+        if self._sa.in_transaction():
+            self._sa.rollback()
         self._conn.rollback()
 
     def close(self):
         # Returning the connection to the pool already rolls back (reset_on_return="rollback"),
         # so an explicit rollback here was a second round-trip on every request.
-        self._conn.close()
+        self._sa.close()
 
 
 class StaticCursor:
@@ -255,6 +311,10 @@ class AsyncConnection:
 
     async def execute(self, sql: str, params: Iterable[Any] | None = None):
         cursor = await _run_db("work", self._get_connection().execute, sql, params)
+        return AsyncCursor(cursor)
+
+    async def run(self, statement, params: dict | list[dict] | None = None):
+        cursor = await _run_db("work", self._get_connection().run, statement, params)
         return AsyncCursor(cursor)
 
     async def commit(self):
@@ -413,7 +473,7 @@ def create_model_table(name: str) -> None:
 
 def connect_db(*_, **__) -> Connection:
     ensure_schema()
-    return Connection(get_engine().raw_connection(), get_backend())
+    return Connection(get_engine().connect(), get_backend())
 
 
 def connect_async_db(*_, **__) -> AsyncConnection:

@@ -12,6 +12,7 @@ from typing import Any
 
 from utils.config import Config
 from utils.database import DEFAULT_SQLITE_PATH, connect_db, get_backend
+from utils import settings_store
 from utils.db_migration import backup_sqlite_database
 
 APP_STARTED_AT = time.time()
@@ -109,12 +110,7 @@ def get_maintenance_settings() -> dict[str, Any]:
     try:
         db = connect_db()
         try:
-            rows = db.execute(
-                "SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
-                tuple(MAINTENANCE_KEYS),
-            ).fetchall()
-            for row in rows:
-                values[row["key"]] = row["value"]
+            values.update(settings_store.get_many(db, MAINTENANCE_KEYS))
         finally:
             db.close()
     except Exception:
@@ -147,9 +143,9 @@ def get_ad_config() -> dict[str, str]:
     try:
         db = connect_db()
         try:
-            row = db.execute("SELECT value FROM settings WHERE key = ?", ("ad_provider",)).fetchone()
-            if row:
-                value = str(row["value"] or "").strip().lower()
+            stored = settings_store.get(db, "ad_provider")
+            if stored is not None:
+                value = str(stored or "").strip().lower()
                 if value in AD_PROVIDERS:
                     provider = value
         finally:
@@ -179,10 +175,7 @@ def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
     db = connect_db()
     try:
         for key, value in updates.items():
-            db.execute(
-                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
-            )
+            settings_store.put(db, key, value)
         db.commit()
     except Exception:
         db.rollback()
@@ -223,9 +216,8 @@ def set_island_notices(keys: list[str], notice: dict[str, Any] | None) -> dict[s
     """
     db = connect_db()
     try:
-        row = db.execute("SELECT value FROM settings WHERE key = ?", ("maintenance_islands",)).fetchone()
         try:
-            islands = json.loads((row["value"] if row else None) or "{}")
+            islands = json.loads(settings_store.get(db, "maintenance_islands") or "{}")
         except Exception:
             islands = {}
         if not isinstance(islands, dict):
@@ -248,10 +240,7 @@ def set_island_notices(keys: list[str], notice: dict[str, Any] | None) -> dict[s
                 islands[key] = entry
             else:
                 islands.pop(key, None)
-        db.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            ("maintenance_islands", json.dumps(islands)),
-        )
+        settings_store.put(db, "maintenance_islands", json.dumps(islands))
         db.commit()
     except Exception:
         db.rollback()

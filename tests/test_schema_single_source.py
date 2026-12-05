@@ -3,6 +3,7 @@
 import pathlib
 import re
 
+import pytest
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -58,3 +59,18 @@ def test_schema_builds_on_sqlite_and_compiles_for_mysql():
         str(CreateTable(table).compile(dialect=mysql.dialect()))
         for index in table.indexes:
             str(CreateIndex(index).compile(dialect=mysql.dialect()))
+
+
+# Upserts written as SQLite SQL only work on MySQL through the regex rewrite in utils/database.py
+# (_adapt_sql). New code uses utils/db_core.upsert() / insert_ignore(); this count may only go down.
+DIALECT_UPSERTS_LEFT = 44
+
+
+def test_no_new_hand_written_upserts():
+    pattern = re.compile(r"ON CONFLICT|INSERT OR (?:IGNORE|REPLACE)|\bREPLACE INTO")
+    found = sum(len(pattern.findall(text)) for rel, text in _app_files()
+                if rel not in {"utils/database.py", "utils/db_core.py"})
+    assert found <= DIALECT_UPSERTS_LEFT, (
+        f"{found} hand-written upserts (limit {DIALECT_UPSERTS_LEFT}): use utils.db_core.upsert / insert_ignore")
+    if found < DIALECT_UPSERTS_LEFT:
+        pytest.fail(f"Down to {found}: lower DIALECT_UPSERTS_LEFT in this file to {found}")

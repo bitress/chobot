@@ -14,7 +14,13 @@ import logging
 import time
 from collections import defaultdict
 
+from sqlalchemy import select
+
+from utils.db_core import upsert
+from utils.db_models import CodeSharingAlert, DodoRevealMessage, IslandVisit
 from utils.helpers import clean_text
+
+ALERTS = CodeSharingAlert.__table__
 
 logger = logging.getLogger("CodeSharing")
 
@@ -35,19 +41,18 @@ def find_suspects(now: int | None = None) -> list[dict]:
 
     now = int(now or time.time())
     since = now - WINDOW_DAYS * 86400
-    ph = ",".join("?" for _ in STRANGER_VERDICTS)
     with connect_db() as conn:
-        visits = conn.execute(
-            f"SELECT id, ign, origin_island, destination, timestamp, user_id FROM island_visits "
-            f"WHERE timestamp >= ? AND logger_verdict IN ({ph})",
-            (since, *STRANGER_VERDICTS),
+        v = IslandVisit.__table__.c
+        visits = conn.run(
+            select(v.id, v.ign, v.origin_island, v.destination, v.timestamp, v.user_id)
+            .where(v.timestamp >= since, v.logger_verdict.in_(STRANGER_VERDICTS))
         ).fetchall()
         if not visits:
             return []
-        reveals = conn.execute(
-            "SELECT user_id, island_clean, created_at, nickname, username FROM dodo_reveal_messages "
-            "WHERE created_at >= ?",
-            (since - LEAD_SECONDS,),
+        r = DodoRevealMessage.__table__.c
+        reveals = conn.run(
+            select(r.user_id, r.island_clean, r.created_at, r.nickname, r.username)
+            .where(r.created_at >= since - LEAD_SECONDS)
         ).fetchall()
 
     by_island: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
@@ -96,19 +101,16 @@ def new_reports(now: int | None = None) -> list[dict]:
     with connect_db() as conn:
         for s in suspects:
             count = len(s["strangers"])
-            row = conn.execute(
-                "SELECT strangers, alerted_at FROM code_sharing_alerts WHERE revealer_id = ?", (s["revealer_id"],),
+            row = conn.run(
+                select(ALERTS.c.strangers, ALERTS.c.alerted_at).where(ALERTS.c.revealer_id == s["revealer_id"])
             ).fetchone()
             if row:
                 prev, alerted_at = int(row[0] or 0), int(row[1] or 0)
                 fresh_week = now - alerted_at >= WINDOW_DAYS * 86400
                 if count < prev + REALERT_GROWTH and not fresh_week:
                     continue
-                conn.execute("UPDATE code_sharing_alerts SET strangers = ?, alerted_at = ? WHERE revealer_id = ?",
-                             (count, now, s["revealer_id"]))
-            else:
-                conn.execute("INSERT INTO code_sharing_alerts (revealer_id, strangers, alerted_at) VALUES (?, ?, ?)",
-                             (s["revealer_id"], count, now))
+            conn.run(upsert(ALERTS, {"revealer_id": s["revealer_id"], "strangers": count, "alerted_at": now},
+                            key=["revealer_id"]))
             out.append(s)
         conn.commit()
     return out

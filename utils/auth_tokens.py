@@ -9,7 +9,13 @@ import secrets
 import threading
 import time
 
+from sqlalchemy import delete, insert, select
+
 from utils.config import Config
+from utils.db_models import AuthToken, UserProviderLink
+
+T = AuthToken.__table__
+LINKS = UserProviderLink.__table__
 
 logger = logging.getLogger("AuthTokens")
 
@@ -31,25 +37,25 @@ def _session_user_id(user_data: dict) -> str | None:
     return uid[:128] or None
 
 
+def _delete_token(token: str):
+    return delete(T).where(T.c.token_hash == _token_hash(token))
+
+
 def _save_token(token: str, user_data: dict, expires_at: int) -> None:
     try:
         from utils.database import connect_db
 
         conn = connect_db()
         try:
-            conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
-            values = (
-                _token_hash(token),
-                json.dumps(user_data, separators=(",", ":")),
-                expires_at,
-                int(time.time()),
-            )
-            conn.execute(
-                "INSERT INTO auth_tokens (token_hash, user_json, expires_at, created_at, user_id) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (*values, _session_user_id(user_data)),
-            )
-            conn.execute("DELETE FROM auth_tokens WHERE expires_at <= ?", (int(time.time()),))
+            conn.run(_delete_token(token))
+            conn.run(insert(T).values(
+                token_hash=_token_hash(token),
+                user_json=json.dumps(user_data, separators=(",", ":")),
+                expires_at=expires_at,
+                created_at=int(time.time()),
+                user_id=_session_user_id(user_data),
+            ))
+            conn.run(delete(T).where(T.c.expires_at <= int(time.time())))
             conn.commit()
         finally:
             conn.close()
@@ -63,15 +69,14 @@ def _load_token(token: str) -> dict | None:
 
         conn = connect_db()
         try:
-            row = conn.execute(
-                "SELECT user_json, expires_at FROM auth_tokens WHERE token_hash = ?",
-                (_token_hash(token),),
+            row = conn.run(
+                select(T.c.user_json, T.c.expires_at).where(T.c.token_hash == _token_hash(token))
             ).fetchone()
             if not row:
                 return None
             expires_at = int(row["expires_at"])
             if time.time() > expires_at:
-                conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
+                conn.run(_delete_token(token))
                 conn.commit()
                 return None
             user = json.loads(row["user_json"])
@@ -133,15 +138,12 @@ def update_auth_user(token: str, user_data: dict) -> None:
 
             conn = connect_db()
             try:
-                row = conn.execute(
-                    "SELECT expires_at FROM auth_tokens WHERE token_hash = ?",
-                    (_token_hash(token),),
-                ).fetchone()
+                row = conn.run(select(T.c.expires_at).where(T.c.token_hash == _token_hash(token))).fetchone()
                 if not row:
                     return
                 expires_at = int(row["expires_at"])
                 if time.time() > expires_at:
-                    conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
+                    conn.run(_delete_token(token))
                     conn.commit()
                     return
                 with _auth_tokens_lock:
@@ -173,9 +175,9 @@ def _account_ids_for(conn, user_or_discord_id: str) -> set[str]:
     its Discord link belongs to, which differs when the account began on Patreon or Twitch."""
     ids = {user_or_discord_id}
     try:
-        row = conn.execute(
-            "SELECT unified_user_id FROM user_provider_links WHERE provider = 'discord' AND provider_user_id = ?",
-            (user_or_discord_id,),
+        row = conn.run(
+            select(LINKS.c.unified_user_id)
+            .where(LINKS.c.provider == "discord", LINKS.c.provider_user_id == user_or_discord_id)
         ).fetchone()
         if row and row["unified_user_id"]:
             ids.add(str(row["unified_user_id"]))
@@ -201,12 +203,10 @@ def revoke_user_auth_tokens(discord_id: int | str) -> int:
         conn = connect_db()
         try:
             account_ids = _account_ids_for(conn, did)
-            ph = ",".join("?" * len(account_ids))
-            hashes = [r["token_hash"] for r in conn.execute(
-                f"SELECT token_hash FROM auth_tokens WHERE user_id IN ({ph})", tuple(account_ids)).fetchall()]
-            for h in hashes:
-                conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (h,))
+            hashes = [r["token_hash"] for r in conn.run(
+                select(T.c.token_hash).where(T.c.user_id.in_(account_ids))).fetchall()]
             if hashes:
+                conn.run(delete(T).where(T.c.token_hash.in_(hashes)))
                 conn.commit()
             revoked_in_db = len(hashes)
         finally:
@@ -235,7 +235,7 @@ def revoke_auth_token(token: str) -> None:
 
         conn = connect_db()
         try:
-            conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
+            conn.run(_delete_token(token))
             conn.commit()
         finally:
             conn.close()

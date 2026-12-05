@@ -12,6 +12,12 @@ import threading
 import time
 from typing import Iterable
 
+from sqlalchemy import delete, func, select
+
+from utils.db_core import insert_ignore
+from utils.db_models import UserItem
+
+T = UserItem.__table__
 logger = logging.getLogger("UserItems")
 
 COLLECTION = "collection"
@@ -80,35 +86,33 @@ def _clean(item_id) -> str:
 def items(conn, user_id: str, kind: str) -> list[str]:
     """The list's item ids, oldest first."""
     ensure(conn)
-    rows = conn.execute(
-        "SELECT item_id FROM user_items WHERE user_id = ? AND list_name = ? ORDER BY id ASC", (user_id, kind),
+    rows = conn.run(
+        select(T.c.item_id).where(T.c.user_id == user_id, T.c.list_name == kind).order_by(T.c.id)
     ).fetchall()
     return [r[0] for r in rows if r[0]]
 
 
 def count(conn, user_id: str, kind: str) -> int:
     ensure(conn)
-    row = conn.execute("SELECT COUNT(*) FROM user_items WHERE user_id = ? AND list_name = ?", (user_id, kind)).fetchone()
-    return int(row[0] or 0) if row else 0
+    return int(conn.run(
+        select(func.count()).select_from(T).where(T.c.user_id == user_id, T.c.list_name == kind)
+    ).scalar() or 0)
 
 
 def add(conn, user_id: str, kind: str, item_id, created_at: str) -> None:
     ensure(conn)
-    conn.execute(
-        "INSERT OR IGNORE INTO user_items (user_id, list_name, item_id, created_at) VALUES (?, ?, ?, ?)",
-        (user_id, kind, _clean(item_id), created_at),
-    )
+    conn.run(insert_ignore(T, {"user_id": user_id, "list_name": kind, "item_id": _clean(item_id),
+                               "created_at": created_at}))
 
 
 def remove(conn, user_id: str, kind: str, item_id) -> None:
     ensure(conn)
-    conn.execute("DELETE FROM user_items WHERE user_id = ? AND list_name = ? AND item_id = ?",
-                 (user_id, kind, _clean(item_id)))
+    conn.run(delete(T).where(T.c.user_id == user_id, T.c.list_name == kind, T.c.item_id == _clean(item_id)))
 
 
 def clear(conn, user_id: str, kind: str) -> None:
     ensure(conn)
-    conn.execute("DELETE FROM user_items WHERE user_id = ? AND list_name = ?", (user_id, kind))
+    conn.run(delete(T).where(T.c.user_id == user_id, T.c.list_name == kind))
 
 
 def replace(conn, user_id: str, kind: str, item_ids: Iterable, created_at: str) -> None:

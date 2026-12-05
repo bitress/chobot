@@ -26,6 +26,7 @@ from rapidfuzz import fuzz as rf_fuzz
 
 from utils.config import Config
 from utils.database import connect_db, connect_async_db, ensure_schema
+from utils import settings_store
 from utils.helpers import normalize_text, get_best_suggestions, clean_text
 from utils.island_access import configured_subscription_role_ids, is_mod, resolved_island_required_roles
 from utils.nookipedia import NookipediaClient
@@ -165,8 +166,7 @@ def _get_setting(key: str, default: str = "") -> str:
     """Retrieve a setting value from the DB."""
     try:
         with connect_db() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-            return row[0] if row else default
+            return settings_store.get(conn, key, default)
     except Exception as exc:
         logger.error(f"[DISCORD] Failed to get setting '{key}': {exc}")
         return default
@@ -176,10 +176,7 @@ def _set_setting(key: str, value: str) -> None:
     """Save a setting value to the DB."""
     try:
         with connect_db() as conn:
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
-            )
+            settings_store.put(conn, key, value)
             conn.commit()
     except Exception as exc:
         logger.error(f"[DISCORD] Failed to set setting '{key}': {exc}")

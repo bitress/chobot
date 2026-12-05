@@ -26,6 +26,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import connect_db
+from utils import settings_store
 
 logger = logging.getLogger("ChoBait")
 
@@ -112,8 +113,8 @@ def _normalize(raw: dict | None) -> dict[str, Any]:
 def load_all_configs() -> dict[int, dict[str, Any]]:
     out: dict[int, dict[str, Any]] = {}
     with connect_db() as conn:
-        rows = conn.execute("SELECT key, value FROM settings WHERE key LIKE ?", (SETTING_PREFIX + "%",)).fetchall()
-    for key, value in rows:
+        rows = settings_store.with_prefix(conn, SETTING_PREFIX)
+    for key, value in rows.items():
         try:
             out[int(str(key)[len(SETTING_PREFIX):])] = _normalize(json.loads(value))
         except (ValueError, TypeError) as exc:
@@ -123,10 +124,7 @@ def load_all_configs() -> dict[int, dict[str, Any]]:
 
 def save_config(guild_id: int, cfg: dict[str, Any]) -> None:
     with connect_db() as conn:
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (f"{SETTING_PREFIX}{guild_id}", json.dumps(cfg, separators=(",", ":"))),
-        )
+        settings_store.put(conn, f"{SETTING_PREFIX}{guild_id}", json.dumps(cfg, separators=(",", ":")))
         conn.commit()
 
 

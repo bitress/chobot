@@ -25,11 +25,17 @@ import threading
 import time
 from typing import Iterable, Optional
 
+from sqlalchemy import case, func, select, update
+
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import UserSettings
+
+S = UserSettings.__table__
 
 logger = logging.getLogger("UserSettings")
 
-RULE_COLUMNS = {"sub": "sub_rules_accepted_at", "order": "order_rules_accepted_at"}
+RULE_COLUMNS = {"sub": S.c.sub_rules_accepted_at, "order": S.c.order_rules_accepted_at}
 
 # (old table, its columns, the user_settings column they fill)
 _LEGACY = (
@@ -39,8 +45,6 @@ _LEGACY = (
     ("user_catalog_prefs", "user_id, language", "catalog_language"),
     ("user_passport_progress", "user_id, equipped_frame", "passport_frame"),
 )
-
-# Columns added after the table first shipped: (name, DDL)
 
 _ready = False
 _ready_lock = threading.Lock()
@@ -78,9 +82,11 @@ def _migrate(conn, table: str, columns: str, target: str) -> None:
         return
     # Fill only what the new table doesn't have yet: another process may have written it already
     if target == "hide_presence":
-        update = "hide_presence = CASE WHEN hide_presence = 1 THEN 1 ELSE excluded.hide_presence END"
+        def fill(new):
+            return {"hide_presence": case((S.c.hide_presence == 1, 1), else_=new["hide_presence"])}
     else:
-        update = f"{target} = COALESCE({target}, excluded.{target})"
+        def fill(new):
+            return {target: func.coalesce(S.c[target], new[target])}
     try:
         now = int(time.time())
         for row in rows:
@@ -89,11 +95,7 @@ def _migrate(conn, table: str, columns: str, target: str) -> None:
                 continue
             if target == "hide_presence":
                 value = 1 if int(value or 0) else 0
-            conn.execute(
-                f"INSERT INTO user_settings (user_id, {target}, updated_at) VALUES (?, ?, ?) "
-                f"ON CONFLICT(user_id) DO UPDATE SET {update}",
-                (uid[:64], value, now),
-            )
+            conn.run(upsert(S, {"user_id": uid[:64], target: value, "updated_at": now}, key=["user_id"], update=fill))
         conn.commit()
     except Exception as exc:
         _rollback(conn)
@@ -112,11 +114,7 @@ def _migrate(conn, table: str, columns: str, target: str) -> None:
 
 
 def _set(conn, user_id: str, column: str, value) -> None:
-    conn.execute(
-        f"INSERT INTO user_settings (user_id, {column}, updated_at) VALUES (?, ?, ?) "
-        f"ON CONFLICT(user_id) DO UPDATE SET {column} = excluded.{column}, updated_at = excluded.updated_at",
-        (str(user_id)[:64], value, int(time.time())),
-    )
+    conn.run(upsert(S, {"user_id": str(user_id)[:64], column: value, "updated_at": int(time.time())}, key=["user_id"]))
 
 
 # ── Rule acceptance ───────────────────────────────────────────────────────────
@@ -129,12 +127,7 @@ def rules_accepted_at(kind: str, user_ids: Iterable) -> Optional[str]:
         return None
     with connect_db() as conn:
         _ensure(conn)
-        row = conn.execute(
-            f"SELECT {column} FROM user_settings WHERE user_id IN ({','.join('?' * len(ids))}) "
-            f"AND {column} IS NOT NULL LIMIT 1",
-            ids,
-        ).fetchone()
-    return row[0] if row else None
+        return conn.run(select(column).where(S.c.user_id.in_(ids), column.is_not(None)).limit(1)).scalar()
 
 
 def rules_acceptances(kind: str, user_ids: Iterable) -> list[dict]:
@@ -145,11 +138,7 @@ def rules_acceptances(kind: str, user_ids: Iterable) -> list[dict]:
         return []
     with connect_db() as conn:
         _ensure(conn)
-        rows = conn.execute(
-            f"SELECT user_id, {column} FROM user_settings WHERE user_id IN ({','.join('?' * len(ids))}) "
-            f"AND {column} IS NOT NULL",
-            ids,
-        ).fetchall()
+        rows = conn.run(select(S.c.user_id, column).where(S.c.user_id.in_(ids), column.is_not(None))).fetchall()
     return [{"user_id": str(r[0]), "accepted_at": r[1]} for r in rows]
 
 
@@ -158,7 +147,7 @@ def accept_rules(kind: str, user_ids: Iterable, accepted_at: str) -> None:
     with connect_db() as conn:
         _ensure(conn)
         for uid in _ids(user_ids):
-            _set(conn, uid, column, accepted_at)
+            _set(conn, uid, column.name, accepted_at)
         conn.commit()
 
 
@@ -170,7 +159,7 @@ def restore_rules(kind: str, acceptances: Iterable[dict]) -> bool:
         _ensure(conn)
         for item in acceptances or []:
             if item.get("user_id") and item.get("accepted_at"):
-                _set(conn, item["user_id"], column, item["accepted_at"])
+                _set(conn, item["user_id"], column.name, item["accepted_at"])
                 restored = True
         conn.commit()
     return restored
@@ -183,10 +172,7 @@ def revoke_rules(kind: str, user_ids: Iterable) -> None:
         return
     with connect_db() as conn:
         _ensure(conn)
-        conn.execute(
-            f"UPDATE user_settings SET {column} = NULL, updated_at = ? WHERE user_id IN ({','.join('?' * len(ids))})",
-            (int(time.time()), *ids),
-        )
+        conn.run(update(S).where(S.c.user_id.in_(ids)).values({column: None, S.c.updated_at: int(time.time())}))
         conn.commit()
 
 
@@ -195,8 +181,8 @@ def revoke_rules(kind: str, user_ids: Iterable) -> None:
 def hide_presence(user_id: str) -> bool:
     with connect_db() as conn:
         _ensure(conn)
-        row = conn.execute("SELECT hide_presence FROM user_settings WHERE user_id = ?", (str(user_id),)).fetchone()
-    return bool(row and int(row[0] or 0))
+        value = conn.run(select(S.c.hide_presence).where(S.c.user_id == str(user_id))).scalar()
+    return bool(int(value or 0))
 
 
 def set_hide_presence(conn, user_id: str, hide: bool) -> None:
@@ -210,8 +196,7 @@ def set_hide_presence(conn, user_id: str, hide: bool) -> None:
 def catalog_language(user_id) -> Optional[str]:
     with connect_db() as conn:
         _ensure(conn)
-        row = conn.execute("SELECT catalog_language FROM user_settings WHERE user_id = ?", (str(user_id),)).fetchone()
-    return row[0] if row else None
+        return conn.run(select(S.c.catalog_language).where(S.c.user_id == str(user_id))).scalar()
 
 
 def set_catalog_language(user_id, language: str) -> None:
@@ -226,8 +211,7 @@ def set_catalog_language(user_id, language: str) -> None:
 def passport_frame(conn, user_id: str) -> Optional[str]:
     """On the caller's connection: the passport endpoints read it inside their own transaction."""
     _ensure(conn)
-    row = conn.execute("SELECT passport_frame FROM user_settings WHERE user_id = ?", (str(user_id),)).fetchone()
-    return row[0] if row else None
+    return conn.run(select(S.c.passport_frame).where(S.c.user_id == str(user_id))).scalar()
 
 
 def set_passport_frame(conn, user_id: str, frame: Optional[str]) -> None:
