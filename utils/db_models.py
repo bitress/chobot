@@ -327,9 +327,8 @@ class UserPublicPassport(Base):
     favourite_shows_films: Mapped[str | None] = mapped_column(String(255))
     about_you: Mapped[str | None] = mapped_column(Text)
     favourite_villagers: Mapped[str | None] = mapped_column(Text)
-    primary_ign: Mapped[str | None] = mapped_column(String(64))
-    primary_island: Mapped[str | None] = mapped_column(String(64))
-    avatar_url: Mapped[str | None] = mapped_column(Text)
+    # The avatar, subscriber tier and character shown on a passport are read from the account and
+    # its default saved character (api/flask_api.py _passport_derived), not stored here.
     updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
     __table_args__ = (

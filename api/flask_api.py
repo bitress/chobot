@@ -7119,20 +7119,46 @@ _RESERVED_HANDLES = frozenset({
 # can keep saving it, but any new or changed handle must match this.
 _HANDLE_RE = re.compile(r"[a-z0-9]{5,30}")
 _LEGACY_HANDLE_RE = re.compile(r"[a-z0-9_-]{3,30}")
-_PASSPORT_COLUMNS_READY = False
 
 
-def _ensure_passport_columns(conn) -> None:
-    """Older passport tables predate the subscriber tier column."""
-    global _PASSPORT_COLUMNS_READY
-    if _PASSPORT_COLUMNS_READY:
-        return
+def _default_character(conn, ids) -> dict | None:
+    """The account's default saved character (else its most recently updated one)."""
+    ids = [i for i in dict.fromkeys(str(i) for i in ids) if i]
+    if not ids:
+        return None
+    row = conn.execute(
+        f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({','.join('?' * len(ids))}) "
+        f"ORDER BY is_default DESC, updated_at DESC LIMIT 1",
+        tuple(ids),
+    ).fetchone()
+    return {"ign": row["ign"] or "", "island": row["island_name"] or ""} if row else None
+
+
+def _passport_derived(conn, user_id: str) -> dict:
+    """What a passport shows about its owner without storing it: account avatar, subscriber tier and
+    default character. Passports used to copy these in when saved, so they went stale."""
+    from api.sub_islands import get_user_paid_tier
+    from utils.unified_auth import get_unified_account_by_id, resolve_all_user_ids
+
+    ids = resolve_all_user_ids(user_id) or [user_id]
+    account = None
+    for uid in ids:
+        account = get_unified_account_by_id(uid)
+        if account:
+            break
     try:
-        conn.execute("ALTER TABLE user_public_passports ADD COLUMN sub_tier INTEGER DEFAULT 0")
-        conn.commit()
-    except Exception:
-        pass  # column already exists
-    _PASSPORT_COLUMNS_READY = True
+        character = _default_character(conn, ids)
+    except Exception as exc:
+        logger.debug("Default character lookup for %s failed: %s", user_id, exc)
+        character = None
+    tier = int(get_user_paid_tier(account) or 0) if account else 0
+    return {
+        "avatarUrl": (account or {}).get("avatar") or "",
+        "primaryIgn": (character or {}).get("ign") or "",
+        "primaryIsland": (character or {}).get("island") or "",
+        "subTier": tier,
+        "isSubscriber": tier > 0,
+    }
 
 
 def _handle_problem(conn, handle: str, user_id: str) -> tuple[str, int] | None:
@@ -7154,13 +7180,6 @@ def _handle_problem(conn, handle: str, user_id: str) -> tuple[str, int] | None:
     if taken:
         return "That username is already taken.", 409
     return None
-
-
-def _passport_sub_tier(user: dict | None) -> int:
-    from api.sub_islands import get_user_paid_tier as get_user_sub_tier
-    # Only a real tier role counts. The user payload's bare "is_subscriber" flag is a loose
-    # access hint (set for staff and by heuristics), so it must not invent a ChoTato tier.
-    return int(get_user_sub_tier(user) or 0) if user else 0
 
 
 @app.route("/api/passport/username-available", methods=["GET"])
@@ -7195,7 +7214,6 @@ def api_user_passport():
 
     conn = get_db()
     try:
-        _ensure_passport_columns(conn)
         if request.method == "DELETE":
             if not auth_user:
                 return jsonify({"ok": False, "error": "Authentication required"}), 401
@@ -7232,11 +7250,7 @@ def api_user_passport():
                 "favouriteShowsFilms": row["favourite_shows_films"] or "",
                 "aboutYou": row["about_you"] or "",
                 "favouriteVillagers": json.loads(row["favourite_villagers"] or "[]"),
-                "primaryIgn": row["primary_ign"] or "",
-                "primaryIsland": row["primary_island"] or "",
-                "avatarUrl": row.get("avatar_url") or "",
-                "subTier": int(row.get("sub_tier") or 0),
-                "isSubscriber": int(row.get("sub_tier") or 0) > 0,
+                **_passport_derived(conn, user_id),
                 "updatedAt": row["updated_at"],
             }
             return jsonify({"ok": True, "passport": passport})
@@ -7267,9 +7281,7 @@ def api_user_passport():
         shows = str(p.get("favouriteShowsFilms") or p.get("favourite_shows_films") or "")[:120]
         about = str(p.get("aboutYou") or p.get("about_you") or "")[:200]
         villagers = json.dumps(p.get("favouriteVillagers") or p.get("favourite_villagers") or [])
-        p_ign = str(p.get("primaryIgn") or p.get("primary_ign") or "")[:32]
-        p_island = str(p.get("primaryIsland") or p.get("primary_island") or "")[:32]
-        avatar_url = str(p.get("avatarUrl") or p.get("avatar_url") or "")[:500]
+        # Avatar, tier and character are not saved: they are read from the account when shown
         now_iso = datetime.utcnow().isoformat()
 
         conn.execute("""
@@ -7277,13 +7289,13 @@ def api_user_passport():
                 user_id, username, is_public, show_character_and_island, pronouns,
                 birth_day, birth_month, native_fruit, favourite_colour, favourite_song,
                 country, language, personality, hobbies, favourite_shows_films,
-                about_you, favourite_villagers, primary_ign, primary_island, avatar_url, updated_at, sub_tier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                about_you, favourite_villagers, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             user_id, uname, is_pub, show_char, pronouns,
             b_day, b_month, fruit, colour, song,
             country, lang, personality, hobbies, shows,
-            about, villagers, p_ign, p_island, avatar_url, now_iso, _passport_sub_tier(auth_user)
+            about, villagers, now_iso
         ))
         conn.commit()
 
@@ -7307,8 +7319,7 @@ def api_user_passport():
                 "favouriteShowsFilms": shows,
                 "aboutYou": about,
                 "favouriteVillagers": json.loads(villagers),
-                "primaryIgn": p_ign,
-                "primaryIsland": p_island,
+                **_passport_derived(conn, user_id),
                 "updatedAt": now_iso,
             }
         })
@@ -7334,7 +7345,6 @@ def api_public_passport_get(username: str):
 
     conn = get_db()
     try:
-        _ensure_passport_columns(conn)
         row = conn.execute(
             """SELECT * FROM user_public_passports 
                WHERE LOWER(username) = LOWER(?) OR user_id = ?""",
@@ -7347,6 +7357,9 @@ def api_public_passport_get(username: str):
         is_owner = str(row["user_id"]) in owner_ids
         if not bool(row["is_public"]) and not is_owner:
             return jsonify({"error": "This profile is private", "isPrivate": True}), 403
+        derived = _passport_derived(conn, str(row["user_id"]))
+        if not bool(row["show_character_and_island"]) and not is_owner:
+            derived["primaryIgn"] = derived["primaryIsland"] = ""
 
         passport = {
             "username": row["username"],
@@ -7365,11 +7378,7 @@ def api_public_passport_get(username: str):
             "favouriteShowsFilms": row["favourite_shows_films"] or "",
             "aboutYou": row["about_you"] or "",
             "favouriteVillagers": json.loads(row["favourite_villagers"] or "[]"),
-            "primaryIgn": row["primary_ign"] if bool(row["show_character_and_island"]) or is_owner else "",
-            "primaryIsland": row["primary_island"] if bool(row["show_character_and_island"]) or is_owner else "",
-            "avatarUrl": row.get("avatar_url") or "",
-            "subTier": int(row.get("sub_tier") or 0),
-            "isSubscriber": int(row.get("sub_tier") or 0) > 0,
+            **derived,
             "isOwner": bool(is_owner),
             "updatedAt": row["updated_at"],
         }
@@ -8005,29 +8014,17 @@ def api_presence_heartbeat():
             native_fruit = str(data.get("nativeFruit") or "Peach").strip()
             has_public_passport = 0
 
-            _ensure_passport_columns(conn)
             # By account ID only: the handle is chosen freely, so a Discord name can match a stranger's passport.
             pass_row = conn.execute(
-                "SELECT * FROM user_public_passports WHERE user_id = ?",
+                "SELECT is_public, native_fruit FROM user_public_passports WHERE user_id = ?",
                 (user_id,)
             ).fetchone()
             if pass_row:
-                # Keep the passport's crown in step with the user's current subscription.
-                if int(pass_row["sub_tier"] or 0) != sub_tier:
-                    conn.execute(
-                        "UPDATE user_public_passports SET sub_tier = ? WHERE user_id = ?", (sub_tier, user_id)
-                    )
                 has_public_passport = int(bool(pass_row["is_public"]))
-                if not ign:
-                    ign = pass_row["primary_ign"] or ""
-                if not island_name:
-                    island_name = pass_row["primary_island"] or ""
                 if pass_row["native_fruit"]:
                     native_fruit = pass_row["native_fruit"]
-                if not avatar_url and pass_row["avatar_url"]:
-                    avatar_url = pass_row["avatar_url"]
 
-            # No passport IGN: fall back to the user's default saved character (the one the Discord nickname uses)
+            # No IGN sent: use the default saved character (the one the Discord nickname uses)
             if not ign or not island_name:
                 try:
                     from utils.unified_auth import resolve_all_user_ids

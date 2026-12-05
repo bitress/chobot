@@ -573,9 +573,6 @@ def init_dashboard_db():
                 favourite_shows_films     VARCHAR(255),
                 about_you                 TEXT,
                 favourite_villagers       TEXT,
-                primary_ign               VARCHAR(64),
-                primary_island            VARCHAR(64),
-                avatar_url                TEXT,
                 updated_at                VARCHAR(64) NOT NULL
             )
         """)
