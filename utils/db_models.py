@@ -69,7 +69,7 @@ class Island(Base):
 class IslandVisit(Base):
     __tablename__ = "island_visits"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
     # No single-column indexes on ign/destination/user_id/guild_id: the composite indexes
     # below (and ix_island_visits_dest_ts from sysbot_telemetry) lead with these columns.
     ign: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -113,7 +113,7 @@ class IslandVisit(Base):
 class Warning(Base):
     __tablename__ = "warnings"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
     user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     guild_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     reason: Mapped[str | None] = mapped_column(Text)
@@ -136,7 +136,7 @@ class Warning(Base):
 class DodoRevealMessage(Base):
     __tablename__ = "dodo_reveal_messages"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     island_clean: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     channel_id: Mapped[str | None] = mapped_column(String(64))
@@ -155,7 +155,7 @@ class DodoRevealMessage(Base):
 class MemberIdentityEvent(Base):
     __tablename__ = "member_identity_events"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     guild_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -1042,7 +1042,8 @@ class UserOnlinePresence(Base):
     role: Mapped[str | None] = mapped_column(String(32), default="resident")
     status: Mapped[str | None] = mapped_column(String(32), default="online")
     current_activity: Mapped[str | None] = mapped_column(String(255))
-    current_path: Mapped[str | None] = mapped_column(String(255))
+    # quote=True: CURRENT_PATH is reserved in MariaDB 12, and SQLAlchemy does not know it
+    current_path: Mapped[str | None] = mapped_column("current_path", String(255), quote=True)
     current_island: Mapped[str | None] = mapped_column(String(64))
     ign: Mapped[str | None] = mapped_column(String(64))
     island_name: Mapped[str | None] = mapped_column(String(64))

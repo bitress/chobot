@@ -214,7 +214,7 @@ def _define_tables() -> None:
     _index('ix_dodo_queue_updated_at', 'dodo_queue', ['updated_at'], unique=False)
     _index('ix_dodo_queue_user_id', 'dodo_queue', ['user_id'], unique=False)
     _table('dodo_reveal_messages',
-        sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.String(length=64), nullable=False),
         sa.Column('island_clean', sa.String(length=255), nullable=False),
         sa.Column('channel_id', sa.String(length=64), nullable=True),
@@ -335,7 +335,7 @@ def _define_tables() -> None:
         sa.PrimaryKeyConstraint('user_id', 'island_clean', 'kind')
     )
     _table('island_visits',
-        sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('ign', sa.String(length=255), nullable=False),
         sa.Column('origin_island', sa.String(length=255), nullable=False),
         sa.Column('destination', sa.String(length=255), nullable=False),
@@ -383,7 +383,7 @@ def _define_tables() -> None:
     )
     _index('ix_islands_name', 'islands', ['name'], unique=False)
     _table('member_identity_events',
-        sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('guild_id', sa.BigInteger(), nullable=True),
         sa.Column('event_type', sa.String(length=64), nullable=False),
@@ -679,7 +679,7 @@ def _define_tables() -> None:
         sa.Column('role', sa.String(length=32), server_default='resident', nullable=True),
         sa.Column('status', sa.String(length=32), server_default='online', nullable=True),
         sa.Column('current_activity', sa.String(length=255), nullable=True),
-        sa.Column('current_path', sa.String(length=255), nullable=True),
+        sa.Column('current_path', sa.String(length=255), nullable=True, quote=True),  # reserved in MariaDB 12
         sa.Column('current_island', sa.String(length=64), nullable=True),
         sa.Column('ign', sa.String(length=64), nullable=True),
         sa.Column('island_name', sa.String(length=64), nullable=True),
@@ -803,7 +803,7 @@ def _define_tables() -> None:
     _index('idx_villager_inj_island_id', 'villager_injections_log', ['island_name', 'id'], unique=False)
     _index('ix_villager_inj_island_ts', 'villager_injections_log', ['island_name', 'created_at'], unique=False)
     _table('warnings',
-        sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=True),
         sa.Column('guild_id', sa.BigInteger(), nullable=True),
         sa.Column('reason', sa.Text(), nullable=True),
