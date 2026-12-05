@@ -145,54 +145,6 @@ def build_island_status_sticky_payload(offline_islands: list[str]) -> tuple[str,
     return title, description, field_value, color
 
 
-async def _async_upsert_bot_statuses(records: list[tuple[str, str, bool]]) -> None:
-    """Persist Discord bot online/offline status for multiple islands asynchronously.
-
-    Writes to the ``island_bot_status`` table in a single background transaction
-    so the event loop is never blocked.
-    """
-    if not records:
-        return
-    now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        async with connect_async_db() as db:
-            for island_id, island_name, is_online in records:
-                await db.execute(
-                    """INSERT INTO island_bot_status (island_id, island_name, is_online, updated_at)
-                       VALUES (?, ?, ?, ?)
-                       ON CONFLICT(island_id) DO UPDATE SET
-                           island_name=excluded.island_name,
-                           is_online=excluded.is_online,
-                           updated_at=excluded.updated_at""",
-                    (island_id, island_name, 1 if is_online else 0, now_iso),
-                )
-            await db.commit()
-    except Exception as exc:
-        logger.error(f"[DISCORD] Failed to batch write island_bot_status: {exc}")
-
-
-def _upsert_bot_status(island_id: str, island_name: str, is_online: bool) -> None:
-    """Persist the Discord bot online/offline status for an island to the DB.
-
-    Writes to the ``island_bot_status`` table so that the REST API can expose
-    live Discord presence data without making Discord API calls itself.
-    """
-    try:
-        with connect_db() as conn:
-            conn.execute(
-                """INSERT INTO island_bot_status (island_id, island_name, is_online, updated_at)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(island_id) DO UPDATE SET
-                       island_name=excluded.island_name,
-                       is_online=excluded.is_online,
-                       updated_at=excluded.updated_at""",
-                (island_id, island_name, 1 if is_online else 0, datetime.now(timezone.utc).isoformat()),
-            )
-            conn.commit()
-    except Exception as exc:
-        logger.error(f"[DISCORD] Failed to write island_bot_status for {island_name}: {exc}")
-
-
 def _init_command_claims_db() -> None:
     """Create the command_claims table used for cross-instance deduplication."""
     try:
@@ -4800,7 +4752,6 @@ class DiscordCommandCog(commands.Cog):
                 logger.error(f"[DISCORD] island_monitor_loop failed to fetch islands: {e}")
                 return
         self._refresh_order_island_lookup()
-        bot_status_records: list[tuple[str, str, bool]] = []
 
         # Fetch live SysBot API snapshot once for all islands
         api_snapshot, _ = await self._fetch_islands_api_snapshot()
@@ -4826,8 +4777,6 @@ class DiscordCommandCog(commands.Cog):
                 logger.error(f"[DISCORD] island_monitor_loop error checking {island}: {e}")
                 continue
 
-            # Record status for background async batch DB persist
-            bot_status_records.append((island.lower(), island, is_online))
 
             previous = self.island_down_states.get(island_clean)  # None = first run
 
@@ -4885,7 +4834,6 @@ class DiscordCommandCog(commands.Cog):
                 except Exception as e:
                     logger.error(f"[DISCORD] island_monitor_loop error checking free island {island}: {e}")
                     continue
-                bot_status_records.append((island.lower(), island, is_online))
 
                 free_was_down = self.island_down_states.get(f"free:{free_island_clean}")
                 if free_was_down is None:
@@ -4909,7 +4857,6 @@ class DiscordCommandCog(commands.Cog):
                 except Exception as e:
                     logger.error(f"[DISCORD] island_monitor_loop error checking order island {island}: {e}")
                     continue
-                bot_status_records.append((island.lower(), island, is_online))
 
                 state_key = f"order:{order_island_clean}"
                 order_was_down = self.island_down_states.get(state_key)
@@ -4920,10 +4867,6 @@ class DiscordCommandCog(commands.Cog):
                     self.island_down_states[state_key] = True
                 elif is_online and order_was_down:
                     self.island_down_states[state_key] = False
-
-        # Batch update all island statuses asynchronously so event loop is not blocked
-        if bot_status_records:
-            await _async_upsert_bot_statuses(bot_status_records)
 
         # Sticky message is managed by island_status_sticky_loop; just
         # request a non-reposting (edit-in-place) refresh so the embed

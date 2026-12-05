@@ -309,15 +309,13 @@ def init_dashboard_db():
         except Exception:
             pass  # Column already exists or table is not ready yet
 
-        # Live island bot presence, written by the Discord bot's monitor loop
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS island_bot_status (
-                island_id   TEXT PRIMARY KEY,
-                island_name TEXT NOT NULL,
-                is_online   INTEGER NOT NULL DEFAULT 0,
-                updated_at  TEXT
-            )
-        """)
+        # island_bot_status copied the telemetry cache's is_online (and islands.name) into a
+        # second table; presence is now read from the cache itself.
+        try:
+            conn.execute("DROP TABLE IF EXISTS island_bot_status")
+            conn.commit()
+        except Exception:
+            pass
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS website_login_events (
@@ -1142,11 +1140,14 @@ def row_to_island_dict(row: dict) -> dict:
     return row
 
 
-def _load_bot_status_map(conn) -> dict:
-    """Return a dict of island_id → bool (is_online) from island_bot_status."""
+def _load_bot_status_map() -> dict:
+    """Return island_id (lowercase name, as islands.id) → is_online from the SysBot telemetry cache.
+
+    Islands the worker has not polled yet are absent, so callers get None (unknown) for them.
+    """
     try:
-        rows = conn.execute("SELECT island_id, is_online FROM island_bot_status").fetchall()
-        return {r["island_id"]: bool(r["is_online"]) for r in rows}
+        from utils.sysbot_telemetry import get_all_cached_telemetry
+        return {k.lower(): bool(v.get("is_online")) for k, v in get_all_cached_telemetry().items()}
     except Exception:
         return {}
 
@@ -2078,7 +2079,7 @@ def index():
     try:
         rows2        = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
         db_islands2  = [_row_to_island_dict(dict(r)) for r in rows2]
-        bot_status2  = _load_bot_status_map(db2)
+        bot_status2  = _load_bot_status_map()
     except Exception:
         db_islands2 = []
         bot_status2 = {}
@@ -2427,7 +2428,7 @@ def island_status():
     # Load live bot-presence data and annotate each island
     db2 = get_db()
     try:
-        bot_status = _load_bot_status_map(db2)
+        bot_status = _load_bot_status_map()
     except Exception:
         bot_status = {}
     finally:
@@ -3659,7 +3660,7 @@ def api_status_summary():
     try:
         rows       = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
         db_islands = _merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows])
-        bot_status = _load_bot_status_map(db)
+        bot_status = _load_bot_status_map()
     except Exception:
         db_islands = []
         bot_status = {}
@@ -4083,7 +4084,7 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
             str(r["id"] or "").lower(): _row_to_island_dict(dict(r))
             for r in db.execute("SELECT * FROM islands").fetchall()
         }
-        bot_status = _load_bot_status_map(db)
+        bot_status = _load_bot_status_map()
     except Exception:
         logger.exception("Failed to load island metadata for the dashboard")
         db_rows, bot_status = {}, {}
@@ -5640,7 +5641,7 @@ def api_overview():
     try:
         rows2       = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
         db_islands2 = [_row_to_island_dict(dict(r)) for r in rows2]
-        bot_status2 = _load_bot_status_map(db2)
+        bot_status2 = _load_bot_status_map()
     except Exception:
         db_islands2 = []
         bot_status2 = {}

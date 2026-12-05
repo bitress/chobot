@@ -58,15 +58,6 @@ class Island(Base):
     is_visible: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
 
 
-class IslandBotStatus(Base):
-    __tablename__ = "island_bot_status"
-
-    island_id: Mapped[str] = mapped_column(String(255), primary_key=True)
-    island_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    is_online: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    updated_at: Mapped[str | None] = mapped_column(String(64))
-
-
 class IslandMetadata(Base):
     __tablename__ = "island_metadata"
 
