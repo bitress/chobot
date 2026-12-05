@@ -38,16 +38,51 @@ from werkzeug.serving import ThreadedWSGIServer
 from utils import island_residents
 from utils.config import Config
 from utils import island_access
-from sqlalchemy import case, func
+from sqlalchemy import String, and_, case, cast, delete, func, insert, literal, or_, select, text, update
+from sqlalchemy import column as sa_column, table as sa_table
 
 from utils.database import connect_db, create_model_table
 from utils.db_core import insert_ignore, upsert
 from utils.db_models import (
+    CommandSearchEvent, CommunityLoadout, UnifiedAccount, DodoQueueEntry, IslandDropsLog, VillagerInjectionsLog, DashboardAuditEvent, DodoRevealMessage, Island, IslandEventLog, IslandVisit,
+    PocketBundle, SearchAlias, SharedPocket, UserModerationStatus, UserProviderLink, UserWave, Warning,
+    WebsiteLoginEvent,
     CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
     PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
     UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
     UserTracker,
 )
+
+V = IslandVisit.__table__
+W = Warning.__table__
+RV = DodoRevealMessage.__table__
+AE = DashboardAuditEvent.__table__
+PB = PocketBundle.__table__
+SP = SharedPocket.__table__
+CL = CommunityLoadout.__table__
+
+
+def _default_character_query(user_ids):
+    """(ign, island_name) of the account's default saved character, else its latest."""
+    C = UserSavedCharacter
+    return (select(C.ign, C.island_name).where(C.user_id.in_(list(user_ids)))
+            .order_by(C.is_default.desc(), C.updated_at.desc()).limit(1))
+
+
+def _period_sums(value, day, week_start: str, today: str):
+    """All-time / this-week / today sums of a per-day counter."""
+    def total(cond=None):
+        summed = value if cond is None else case((cond, value), else_=0)
+        return func.coalesce(func.sum(summed), 0)
+    return select(total().label("total"), total(day >= week_start).label("week"), total(day == today).label("today"))
+
+
+def _loadout(conn, loadout_id):
+    return conn.run(select(CL).where(CL.c.id == loadout_id)).fetchone()
+
+
+def _bundle(conn, bundle_id):
+    return conn.run(select(PB).where(PB.c.id == bundle_id)).fetchone()
 from utils.discord_http import request as discord_request
 from utils.helpers import format_locations_text, parse_locations_json, normalize_text, clean_text
 from utils.presence_hub import hub as presence_hub, format_sse, redact_radar
@@ -100,25 +135,19 @@ def _record_website_login(event: dict) -> None:
     """Persist a successful website sign-in (Discord, Patreon or Twitch) for the audit history."""
     db = get_db()
     try:
-        db.execute(
-            """INSERT INTO website_login_events
-                   (user_id, provider, username, account_name, roles, is_admin, is_mod,
-                    ip_address, user_agent, return_to, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                event.get("user_id") or "",
-                event.get("provider") or "discord",
-                event.get("username") or "",
-                event.get("account_name") or "",
-                json.dumps(event.get("roles") or []),
-                int(bool(event.get("is_admin"))),
-                int(bool(event.get("is_mod"))),
-                event.get("ip_address") or "",
-                event.get("user_agent") or "",
-                event.get("return_to") or "",
-                event.get("created_at") or datetime.utcnow().isoformat(),
-            ),
-        )
+        db.run(insert(WebsiteLoginEvent).values(
+            user_id=event.get("user_id") or "",
+            provider=event.get("provider") or "discord",
+            username=event.get("username") or "",
+            account_name=event.get("account_name") or "",
+            roles=json.dumps(event.get("roles") or []),
+            is_admin=int(bool(event.get("is_admin"))),
+            is_mod=int(bool(event.get("is_mod"))),
+            ip_address=event.get("ip_address") or "",
+            user_agent=event.get("user_agent") or "",
+            return_to=event.get("return_to") or "",
+            created_at=event.get("created_at") or datetime.utcnow().isoformat(),
+        ))
         db.commit()
     except Exception as exc:
         logger.warning("Website login DB log failed: %s", exc)
@@ -140,41 +169,14 @@ def _persist_dodo_reveal_message(
     island_clean = clean_text(island_name)
     if not island_clean:
         island_clean = clean_text(island_name.lower())
-    values = (
-        str(user_id),
-        island_clean,
-        str(channel_id) if channel_id else None,
-        message_url,
-        username or "",
-        nickname or "",
-        int(time.time()),
-    )
     try:
         conn = connect_db()
         try:
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO dodo_reveal_messages
-                    (user_id, island_clean, channel_id, message_url, username, nickname, created_at, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'website')
-                    """,
-                    values,
-                )
-            except Exception as exc:
-                # The source column is added by a startup migration. If it hasn't run, still record
-                # the reveal: the flight logger depends on this row.
-                logger.warning("dodo_reveal_messages insert with source failed, retrying without: %s", exc)
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                cur = conn.execute(
-                    """
-                    INSERT INTO dodo_reveal_messages
-                    (user_id, island_clean, channel_id, message_url, username, nickname, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    values,
-                )
+            cur = conn.run(insert(RV).values(
+                user_id=str(user_id), island_clean=island_clean, channel_id=str(channel_id) if channel_id else None,
+                message_url=message_url, username=username or "", nickname=nickname or "",
+                created_at=int(time.time()), source="website",
+            ))
             conn.commit()
             return getattr(cur, "lastrowid", None)
         finally:
@@ -188,7 +190,7 @@ def _update_dodo_reveal_url(row_id: int, message_url: str) -> None:
     try:
         conn = connect_db()
         try:
-            conn.execute("UPDATE dodo_reveal_messages SET message_url = ? WHERE id = ?", (message_url, row_id))
+            conn.run(update(RV).where(RV.c.id == row_id).values(message_url=message_url))
             conn.commit()
         finally:
             conn.close()
@@ -215,20 +217,12 @@ def _record_api_audit_event(action: str, target: str | None = None, details: dic
     try:
         db = get_db()
         try:
-            db.execute(
-                """INSERT INTO dashboard_audit_events
-                   (actor_user_id, actor_name, action, target, details, ip_address, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    user.get("user_id") if user else None,
-                    user.get("username") if user else None,
-                    action,
-                    target,
-                    json.dumps(details or {}, sort_keys=True),
-                    _client_ip(),
-                    int(time.time()),
-                ),
-            )
+            db.run(insert(AE).values(
+                actor_user_id=user.get("user_id") if user else None,
+                actor_name=user.get("username") if user else None,
+                action=action, target=target, details=json.dumps(details or {}, sort_keys=True),
+                ip_address=_client_ip(), created_at=int(time.time()),
+            ))
             db.commit()
         finally:
             db.close()
@@ -243,10 +237,7 @@ def _resolve_search_alias(kind: str, query: str) -> tuple[str, str | None]:
     try:
         db = get_db()
         try:
-            row = db.execute(
-                "SELECT target FROM search_aliases WHERE alias = ? AND kind = ?",
-                (alias, kind),
-            ).fetchone()
+            row = db.run(select(SearchAlias.target).where(SearchAlias.alias == alias, SearchAlias.kind == kind)).fetchone()
         finally:
             db.close()
     except Exception:
@@ -266,22 +257,12 @@ def _log_command_search(
         db = get_db()
         try:
             user = _current_auth_user()
-            db.execute(
-                """INSERT INTO command_search_events
-                   (command, query, normalized_query, source, user_id, channel_id, found, result_count, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    command,
-                    query,
-                    clean_text(query),
-                    source,
-                    user.get("user_id") if user else request.args.get("user_id", ""),
-                    request.args.get("channel_id", ""),
-                    1 if found else 0,
-                    int(result_count or 0),
-                    int(time.time()),
-                ),
-            )
+            db.run(insert(CommandSearchEvent).values(
+                command=command, query=query, normalized_query=clean_text(query), source=source,
+                user_id=user.get("user_id") if user else request.args.get("user_id", ""),
+                channel_id=request.args.get("channel_id", ""), found=1 if found else 0,
+                result_count=int(result_count or 0), created_at=int(time.time()),
+            ))
             db.commit()
         finally:
             db.close()
@@ -1077,9 +1058,9 @@ def _load_profile_subscriptions(user: dict) -> dict:
     db = get_db()
     try:
         all_required_role_ids: set[str] = set()
-        rows = db.execute(
-            "SELECT id, name, display_name, is_visible, cat, type, required_roles, channel_id FROM islands ORDER BY name"
-        ).fetchall()
+        I = Island
+        rows = db.run(select(I.id, I.name, I.display_name, I.is_visible, I.cat, I.type, I.required_roles,
+                             I.channel_id).order_by(I.name)).fetchall()
         for row in rows:
             island = row_to_island_dict(dict(row))
             if island.get("is_visible") is False:
@@ -1120,11 +1101,10 @@ def _load_profile_subscriptions(user: dict) -> dict:
                 })
 
         try:
-            sub_rows = db.execute(
-                "SELECT island_clean, kind, has_island_access "
-                "FROM island_subscriptions WHERE user_id = ? ORDER BY island_clean, kind",
-                (_user_id_param(user.get("user_id", "")),),
-            ).fetchall()
+            S = IslandSubscription
+            sub_rows = db.run(select(S.island_clean, S.kind, S.has_island_access)
+                              .where(S.user_id == _user_id_param(user.get("user_id", "")))
+                              .order_by(S.island_clean, S.kind)).fetchall()
             alert_subscriptions = [
                 {
                     "island": row["island_clean"],
@@ -1186,13 +1166,13 @@ def _load_profile_visit_stats(user_id: str) -> dict:
 
     db = get_db()
     try:
-        row = db.execute(
-            "SELECT COUNT(*) AS total, "
-            "SUM(CASE WHEN authorized = 1 THEN 1 ELSE 0 END) AS authorized, "
-            "SUM(CASE WHEN authorized = 0 THEN 1 ELSE 0 END) AS unauthorized, "
-            "MIN(timestamp) AS first_visit_at, MAX(timestamp) AS last_visit_at "
-            "FROM island_visits WHERE user_id = ? AND guild_id = ?",
-            (uid, guild_id),
+        mine = and_(V.c.user_id == uid, V.c.guild_id == guild_id)
+        row = db.run(
+            select(func.count().label("total"),
+                   func.sum(case((V.c.authorized == 1, 1), else_=0)).label("authorized"),
+                   func.sum(case((V.c.authorized == 0, 1), else_=0)).label("unauthorized"),
+                   func.min(V.c.timestamp).label("first_visit_at"), func.max(V.c.timestamp).label("last_visit_at"))
+            .where(mine)
         ).fetchone()
         if row:
             empty.update({
@@ -1203,23 +1183,20 @@ def _load_profile_visit_stats(user_id: str) -> dict:
                 "last_visit_at": row["last_visit_at"],
             })
 
-        type_rows = db.execute(
-            "SELECT island_type, COUNT(*) AS visit_count "
-            "FROM island_visits WHERE user_id = ? AND guild_id = ? "
-            "GROUP BY island_type ORDER BY visit_count DESC",
-            (uid, guild_id),
+        visit_count = func.count().label("visit_count")
+        type_rows = db.run(
+            select(V.c.island_type, visit_count).where(mine).group_by(V.c.island_type).order_by(visit_count.desc())
         ).fetchall()
         empty["by_type"] = {
             (row["island_type"] or "unknown"): int(row["visit_count"] or 0)
             for row in type_rows
         }
 
-        top_rows = db.execute(
-            "SELECT destination, island_type, COUNT(*) AS visit_count, MAX(timestamp) AS last_visit_at "
-            "FROM island_visits WHERE user_id = ? AND guild_id = ? "
-            "GROUP BY destination, island_type "
-            "ORDER BY visit_count DESC, last_visit_at DESC LIMIT 10",
-            (uid, guild_id),
+        last_visit = func.max(V.c.timestamp).label("last_visit_at")
+        top_rows = db.run(
+            select(V.c.destination, V.c.island_type, visit_count, last_visit).where(mine)
+            .group_by(V.c.destination, V.c.island_type)
+            .order_by(visit_count.desc(), last_visit.desc()).limit(10)
         ).fetchall()
         empty["most_visited_islands"] = [
             {
@@ -1231,11 +1208,10 @@ def _load_profile_visit_stats(user_id: str) -> dict:
             for row in top_rows
         ]
 
-        recent_rows = db.execute(
-            "SELECT id, ign, origin_island, destination, authorized, timestamp, island_type "
-            "FROM island_visits WHERE user_id = ? AND guild_id = ? "
-            "ORDER BY timestamp DESC LIMIT 10",
-            (uid, guild_id),
+        recent_rows = db.run(
+            select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.authorized, V.c.timestamp,
+                   V.c.island_type)
+            .where(mine).order_by(V.c.timestamp.desc()).limit(10)
         ).fetchall()
         empty["recent_visits"] = [
             {
@@ -1251,10 +1227,9 @@ def _load_profile_visit_stats(user_id: str) -> dict:
         ]
 
         try:
-            warn_row = db.execute(
-                "SELECT COUNT(*) AS total, MAX(timestamp) AS last_warning_at "
-                "FROM warnings WHERE user_id = ? AND guild_id = ?",
-                (uid, guild_id),
+            warn_row = db.run(
+                select(func.count().label("total"), func.max(W.c.timestamp).label("last_warning_at"))
+                .where(W.c.user_id == uid, W.c.guild_id == guild_id)
             ).fetchone()
             if warn_row:
                 empty["warnings"] = {
@@ -2269,20 +2244,11 @@ def api_acknowledge_moderation_notice():
 
     conn = get_db()
     try:
-        placeholders = ",".join("?" for _ in cand_ids)
         # Same ownership test as get_user_moderation_notices: website-only accounts are
         # warned through web_user_id, so matching user_id alone left their notices unread forever.
-        owner = f"(user_id IN ({placeholders}) OR web_user_id IN ({placeholders}))"
-        if warning_id:
-            conn.execute(
-                f"UPDATE warnings SET acknowledged_at = ? WHERE id = ? AND {owner}",
-                [now, warning_id] + cand_ids + cand_ids,
-            )
-        else:
-            conn.execute(
-                f"UPDATE warnings SET acknowledged_at = ? WHERE acknowledged_at IS NULL AND {owner}",
-                [now] + cand_ids + cand_ids,
-            )
+        owner = or_(W.c.user_id.in_(cand_ids), W.c.web_user_id.in_(cand_ids))
+        which = W.c.id == warning_id if warning_id else W.c.acknowledged_at.is_(None)
+        conn.run(update(W).where(which, owner).values(acknowledged_at=now))
         conn.commit()
         return jsonify({"success": True, "acknowledged_at": now})
     except Exception as exc:
@@ -2324,9 +2290,9 @@ def api_profile():
     conn = get_db()
     favorite_islands = []
     try:
-        fav_rows = conn.execute(
-            "SELECT island_id FROM user_favorite_islands WHERE user_id = ? ORDER BY created_at DESC",
-            (user.get("user_id", ""),)
+        fav_rows = conn.run(
+            select(UserFavoriteIsland.island_id).where(UserFavoriteIsland.user_id == user.get("user_id", ""))
+            .order_by(UserFavoriteIsland.created_at.desc())
         ).fetchall()
         favorite_islands = [r["island_id"] for r in fav_rows if r["island_id"]]
     except Exception:
@@ -2365,10 +2331,9 @@ def api_subscriptions():
     db = get_db()
     try:
         if request.method == "GET":
-            rows = db.execute(
-                "SELECT island_clean, kind, has_island_access FROM island_subscriptions WHERE user_id = ? ORDER BY kind, island_clean",
-                (user_id,),
-            ).fetchall()
+            S = IslandSubscription
+            rows = db.run(select(S.island_clean, S.kind, S.has_island_access).where(S.user_id == user_id)
+                          .order_by(S.kind, S.island_clean)).fetchall()
             return jsonify({"ok": True, "items": [dict(row) for row in rows]})
 
         data = request.get_json(silent=True) or {}
@@ -2383,10 +2348,8 @@ def api_subscriptions():
                 "has_island_access": 1 if bool(user.get("is_mod") or user.get("is_admin")) else 0,
             }))
         else:
-            db.execute(
-                "DELETE FROM island_subscriptions WHERE user_id = ? AND island_clean = ? AND kind = ?",
-                (user_id, target, kind),
-            )
+            S = IslandSubscription
+            db.run(delete(S).where(S.user_id == user_id, S.island_clean == target, S.kind == kind))
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -2540,9 +2503,8 @@ def reveal_dodo(name):
     # Load island metadata (cat + required_roles)
     db = get_db()
     try:
-        row = db.execute(
-            "SELECT cat, type, required_roles, channel_id, is_visible FROM islands WHERE UPPER(name) = ?", (target,)
-        ).fetchone()
+        row = db.run(select(Island.cat, Island.type, Island.required_roles, Island.channel_id, Island.is_visible)
+                     .where(func.upper(Island.name) == target)).fetchone()
     finally:
         db.close()
 
@@ -2633,14 +2595,10 @@ def reveal_dodo(name):
     if cand_user_ids:
         char_db = get_db()
         try:
-            placeholders = ",".join("?" for _ in cand_user_ids)
-            saved_char = char_db.execute(
-                f"""
-                SELECT ign, island_name FROM user_saved_characters
-                WHERE user_id IN ({placeholders}) AND TRIM(ign) != ''
-                ORDER BY is_default DESC, updated_at DESC LIMIT 1
-                """,
-                cand_user_ids,
+            C = UserSavedCharacter
+            saved_char = char_db.run(
+                select(C.ign, C.island_name).where(C.user_id.in_(cand_user_ids), func.trim(C.ign) != "")
+                .order_by(C.is_default.desc(), C.updated_at.desc()).limit(1)
             ).fetchone()
         finally:
             char_db.close()
@@ -2810,26 +2768,18 @@ def join_dodo_queue(name):
     now = int(time.time())
     db = get_db()
     try:
-        existing = db.execute(
-            "SELECT id, status FROM dodo_queue WHERE island_clean = ? AND user_id = ? AND status IN ('waiting', 'called', 'investigating')",
-            (island_clean, str(user.get("user_id") or "")),
+        Q = DodoQueueEntry
+        existing = db.run(
+            select(Q.id, Q.status).where(Q.island_clean == island_clean, Q.user_id == str(user.get("user_id") or ""),
+                                         Q.status.in_(("waiting", "called", "investigating")))
         ).fetchone()
         if existing:
             return jsonify({"ok": True, "id": existing["id"], "status": existing["status"], "already_queued": True})
-        cur = db.execute(
-            """INSERT INTO dodo_queue
-               (island_clean, island_name, user_id, username, status, note, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?)""",
-            (
-                island_clean,
-                target,
-                str(user.get("user_id") or ""),
-                user.get("username") or user.get("discord_name") or "",
-                str(note or "")[:500],
-                now,
-                now,
-            ),
-        )
+        cur = db.run(insert(Q).values(
+            island_clean=island_clean, island_name=target, user_id=str(user.get("user_id") or ""),
+            username=user.get("username") or user.get("discord_name") or "", status="waiting",
+            note=str(note or "")[:500], created_at=now, updated_at=now,
+        ))
         db.commit()
         entry_id = cur.lastrowid
     except Exception as exc:
@@ -2850,10 +2800,10 @@ def my_dodo_queue():
         return jsonify({"error": "Authentication required"}), 401
     db = get_db()
     try:
-        rows = db.execute(
-            "SELECT id, island_name, status, note, created_at, updated_at FROM dodo_queue "
-            "WHERE user_id = ? ORDER BY created_at DESC LIMIT 25",
-            (str(user.get("user_id") or ""),),
+        Q = DodoQueueEntry
+        rows = db.run(
+            select(Q.id, Q.island_name, Q.status, Q.note, Q.created_at, Q.updated_at)
+            .where(Q.user_id == str(user.get("user_id") or "")).order_by(Q.created_at.desc()).limit(25)
         ).fetchall()
     except Exception:
         rows = []
@@ -3198,9 +3148,10 @@ def get_islands():
     db_map = {}
     db = get_db()
     try:
-        rows = db.execute(
-            "SELECT id, name, display_name, is_visible, cat, description, items, map_url, seasonal, theme, type, updated_at, required_roles, channel_id "
-            "FROM islands ORDER BY name"
+        I = Island
+        rows = db.run(
+            select(I.id, I.name, I.display_name, I.is_visible, I.cat, I.description, I.items, I.map_url, I.seasonal,
+                   I.theme, I.type, I.updated_at, I.required_roles, I.channel_id).order_by(I.name)
         ).fetchall()
         for row in rows:
             isl = row_to_island_dict(dict(row))
@@ -3401,9 +3352,9 @@ def get_island_access():
     rows = []
     db = get_db()
     try:
-        db_rows = db.execute(
-            "SELECT id, name, display_name, is_visible, cat, type, required_roles, channel_id FROM islands ORDER BY name"
-        ).fetchall()
+        I = Island
+        db_rows = db.run(select(I.id, I.name, I.display_name, I.is_visible, I.cat, I.type, I.required_roles,
+                                I.channel_id).order_by(I.name)).fetchall()
         for row in db_rows:
             island = row_to_island_dict(dict(row))
             if island.get("is_visible") is False:
@@ -3739,13 +3690,11 @@ def api_island_drop(name):
     # Persist drop history to island_drops_log
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO island_drops_log (island_name, items, requested_by_user_id, status, response_message)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (clean_name, str(items)[:500], str(user.get("user_id") or "web"), "queued" if is_success else "failed", (succ_text if is_success else err_text)[:500]),
-            )
+            conn.run(insert(IslandDropsLog).values(
+                island_name=clean_name, items=str(items)[:500], requested_by_user_id=str(user.get("user_id") or "web"),
+                status="queued" if is_success else "failed",
+                response_message=(succ_text if is_success else err_text)[:500],
+            ))
             conn.commit()
     except Exception as exc:
         logger.debug("Failed to write island_drops_log: %s", exc)
@@ -3899,17 +3848,11 @@ def api_island_villager_inject(name):
         db = get_db()
         try:
             for _c, n, p in entries or [(command, command, None)]:
-                db.execute("""
-                    INSERT INTO villager_injections_log
-                    (island_name, villager_name, plot_number, requested_by_user_id, status, response_message)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (
-                    clean_name,
-                    n,
-                    p if p is not None else -1,  # -1: SysBot picked the house
-                    str(user.get("user_id") or ""),
-                    status_str,
-                    str(resp.get("message") or resp.get("error") or ""),
+                db.run(insert(VillagerInjectionsLog).values(
+                    island_name=clean_name, villager_name=n,
+                    plot_number=p if p is not None else -1,  # -1: SysBot picked the house
+                    requested_by_user_id=str(user.get("user_id") or ""), status=status_str,
+                    response_message=str(resp.get("message") or resp.get("error") or ""),
                 ))
             db.commit()
         finally:
@@ -4392,10 +4335,8 @@ def _bundle_weekly_views(conn) -> dict:
     """Distinct viewer-days per pocket bundle over the last 7 UTC days."""
     since = (datetime.utcnow() - timedelta(days=6)).strftime("%Y-%m-%d")
     try:
-        rows = conn.execute(
-            "SELECT bundle_id, COUNT(*) AS cnt FROM pocket_bundle_views WHERE day >= ? GROUP BY bundle_id",
-            (since,),
-        ).fetchall()
+        rows = conn.run(select(PocketBundleView.bundle_id, func.count().label("cnt"))
+                        .where(PocketBundleView.day >= since).group_by(PocketBundleView.bundle_id)).fetchall()
         return {r["bundle_id"]: int(r["cnt"] or 0) for r in rows}
     except Exception as exc:
         logger.debug("[Bundles] weekly views unavailable: %s", exc)
@@ -4410,10 +4351,8 @@ def _bundle_weekly_orders(conn) -> dict:
     """Distinct orderer-days per pocket bundle over the last 7 UTC days."""
     since = (datetime.utcnow() - timedelta(days=6)).strftime("%Y-%m-%d")
     try:
-        rows = conn.execute(
-            "SELECT bundle_id, COUNT(*) AS cnt FROM pocket_bundle_orders WHERE day >= ? GROUP BY bundle_id",
-            (since,),
-        ).fetchall()
+        rows = conn.run(select(PocketBundleOrder.bundle_id, func.count().label("cnt"))
+                        .where(PocketBundleOrder.day >= since).group_by(PocketBundleOrder.bundle_id)).fetchall()
         return {r["bundle_id"]: int(r["cnt"] or 0) for r in rows}
     except Exception as exc:
         logger.debug("[Bundles] weekly orders unavailable: %s", exc)
@@ -4433,12 +4372,12 @@ def _record_bundle_orders(bundle_ids, orderer: str) -> None:
     conn = get_db()
     try:
         for bundle_id in ids:
-            if not conn.execute("SELECT 1 FROM pocket_bundles WHERE id = ?", (bundle_id,)).fetchone():
+            if not _bundle(conn, bundle_id):
                 continue
             # Counted once per orderer per day: the insert adds nothing when already counted
             if conn.run(insert_ignore(PocketBundleOrder, {
                     "bundle_id": bundle_id, "orderer": orderer, "day": day})).rowcount:
-                conn.execute("UPDATE pocket_bundles SET orders = orders + 1 WHERE id = ?", (bundle_id,))
+                conn.run(update(PB).where(PB.c.id == bundle_id).values(orders=PB.c.orders + 1))
         conn.commit()
     except Exception as exc:  # stats must never fail an order
         logger.warning("[Bundles] Could not record pack orders %s: %s", ids, exc)
@@ -4478,13 +4417,13 @@ def view_pocket_bundle(bundle_id: str):
     day = datetime.utcnow().strftime("%Y-%m-%d")
     conn = get_db()
     try:
-        exists = conn.execute("SELECT 1 FROM pocket_bundles WHERE id = ?", (target_id,)).fetchone()
+        exists = _bundle(conn, target_id)
         if not exists:
             return jsonify({"success": False, "error": "Bundle not found"}), 404
         seen = not conn.run(insert_ignore(PocketBundleView, {
             "bundle_id": target_id, "viewer": viewer, "day": day})).rowcount
         if not seen:
-            conn.execute("UPDATE pocket_bundles SET views = views + 1 WHERE id = ?", (target_id,))
+            conn.run(update(PB).where(PB.c.id == target_id).values(views=PB.c.views + 1))
         conn.commit()
         return jsonify({"success": True, "counted": not seen})
     except Exception as exc:
@@ -4509,10 +4448,8 @@ def get_pocket_bundles():
         show_all = bool(viewer and viewer.get("is_admin"))
     conn = get_db()
     try:
-        rows = conn.execute(
-            "SELECT * FROM pocket_bundles ORDER BY is_official DESC, created_at DESC LIMIT ?",
-            (_POCKET_BUNDLES_LIST_LIMIT,),
-        ).fetchall()
+        rows = conn.run(select(PB).order_by(PB.c.is_official.desc(), PB.c.created_at.desc())
+                        .limit(_POCKET_BUNDLES_LIST_LIMIT)).fetchall()
 
         weekly_views = _bundle_weekly_views(conn)
         weekly_orders = _bundle_weekly_orders(conn)
@@ -4579,14 +4516,10 @@ def create_pocket_bundle():
     now_iso = datetime.utcnow().isoformat()
     conn = get_db()
     try:
-        conn.execute("""
-            INSERT INTO pocket_bundles
-            (id, name, description, category, icon, is_official, created_by, order_items, drop_items,
-             starts_at, ends_at, repeat_yearly, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            bundle_id, name, description, category, icon, is_official, created_by, order_items, drop_items,
-            starts_at, ends_at, repeat_yearly, now_iso, now_iso
+        conn.run(insert(PB).values(
+            id=bundle_id, name=name, description=description, category=category, icon=icon,
+            is_official=is_official, created_by=created_by, order_items=order_items, drop_items=drop_items,
+            starts_at=starts_at, ends_at=ends_at, repeat_yearly=repeat_yearly, created_at=now_iso, updated_at=now_iso,
         ))
         conn.commit()
         return jsonify({
@@ -4620,7 +4553,7 @@ def update_pocket_bundle(bundle_id):
     data = request.get_json() or {}
     conn = get_db()
     try:
-        existing = conn.execute("SELECT * FROM pocket_bundles WHERE id = ?", (bundle_id,)).fetchone()
+        existing = _bundle(conn, bundle_id)
         if not existing:
             return jsonify({"error": "Bundle not found"}), 404
 
@@ -4643,13 +4576,11 @@ def update_pocket_bundle(bundle_id):
             return jsonify({"error": str(exc)}), 400
         now_iso = datetime.utcnow().isoformat()
 
-        conn.execute("""
-            UPDATE pocket_bundles
-            SET name = ?, description = ?, category = ?, icon = ?, is_official = ?, order_items = ?, drop_items = ?,
-                starts_at = ?, ends_at = ?, repeat_yearly = ?, updated_at = ?
-            WHERE id = ?
-        """, (name, description, category, icon, is_official, order_items, drop_items,
-              starts_at, ends_at, repeat_yearly, now_iso, bundle_id))
+        conn.run(update(PB).where(PB.c.id == bundle_id).values(
+            name=name, description=description, category=category, icon=icon, is_official=is_official,
+            order_items=order_items, drop_items=drop_items, starts_at=starts_at, ends_at=ends_at,
+            repeat_yearly=repeat_yearly, updated_at=now_iso,
+        ))
         conn.commit()
 
         return jsonify({
@@ -4682,7 +4613,7 @@ def delete_pocket_bundle(bundle_id):
     auth_user = _current_auth_user()
     conn = get_db()
     try:
-        existing = conn.execute("SELECT * FROM pocket_bundles WHERE id = ?", (bundle_id,)).fetchone()
+        existing = _bundle(conn, bundle_id)
         if not existing:
             return jsonify({"success": True}), 200
 
@@ -4692,9 +4623,9 @@ def delete_pocket_bundle(bundle_id):
         if not is_admin and not _owns_pocket_bundle(auth_user, existing["created_by"]):
             return jsonify({"error": "You can only delete bundles you created"}), 403
 
-        conn.execute("DELETE FROM pocket_bundles WHERE id = ?", (bundle_id,))
-        conn.execute("DELETE FROM pocket_bundle_views WHERE bundle_id = ?", (bundle_id,))
-        conn.execute("DELETE FROM pocket_bundle_orders WHERE bundle_id = ?", (bundle_id,))
+        conn.run(delete(PB).where(PB.c.id == bundle_id))
+        conn.run(delete(PocketBundleView).where(PocketBundleView.bundle_id == bundle_id))
+        conn.run(delete(PocketBundleOrder).where(PocketBundleOrder.bundle_id == bundle_id))
         conn.commit()
         return jsonify({"success": True})
     except Exception as exc:
@@ -4742,16 +4673,9 @@ def create_shared_pocket():
         created_by = auth_user.get("username") or auth_user.get("user_id") if auth_user else "Guest"
         now_iso = datetime.utcnow().isoformat()
 
-        conn.execute("""
-            INSERT INTO shared_pockets (id, name, order_items, drop_items, created_by, views, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
-        """, (
-            pocket_id,
-            name,
-            json.dumps(order_items),
-            json.dumps(drop_items),
-            created_by,
-            now_iso
+        conn.run(insert(SP).values(
+            id=pocket_id, name=name, order_items=json.dumps(order_items), drop_items=json.dumps(drop_items),
+            created_by=created_by, views=0, created_at=now_iso,
         ))
         conn.commit()
 
@@ -4775,13 +4699,13 @@ def get_shared_pocket(pocket_id: str):
     """Retrieve shared pocket data by short unique ID."""
     conn = get_db()
     try:
-        row = conn.execute("SELECT * FROM shared_pockets WHERE id = ?", (pocket_id,)).fetchone()
+        row = conn.run(select(SP).where(SP.c.id == pocket_id)).fetchone()
         if not row:
             return jsonify({"error": "Shared pocket not found"}), 404
 
         # Increment view count
         try:
-            conn.execute("UPDATE shared_pockets SET views = views + 1 WHERE id = ?", (pocket_id,))
+            conn.run(update(SP).where(SP.c.id == pocket_id).values(views=SP.c.views + 1))
             conn.commit()
         except Exception:
             pass
@@ -5171,7 +5095,7 @@ def _guest_order_token_ok(order_id: str) -> bool:
         return False
     db = get_db()
     try:
-        row = db.execute("SELECT guest_token_hash FROM order_bot_queue WHERE id = ?", (order_id,)).fetchone()
+        row = db.run(select(OrderBotQueue.guest_token_hash).where(OrderBotQueue.id == order_id)).fetchone()
     except Exception as exc:
         # Fail closed (no access) rather than a 500
         logger.warning("[OrderBot] Guest token lookup failed for %s: %s", order_id, exc)
@@ -5197,7 +5121,7 @@ def _order_access_ok(order_id: str, auth_user: dict | None) -> bool:
         return True
     db = get_db()
     try:
-        row = db.execute("SELECT user_id FROM order_bot_queue WHERE id = ?", (order_id,)).fetchone()
+        row = db.run(select(OrderBotQueue.user_id).where(OrderBotQueue.id == order_id)).fetchone()
     finally:
         db.close()
     if not row or not row["user_id"]:
@@ -5298,14 +5222,10 @@ def submit_order_to_bot():
         if cand_user_ids:
             char_db = get_db()
             try:
-                placeholders = ",".join("?" for _ in cand_user_ids)
-                saved_char = char_db.execute(
-                    f"""
-                    SELECT ign, island_name FROM user_saved_characters
-                    WHERE user_id IN ({placeholders}) AND TRIM(ign) != ''
-                    ORDER BY is_default DESC, updated_at DESC LIMIT 1
-                    """,
-                    cand_user_ids,
+                C = UserSavedCharacter
+                saved_char = char_db.run(
+                    select(C.ign, C.island_name).where(C.user_id.in_(cand_user_ids), func.trim(C.ign) != "")
+                    .order_by(C.is_default.desc(), C.updated_at.desc()).limit(1)
                 ).fetchone()
             finally:
                 char_db.close()
@@ -5410,27 +5330,10 @@ def get_order_status():
         now_ts = int(time.time())
         db = get_db()
         try:
-            db.execute(
-                """UPDATE order_bot_queue
-                   SET status = ?,
-                       queue_position = COALESCE(?, queue_position),
-                       estimated_minutes = COALESCE(?, estimated_minutes),
-                       dodo_code = COALESCE(?, dodo_code),
-                       island_name = COALESCE(?, island_name),
-                       message = COALESCE(?, message),
-                       updated_at = ?
-                   WHERE id = ?""",
-                (
-                    data.get("status"),
-                    data.get("queue_position"),
-                    data.get("estimated_minutes"),
-                    data.get("dodo_code"),
-                    data.get("island_name"),
-                    data.get("message"),
-                    now_ts,
-                    order_id,
-                ),
-            )
+            Q = OrderBotQueue.__table__
+            keep = {c: func.coalesce(data.get(c), Q.c[c])  # a field SysBot left out keeps its value
+                    for c in ("queue_position", "estimated_minutes", "dodo_code", "island_name", "message")}
+            db.run(update(Q).where(Q.c.id == order_id).values(status=data.get("status"), updated_at=now_ts, **keep))
             db.commit()
         except Exception as exc:
             logger.warning("[OrderBot] Failed to update DB status for %s: %s", order_id, exc)
@@ -5469,10 +5372,8 @@ def cancel_order():
     # Mark as cancelled in DB
     db = get_db()
     try:
-        db.execute(
-            "UPDATE order_bot_queue SET status = 'cancelled', updated_at = ? WHERE id = ?",
-            (int(time.time()), order_id),
-        )
+        db.run(update(OrderBotQueue).where(OrderBotQueue.id == order_id)
+               .values(status="cancelled", updated_at=int(time.time())))
         db.commit()
     except Exception as exc:
         logger.warning("[OrderBot] Failed to mark order %s as cancelled: %s", order_id, exc)
@@ -5506,16 +5407,11 @@ def get_user_order_history():
     limit = min(int(request.args.get("limit", 50)), 100)
     db = get_db()
     try:
-        placeholders = ",".join("?" for _ in cand_ids)
-        rows = db.execute(
-            f"""SELECT id, user_id, username, command, order_type, status,
-                      queue_position, estimated_minutes, dodo_code, island_name,
-                      message, created_at, updated_at
-               FROM order_bot_queue
-               WHERE user_id IN ({placeholders})
-               ORDER BY created_at DESC
-               LIMIT ?""",
-            tuple(cand_ids) + (limit,),
+        Q = OrderBotQueue
+        rows = db.run(
+            select(Q.id, Q.user_id, Q.username, Q.command, Q.order_type, Q.status, Q.queue_position,
+                   Q.estimated_minutes, Q.dodo_code, Q.island_name, Q.message, Q.created_at, Q.updated_at)
+            .where(Q.user_id.in_(cand_ids)).order_by(Q.created_at.desc()).limit(limit)
         ).fetchall()
 
         orders = []
@@ -5761,34 +5657,23 @@ def api_island_drops_logs(name=None):
     status_filter = request.args.get("status")
     try:
         with connect_db() as conn:
-            query = "SELECT id, island_name, items, requested_by_user_id, status, response_message, created_at FROM island_drops_log"
-            params = []
-            clauses = []
-            if name:
-                clauses.append("LOWER(island_name) = LOWER(?)")
-                params.append(name.strip())
+            D = IslandDropsLog
+            of_island = [func.lower(D.island_name) == name.strip().lower()] if name else []
+            query = select(D.id, D.island_name, D.items, D.requested_by_user_id, D.status, D.response_message,
+                           D.created_at).where(*of_island)
             if status_filter:
-                clauses.append("LOWER(status) = LOWER(?)")
-                params.append(status_filter.strip())
-            if clauses:
-                query += " WHERE " + " AND ".join(clauses)
-            query += " ORDER BY id DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(query, params).fetchall()
+                query = query.where(func.lower(D.status) == status_filter.strip().lower())
+            rows = conn.run(query.order_by(D.id.desc()).limit(limit)).fetchall()
             logs = [dict(r) for r in rows]
             for log in logs:
                 log["created_ts"] = _drop_log_ts(log.get("created_at"))
             # Last 24h, for the failure-rate figure (created_at is UTC CURRENT_TIMESTAMP)
-            cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-            sum_query = (
-                "SELECT COUNT(*) AS total, SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed "
-                "FROM island_drops_log WHERE created_at >= ?"
-            )
-            sum_params = [cutoff]
-            if name:
-                sum_query += " AND LOWER(island_name) = LOWER(?)"
-                sum_params.append(name.strip())
-            totals = conn.execute(sum_query, sum_params).fetchone()
+            cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=24)
+            totals = conn.run(
+                select(func.count().label("total"),
+                       func.sum(case((func.lower(D.status) == "failed", 1), else_=0)).label("failed"))
+                .where(D.created_at >= cutoff, *of_island)
+            ).fetchone()
             summary = {"hours": 24, "total": int(totals["total"] or 0), "failed": int(totals["failed"] or 0)}
             return jsonify({"success": True, "logs": logs, "count": len(logs), "summary": summary})
     except Exception as exc:
@@ -5969,10 +5854,8 @@ def _loadout_weekly_views(conn) -> dict:
     """Distinct viewer-days per loadout over the last 7 UTC days."""
     since = (datetime.utcnow() - timedelta(days=6)).strftime("%Y-%m-%d")
     try:
-        rows = conn.execute(
-            "SELECT loadout_id, COUNT(*) AS cnt FROM community_loadout_views WHERE day >= ? GROUP BY loadout_id",
-            (since,),
-        ).fetchall()
+        rows = conn.run(select(CommunityLoadoutView.loadout_id, func.count().label("cnt"))
+                        .where(CommunityLoadoutView.day >= since).group_by(CommunityLoadoutView.loadout_id)).fetchall()
         return {r["loadout_id"]: int(r["cnt"] or 0) for r in rows}
     except Exception as exc:
         logger.debug("[Loadouts] weekly views unavailable: %s", exc)
@@ -5999,15 +5882,13 @@ def view_loadout(loadout_id: str):
     day = datetime.utcnow().strftime("%Y-%m-%d")
     conn = get_db()
     try:
-        exists = conn.execute(
-            "SELECT 1 FROM community_loadouts WHERE id = ?", (target_id,)
-        ).fetchone()
+        exists = _loadout(conn, target_id)
         if not exists:
             return jsonify({"success": False, "error": "Loadout not found"}), 404
         seen = not conn.run(insert_ignore(CommunityLoadoutView, {
             "loadout_id": target_id, "viewer": viewer, "day": day})).rowcount
         if not seen:
-            conn.execute("UPDATE community_loadouts SET views = views + 1 WHERE id = ?", (target_id,))
+            conn.run(update(CL).where(CL.c.id == target_id).values(views=CL.c.views + 1))
         conn.commit()
         return jsonify({"success": True, "counted": not seen})
     except Exception as exc:
@@ -6028,17 +5909,13 @@ def get_community_loadouts():
 
     conn = get_db()
     try:
-        sql = "SELECT * FROM community_loadouts WHERE 1=1"
-        params = []
+        query = select(CL)
         if category and category != "All":
-            sql += " AND category = ?"
-            params.append(category)
+            query = query.where(CL.c.category == category)
         if author:
-            sql += " AND created_by = ?"
-            params.append(author)
-        
-        sql += " ORDER BY is_official DESC, upvotes DESC, created_at DESC LIMIT 100"
-        rows = conn.execute(sql, tuple(params)).fetchall()
+            query = query.where(CL.c.created_by == author)
+        rows = conn.run(query.order_by(CL.c.is_official.desc(), CL.c.upvotes.desc(), CL.c.created_at.desc())
+                        .limit(100)).fetchall()
         
         auth_user = _current_auth_user()
         user_id = str(auth_user.get("user_id") or auth_user.get("discord_id") or "") if auth_user else ""
@@ -6047,10 +5924,8 @@ def get_community_loadouts():
             ip = request.remote_addr or "127.0.0.1"
             user_id = f"anon_{client_header}_{ip}"[:64]
 
-        upvoted_rows = conn.execute(
-            "SELECT loadout_id FROM community_loadout_upvotes WHERE user_id = ?",
-            (user_id,)
-        ).fetchall()
+        upvoted_rows = conn.run(select(CommunityLoadoutUpvote.loadout_id)
+                                .where(CommunityLoadoutUpvote.user_id == user_id)).fetchall()
         user_upvoted_ids = {u["loadout_id"] for u in upvoted_rows}
 
         weekly_views = _loadout_weekly_views(conn)
@@ -6124,14 +5999,10 @@ def create_community_loadout():
 
     conn = get_db()
     try:
-        conn.execute("""
-            INSERT INTO community_loadouts
-            (id, short_code, name, description, tags, category, order_items, drop_items, user_id, created_by, upvotes, views, is_official, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)
-        """, (
-            loadout_id, short_code, name, description, tags, category,
-            json.dumps(order_items), json.dumps(drop_items),
-            user_id, created_by, is_official, now_iso, now_iso
+        conn.run(insert(CL).values(
+            id=loadout_id, short_code=short_code, name=name, description=description, tags=tags, category=category,
+            order_items=json.dumps(order_items), drop_items=json.dumps(drop_items), user_id=user_id,
+            created_by=created_by, upvotes=0, views=1, is_official=is_official, created_at=now_iso, updated_at=now_iso,
         ))
         conn.commit()
 
@@ -6168,18 +6039,14 @@ def get_loadout_by_code(short_code: str):
     conn = get_db()
     try:
         # 1. Community Loadouts
-        row = conn.execute(
-            "SELECT * FROM community_loadouts WHERE UPPER(short_code) = ? OR id = ?",
-            (code, short_code)
-        ).fetchone()
+        row = conn.run(select(CL).where(or_(func.upper(CL.c.short_code) == code, CL.c.id == short_code))).fetchone()
 
         # 2. Staff Curated Pocket Bundles
         if not row:
             clean_bundle_id = code.replace("STAFF-", "").replace("BDL-", "").replace("CHOP-", "").lower()
-            bundle_row = conn.execute(
-                "SELECT * FROM pocket_bundles WHERE UPPER(id) = ? OR UPPER(name) = ? OR LOWER(id) = ? OR id = ?",
-                (code, code, clean_bundle_id, short_code)
-            ).fetchone()
+            bundle_row = conn.run(select(PB).where(or_(
+                func.upper(PB.c.id) == code, func.upper(PB.c.name) == code,
+                func.lower(PB.c.id) == clean_bundle_id, PB.c.id == short_code))).fetchone()
             if bundle_row:
                 order_items = json.loads(bundle_row["order_items"] or "[]")
                 drop_items = json.loads(bundle_row["drop_items"] or "[]")
@@ -6203,10 +6070,7 @@ def get_loadout_by_code(short_code: str):
 
         # 3. Shared Pockets
         if not row:
-            shared_row = conn.execute(
-                "SELECT * FROM shared_pockets WHERE id = ?",
-                (short_code,)
-            ).fetchone()
+            shared_row = conn.run(select(SP).where(SP.c.id == short_code)).fetchone()
             if shared_row:
                 return jsonify({
                     "id": shared_row["id"],
@@ -6227,7 +6091,7 @@ def get_loadout_by_code(short_code: str):
             return jsonify({"error": "Loadout not found"}), 404
 
         try:
-            conn.execute("UPDATE community_loadouts SET views = views + 1 WHERE id = ?", (row["id"],))
+            conn.run(update(CL).where(CL.c.id == row["id"]).values(views=CL.c.views + 1))
             conn.commit()
         except Exception:
             pass
@@ -6273,18 +6137,14 @@ def upvote_loadout(loadout_id: str):
         target_id = loadout_id.strip()
 
         # Check if already upvoted in database
-        existing = conn.execute(
-            "SELECT 1 FROM community_loadout_upvotes WHERE loadout_id = ? AND user_id = ?",
-            (target_id, user_id)
-        ).fetchone()
+        UV = CommunityLoadoutUpvote
+        mine = and_(UV.loadout_id == target_id, UV.user_id == user_id)
+        existing = conn.run(select(literal(1)).where(mine)).fetchone()
 
         now_iso = datetime.utcnow().isoformat()
         if existing:
             # Remove upvote (toggle off)
-            conn.execute(
-                "DELETE FROM community_loadout_upvotes WHERE loadout_id = ? AND user_id = ?",
-                (target_id, user_id)
-            )
+            conn.run(delete(UV).where(mine))
             is_upvoted = False
         else:
             # Insert upvote in database
@@ -6294,18 +6154,12 @@ def upvote_loadout(loadout_id: str):
             is_upvoted = True
 
         # Sync count in community_loadouts table if it exists
-        count_row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM community_loadout_upvotes WHERE loadout_id = ?",
-            (target_id,)
-        ).fetchone()
+        count_row = conn.run(select(func.count().label("cnt")).where(UV.loadout_id == target_id)).fetchone()
         count = count_row["cnt"] if count_row else (1 if is_upvoted else 0)
 
         # Also update raw ID without bundle- prefix if applicable
         raw_id = target_id.replace("bundle-", "")
-        conn.execute(
-            "UPDATE community_loadouts SET upvotes = ? WHERE id = ? OR id = ?",
-            (count, target_id, raw_id)
-        )
+        conn.run(update(CL).where(CL.c.id.in_((target_id, raw_id))).values(upvotes=count))
         conn.commit()
 
         return jsonify({
@@ -6325,7 +6179,7 @@ def delete_loadout(loadout_id: str):
     auth_user = _current_auth_user()
     conn = get_db()
     try:
-        row = conn.execute("SELECT * FROM community_loadouts WHERE id = ?", (loadout_id,)).fetchone()
+        row = _loadout(conn, loadout_id)
         if not row:
             return jsonify({"error": "Loadout not found"}), 404
 
@@ -6334,7 +6188,7 @@ def delete_loadout(loadout_id: str):
         if not is_admin and (not user_id or str(row["user_id"]) != user_id):
             return jsonify({"error": "Permission denied"}), 403
 
-        conn.execute("DELETE FROM community_loadouts WHERE id = ?", (loadout_id,))
+        conn.run(delete(CL).where(CL.c.id == loadout_id))
         conn.commit()
         return jsonify({"success": True})
     except Exception as exc:
@@ -6358,10 +6212,8 @@ def get_user_presets():
 
     conn = get_db()
     try:
-        rows = conn.execute(
-            "SELECT * FROM user_custom_presets WHERE user_id = ? ORDER BY updated_at DESC",
-            (user_id,)
-        ).fetchall()
+        P = UserCustomPreset.__table__
+        rows = conn.run(select(P).where(P.c.user_id == user_id).order_by(P.c.updated_at.desc())).fetchall()
 
         presets = []
         for r in rows:
@@ -6447,10 +6299,10 @@ def delete_user_preset(preset_id: str):
 
     conn = get_db()
     try:
-        conn.execute(
-            "DELETE FROM user_custom_presets WHERE id = ? AND (user_id = ? OR ? = '1')",
-            (preset_id, user_id, "1" if auth_user and auth_user.get("is_admin") else "0")
-        )
+        stmt = delete(UserCustomPreset).where(UserCustomPreset.id == preset_id)
+        if not (auth_user and auth_user.get("is_admin")):
+            stmt = stmt.where(UserCustomPreset.user_id == user_id)
+        conn.run(stmt)
         conn.commit()
         return jsonify({"success": True})
     except Exception as exc:
@@ -6480,10 +6332,8 @@ def api_user_favorite_islands():
     conn = get_db()
     try:
         if request.method == "GET":
-            rows = conn.execute(
-                "SELECT island_id FROM user_favorite_islands WHERE user_id = ? ORDER BY created_at DESC",
-                (user_id,)
-            ).fetchall()
+            rows = conn.run(select(UserFavoriteIsland.island_id).where(UserFavoriteIsland.user_id == user_id)
+                            .order_by(UserFavoriteIsland.created_at.desc())).fetchall()
             favorite_islands = [r["island_id"] for r in rows if r["island_id"]]
             return jsonify({
                 "ok": True,
@@ -6500,7 +6350,7 @@ def api_user_favorite_islands():
         if "favorites" in data or "favorite_islands" in data or isinstance(data, list):
             fav_list = data.get("favorites") or data.get("favorite_islands") or data
             if isinstance(fav_list, list):
-                conn.execute("DELETE FROM user_favorite_islands WHERE user_id = ?", (user_id,))
+                conn.run(delete(UserFavoriteIsland).where(UserFavoriteIsland.user_id == user_id))
                 clean_ids = {str(i_id).strip().lower()[:64] for i_id in fav_list} - {""}
                 if clean_ids:
                     conn.run(insert_ignore(UserFavoriteIsland, [
@@ -6523,10 +6373,8 @@ def api_user_favorite_islands():
             conn.run(upsert(UserFavoriteIsland, {"user_id": user_id, "island_id": island_id, "created_at": now_iso},
                             key=["user_id", "island_id"]))
         else:
-            conn.execute(
-                "DELETE FROM user_favorite_islands WHERE user_id = ? AND island_id = ?",
-                (user_id, island_id)
-            )
+            conn.run(delete(UserFavoriteIsland).where(UserFavoriteIsland.user_id == user_id,
+                                                      UserFavoriteIsland.island_id == island_id))
 
         conn.commit()
         return jsonify({
@@ -6565,11 +6413,9 @@ def api_user_characters():
     conn = get_db()
     try:
         if request.method == "GET":
-            placeholders = ",".join("?" for _ in cand_user_ids)
-            rows = conn.execute(
-                f"SELECT * FROM user_saved_characters WHERE user_id IN ({placeholders}) ORDER BY is_default DESC, updated_at DESC",
-                cand_user_ids,
-            ).fetchall()
+            SC = UserSavedCharacter.__table__
+            rows = conn.run(select(SC).where(SC.c.user_id.in_(cand_user_ids))
+                            .order_by(SC.c.is_default.desc(), SC.c.updated_at.desc())).fetchall()
             characters = []
             seen_ids = set()
             for r in rows:
@@ -6597,13 +6443,9 @@ def api_user_characters():
 
         now_iso = datetime.utcnow().isoformat()
         # Clear existing across all candidate alias IDs and replace with new state
-        del_ph = ",".join("?" for _ in cand_user_ids)
-        previous_igns = {
-            clean_text(r[0]) for r in conn.execute(
-                f"SELECT ign FROM user_saved_characters WHERE user_id IN ({del_ph})", cand_user_ids,
-            ).fetchall()
-        }
-        conn.execute(f"DELETE FROM user_saved_characters WHERE user_id IN ({del_ph})", cand_user_ids)
+        theirs = UserSavedCharacter.user_id.in_(cand_user_ids)
+        previous_igns = {clean_text(r[0]) for r in conn.run(select(UserSavedCharacter.ign).where(theirs)).fetchall()}
+        conn.run(delete(UserSavedCharacter).where(theirs))
         for idx, item in enumerate(char_list[:3]):
             c_id = str(item.get("id") or f"char_{int(time.time()*1000)}_{idx}")
             ign = str(item.get("ign") or "").strip()[:10]
@@ -6664,13 +6506,11 @@ def _flag_banned_passport_igns(user: dict, igns: list[str]) -> None:
         logger.info("Passport IGN %r saved by %s matches ban of %s", ign, uid, banned)
         try:
             with connect_db() as db:
-                db.execute(
-                    "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (uid, user.get("username"), "banned_ign_saved", uid,
-                     json.dumps({"ign": ign, "banned_account": banned, "ban_status_id": hit.get("status_id")}),
-                     int(time.time())),
-                )
+                db.run(insert(AE).values(
+                    actor_user_id=uid, actor_name=user.get("username"), action="banned_ign_saved", target=uid,
+                    details=json.dumps({"ign": ign, "banned_account": banned, "ban_status_id": hit.get("status_id")}),
+                    created_at=int(time.time()),
+                ))
                 db.commit()
         except Exception as exc:
             logger.debug("Audit row for banned IGN not written: %s", exc)
@@ -6918,11 +6758,8 @@ def api_user_features_seen():
         # GET: return dictionary of seen feature IDs
         seen_features = {}
         if cand_ids:
-            placeholders = ",".join("?" for _ in cand_ids)
-            rows = conn.execute(
-                f"SELECT feature_id, seen_at FROM user_features_seen WHERE user_id IN ({placeholders})",
-                cand_ids,
-            ).fetchall()
+            rows = conn.run(select(UserFeatureSeen.feature_id, UserFeatureSeen.seen_at)
+                            .where(UserFeatureSeen.user_id.in_(list(cand_ids)))).fetchall()
             for r in rows:
                 seen_features[r["feature_id"]] = r["seen_at"]
 
@@ -7058,11 +6895,7 @@ def _default_character(conn, ids) -> dict | None:
     ids = [i for i in dict.fromkeys(str(i) for i in ids) if i]
     if not ids:
         return None
-    row = conn.execute(
-        f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({','.join('?' * len(ids))}) "
-        f"ORDER BY is_default DESC, updated_at DESC LIMIT 1",
-        tuple(ids),
-    ).fetchone()
+    row = conn.run(_default_character_query(ids)).fetchone()
     return {"ign": row["ign"] or "", "island": row["island_name"] or ""} if row else None
 
 
@@ -7095,9 +6928,9 @@ def _passport_derived(conn, user_id: str) -> dict:
 
 def _handle_problem(conn, handle: str, user_id: str) -> tuple[str, int] | None:
     """Why this public handle can't be used by this user, as (message, http status), or None if fine."""
-    kept = conn.execute(
-        "SELECT 1 FROM user_public_passports WHERE user_id = ? AND LOWER(username) = ?",
-        (user_id, handle),
+    PP = UserPublicPassport
+    kept = conn.run(
+        select(literal(1)).where(PP.user_id == user_id, func.lower(PP.username) == handle)
     ).fetchone() if user_id else None
     if kept and _LEGACY_HANDLE_RE.fullmatch(handle):
         return None  # the user's own handle from before the 5-character rule
@@ -7105,9 +6938,8 @@ def _handle_problem(conn, handle: str, user_id: str) -> tuple[str, int] | None:
         return "Choose a username of 5-30 letters and numbers, with no spaces or symbols.", 400
     if handle in _RESERVED_HANDLES:
         return "That username is reserved. Please choose another.", 400
-    taken = conn.execute(
-        "SELECT 1 FROM user_public_passports WHERE LOWER(username) = ? AND user_id != ?",
-        (handle, user_id),
+    taken = conn.run(
+        select(literal(1)).where(func.lower(PP.username) == handle, PP.user_id != user_id)
     ).fetchone()
     if taken:
         return "That username is already taken.", 409
@@ -7149,7 +6981,7 @@ def api_user_passport():
         if request.method == "DELETE":
             if not auth_user:
                 return jsonify({"ok": False, "error": "Authentication required"}), 401
-            conn.execute("DELETE FROM user_public_passports WHERE user_id = ?", (user_id,))
+            conn.run(delete(UserPublicPassport).where(UserPublicPassport.user_id == user_id))
             conn.commit()
             _invalidate_presence_cache()
             return jsonify({"ok": True, "success": True})
@@ -7157,10 +6989,8 @@ def api_user_passport():
         if request.method == "GET":
             # By account ID only. The handle is chosen freely, so looking it up by the Discord name handed
             # whoever shared that name someone else's passport, private fields included.
-            row = conn.execute(
-                "SELECT * FROM user_public_passports WHERE user_id = ?",
-                (user_id,)
-            ).fetchone()
+            PP = UserPublicPassport.__table__
+            row = conn.run(select(PP).where(PP.c.user_id == user_id)).fetchone()
 
             if not row:
                 return jsonify({"ok": True, "passport": None})
@@ -7273,11 +7103,9 @@ def api_public_passport_get(username: str):
 
     conn = get_db()
     try:
-        row = conn.execute(
-            """SELECT * FROM user_public_passports 
-               WHERE LOWER(username) = LOWER(?) OR user_id = ?""",
-            (clean_uname, clean_uname)
-        ).fetchone()
+        PP = UserPublicPassport.__table__
+        row = conn.run(select(PP).where(or_(func.lower(PP.c.username) == func.lower(clean_uname),
+                                            PP.c.user_id == clean_uname))).fetchone()
 
         if not row:
             return jsonify({"error": "Passport not found", "passport": None}), 404
@@ -7409,9 +7237,9 @@ _community_count_lock = threading.Lock()
 # What the community counter adds up besides site visits: (key, table, time column, where).
 # Every table keeps its rows; orders from the website and Discord share order_bot_queue.
 _COMMUNITY_SOURCES = (
-    ("flights", "island_visits", "timestamp", ""),
-    ("searches", "command_search_events", "created_at", ""),
-    ("orders", "order_bot_queue", "created_at", ""),
+    ("flights", IslandVisit.timestamp),
+    ("searches", CommandSearchEvent.created_at),
+    ("orders", OrderBotQueue.created_at),
 )
 # Events that have no table of their own: counted per day (catalog item views)
 COMMUNITY_EVENT_KINDS = {"catalog_lookup"}
@@ -7433,26 +7261,23 @@ def _community_counts(conn, now: int) -> dict:
         week_start = today_start - 6 * 86400
         previous = cache["value"] or {}
         value: dict = {}
-        for key, table, column, where in _COMMUNITY_SOURCES:
+        for key, column in _COMMUNITY_SOURCES:
+            table = column.class_.__tablename__
             try:
-                row = conn.execute(
-                    f"SELECT COUNT(*) AS total, "
-                    f"COALESCE(SUM(CASE WHEN {column} >= ? THEN 1 ELSE 0 END), 0) AS week, "
-                    f"COALESCE(SUM(CASE WHEN {column} >= ? THEN 1 ELSE 0 END), 0) AS today "
-                    f"FROM {table} {where}",
-                    (week_start, today_start),
+                row = conn.run(
+                    select(func.count().label("total"),
+                           func.coalesce(func.sum(case((column >= week_start, 1), else_=0)), 0).label("week"),
+                           func.coalesce(func.sum(case((column >= today_start, 1), else_=0)), 0).label("today"))
+                    .select_from(column.class_)
                 ).fetchone()
                 value[key] = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
             except Exception as exc:
                 logger.warning("Community count for %s unavailable: %s", table, exc)
                 value[key] = previous.get(key) or {"total": 0, "week": 0, "today": 0}
         try:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(events), 0) AS total, "
-                "COALESCE(SUM(CASE WHEN day >= ? THEN events ELSE 0 END), 0) AS week, "
-                "COALESCE(SUM(CASE WHEN day = ? THEN events ELSE 0 END), 0) AS today "
-                "FROM community_event_daily WHERE kind = 'catalog_lookup'",
-                (_presence_day(now - 6 * 86400), day),
+            from utils.db_models import CommunityEventDaily as E
+            row = conn.run(
+                _period_sums(E.events, E.day, _presence_day(now - 6 * 86400), day).where(E.kind == "catalog_lookup")
             ).fetchone()
             value["catalog_lookups"] = {"total": int(row["total"] or 0), "week": int(row["week"] or 0), "today": int(row["today"] or 0)}
         except Exception as exc:
@@ -7466,13 +7291,8 @@ def _site_traffic(conn, now: int) -> dict:
     """The community counter ("All-time community flights & visits"): every island flight, item /
     villager search, bot order and catalog lookup, plus website visits."""
     week_start = _presence_day(now - 6 * 86400)
-    row = conn.execute(
-        "SELECT COALESCE(SUM(visits), 0) AS total, "
-        "COALESCE(SUM(CASE WHEN day >= ? THEN visits ELSE 0 END), 0) AS week, "
-        "COALESCE(SUM(CASE WHEN day = ? THEN visits ELSE 0 END), 0) AS today "
-        "FROM site_visit_daily",
-        (week_start, _presence_day(now)),
-    ).fetchone()
+    from utils.db_models import SiteVisitDaily as SV
+    row = conn.run(_period_sums(SV.visits, SV.day, week_start, _presence_day(now))).fetchone()
     counts = _community_counts(conn, now)
     sum_of = lambda period: sum(c[period] for c in counts.values())  # noqa: E731
     return {
@@ -7532,7 +7352,7 @@ def _prune_presence(conn, now: int, *, force: bool = False) -> None:
     if not force and now - _presence_last_prune < PRESENCE_PRUNE_INTERVAL:
         return
     _presence_last_prune = now
-    cur = conn.execute("DELETE FROM user_online_presence WHERE last_heartbeat < ?", (now - PRESENCE_ROW_SECONDS,))
+    cur = conn.run(delete(UserOnlinePresence).where(UserOnlinePresence.last_heartbeat < now - PRESENCE_ROW_SECONDS))
     conn.commit()
     if getattr(cur, "rowcount", 0) > 0:
         _invalidate_presence_cache()
@@ -7590,11 +7410,12 @@ def _presence_people(conn, now: int) -> list[dict]:
         if rows is not None and time.time() - _presence_cache["at"] < PRESENCE_CACHE_SECONDS:
             return rows
 
-    raw = conn.execute(
-        "SELECT * FROM user_online_presence WHERE last_heartbeat >= ? "
-        "AND NOT (status = 'idle' AND created_at < ?) "
-        "ORDER BY last_heartbeat DESC LIMIT 1000",
-        (now - PRESENCE_ACTIVE_SECONDS, now - PRESENCE_IDLE_HIDE_SECONDS),
+    P = UserOnlinePresence.__table__
+    raw = conn.run(
+        select(P)
+        .where(P.c.last_heartbeat >= now - PRESENCE_ACTIVE_SECONDS,
+               ~and_(P.c.status == "idle", P.c.created_at < now - PRESENCE_IDLE_HIDE_SECONDS))
+        .order_by(P.c.last_heartbeat.desc()).limit(1000)
     ).fetchall()
     people: dict[str, dict] = {}
     for r in raw:
@@ -7709,21 +7530,19 @@ def _build_radar_payload() -> dict:
 
 def _claim_pending_waves(conn, now: int, user_id: str, session_id: str) -> list[dict]:
     """Return waves queued for this account/session and mark them delivered."""
-    rows = conn.execute("""
-        SELECT * FROM user_waves
-        WHERE status = 'pending'
-          AND expires_at >= ?
-          AND (
-              (to_user_id IS NOT NULL AND to_user_id != '' AND to_user_id = ?)
-              OR (to_session_id IS NOT NULL AND to_session_id != '' AND to_session_id IN (?, ?))
-          )
-        ORDER BY created_at ASC
-    """, (now, user_id or "", session_id, _public_presence_id(session_id) if session_id else "")).fetchall()
+    WV = UserWave.__table__
+    sessions = (session_id, _public_presence_id(session_id) if session_id else "")
+    rows = conn.run(
+        select(WV)
+        .where(WV.c.status == "pending", WV.c.expires_at >= now,
+               or_(and_(WV.c.to_user_id.is_not(None), WV.c.to_user_id != "", WV.c.to_user_id == (user_id or "")),
+                   and_(WV.c.to_session_id.is_not(None), WV.c.to_session_id != "", WV.c.to_session_id.in_(sessions))))
+        .order_by(WV.c.created_at.asc())
+    ).fetchall()
     if not rows:
         return []
     waves = _wave_payloads(conn, now, [dict(r) for r in rows])
-    marks = ",".join(["?"] * len(waves))
-    conn.execute(f"UPDATE user_waves SET status = 'delivered' WHERE id IN ({marks})", [w["id"] for w in waves])
+    conn.run(update(WV).where(WV.c.id.in_([w["id"] for w in waves])).values(status="delivered"))
     conn.commit()
     return waves
 
@@ -7837,11 +7656,7 @@ def api_presence_heartbeat():
                 try:
                     from utils.unified_auth import resolve_all_user_ids
                     cand_ids = resolve_all_user_ids(auth_user) or [user_id]
-                    char_row = conn.execute(
-                        f"SELECT ign, island_name FROM user_saved_characters WHERE user_id IN ({','.join('?' for _ in cand_ids)}) "
-                        "ORDER BY is_default DESC, updated_at DESC LIMIT 1",
-                        tuple(cand_ids),
-                    ).fetchone()
+                    char_row = conn.run(_default_character_query(cand_ids)).fetchone()
                     if char_row:
                         if not ign:
                             ign = str(char_row["ign"] or "").strip()
@@ -7874,10 +7689,11 @@ def api_presence_heartbeat():
         if is_idle:
             status = "idle"
 
-        previous = conn.execute(
-            "SELECT status, current_activity, `current_path`, current_island, viewing_item, ordering_items "
-            "FROM user_online_presence WHERE session_id = ?",
-            (session_id,),
+        OP = UserOnlinePresence
+        previous = conn.run(
+            select(OP.status, OP.current_activity, OP.current_path, OP.current_island, OP.viewing_item,
+                   OP.ordering_items)
+            .where(OP.session_id == session_id)
         ).fetchone()
 
         # A passive beat comes from a background tab while another tab of the same browser is in
@@ -7979,11 +7795,9 @@ def api_presence_leave():
             # short grace: a reload beats again within it (no offline blink, no extra visit), a real
             # close drops out when the sweeper next runs.
             expire_at = int(time.time()) - PRESENCE_ACTIVE_SECONDS + PRESENCE_LEAVE_GRACE_SECONDS
-            conn.execute(
-                "UPDATE user_online_presence SET last_heartbeat = "
-                "CASE WHEN last_heartbeat > ? THEN ? ELSE last_heartbeat END WHERE session_id = ?",
-                (expire_at, expire_at, session_id),
-            )
+            OP = UserOnlinePresence
+            conn.run(update(OP).where(OP.session_id == session_id, OP.last_heartbeat > expire_at)
+                     .values(last_heartbeat=expire_at))
             conn.commit()
             _ensure_presence_sweeper()
         except Exception:
@@ -8002,7 +7816,7 @@ FRIENDS_MAX = 200
 
 def _has_column(conn, table: str, column: str) -> bool:
     try:
-        conn.execute(f"SELECT {column} FROM {table} LIMIT 1").fetchall()
+        conn.run(select(sa_column(column)).select_from(sa_table(table)).limit(1)).fetchall()
         return True
     except Exception:
         try:
@@ -8016,10 +7830,10 @@ def _online_presence_rows(conn, now: int) -> list[dict]:
     """Every active presence row (one per tab), newest first. Unlike _presence_people, not one per person,
     so a wave back can reach the exact tab that waved."""
     try:
-        return [dict(r) for r in conn.execute(
-            "SELECT session_id, user_id, username, display_name, avatar_url, is_guest FROM user_online_presence "
-            "WHERE last_heartbeat >= ? ORDER BY last_heartbeat DESC LIMIT 1000",
-            (now - PRESENCE_ACTIVE_SECONDS,),
+        OP = UserOnlinePresence
+        return [dict(r) for r in conn.run(
+            select(OP.session_id, OP.user_id, OP.username, OP.display_name, OP.avatar_url, OP.is_guest)
+            .where(OP.last_heartbeat >= now - PRESENCE_ACTIVE_SECONDS).order_by(OP.last_heartbeat.desc()).limit(1000)
         ).fetchall()]
     except Exception:
         try:
@@ -8053,9 +7867,8 @@ def _resolve_resident(conn, now: int, presence_id: str = "", username: str = "")
         return uid, row
     if not matches:
         try:
-            found = conn.execute(
-                "SELECT unified_user_id FROM unified_accounts WHERE LOWER(primary_username) = ? LIMIT 2", (name,)
-            ).fetchall()
+            found = conn.run(select(UnifiedAccount.unified_user_id)
+                             .where(func.lower(UnifiedAccount.primary_username) == name).limit(2)).fetchall()
         except Exception:
             try:
                 conn.rollback()
@@ -8083,10 +7896,9 @@ def _member_cards(conn, now: int, user_ids) -> dict[str, dict]:
     for i in range(0, len(rest), 500):
         chunk = rest[i:i + 500]
         try:
-            for r in conn.execute(
-                f"SELECT unified_user_id, primary_username, primary_avatar FROM unified_accounts "
-                f"WHERE unified_user_id IN ({','.join('?' * len(chunk))})", tuple(chunk),
-            ).fetchall():
+            UA = UnifiedAccount
+            for r in conn.run(select(UA.unified_user_id, UA.primary_username, UA.primary_avatar)
+                              .where(UA.unified_user_id.in_(list(chunk)))).fetchall():
                 cards[str(r[0])] = {"username": r[1] or "", "display_name": r[1] or "", "avatar": r[2] or ""}
         except Exception as exc:
             logger.debug("[Presence] Account lookup for cards failed: %s", exc)
@@ -8106,11 +7918,11 @@ def _ensure_friends_table(conn):
         return
     old_rows = None
     if _has_column(conn, "user_friends", "friend_username"):
-        old_rows = [dict(r) for r in conn.execute(
-            "SELECT user_id, friend_username, created_at FROM user_friends").fetchall()]
+        old = sa_table("user_friends", sa_column("user_id"), sa_column("friend_username"), sa_column("created_at"))
+        old_rows = [dict(r) for r in conn.run(select(old.c.user_id, old.c.friend_username, old.c.created_at)).fetchall()]
         for name in ("user_friends_legacy", f"user_friends_legacy_{int(time.time())}"):
             try:
-                conn.execute(f"ALTER TABLE user_friends RENAME TO {name}")
+                conn.run(text(f"ALTER TABLE user_friends RENAME TO {name}"))
                 conn.commit()
                 break
             except Exception:
@@ -8146,7 +7958,7 @@ def _friend_ids(conn, user_id: str) -> set[str]:
     if not user_id:
         return set()
     _ensure_friends_table(conn)
-    rows = conn.execute("SELECT friend_user_id FROM user_friends WHERE user_id = ?", (user_id,)).fetchall()
+    rows = conn.run(select(UserFriend.friend_user_id).where(UserFriend.user_id == user_id)).fetchall()
     return {str(r[0]) for r in rows}
 
 
@@ -8194,10 +8006,7 @@ def api_user_friends():
             if friend_id not in friends:
                 if len(friends) >= FRIENDS_MAX:
                     return jsonify({"ok": False, "error": f"Friends list is full ({FRIENDS_MAX})"}), 400
-                conn.execute(
-                    "INSERT INTO user_friends (user_id, friend_user_id, created_at) VALUES (?, ?, ?)",
-                    (user_id, friend_id, now),
-                )
+                conn.run(insert(UserFriend).values(user_id=user_id, friend_user_id=friend_id, created_at=now))
                 conn.commit()
         else:
             # A friend who is offline can only be named by their current name, so look in the list first
@@ -8205,9 +8014,8 @@ def api_user_friends():
             if not friend_id:
                 friend_id, _ = _resolve_resident(conn, now, presence_id, username)
             if friend_id:
-                conn.execute(
-                    "DELETE FROM user_friends WHERE user_id = ? AND friend_user_id = ?", (user_id, friend_id)
-                )
+                conn.run(delete(UserFriend).where(UserFriend.user_id == user_id,
+                                                  UserFriend.friend_user_id == friend_id))
                 conn.commit()
         return jsonify({"ok": True, "friends": sorted(_friend_names(conn, now, user_id))})
     except Exception as exc:
@@ -8245,10 +8053,9 @@ def api_presence_online():
             try:
                 for i in range(0, len(member_ids), 500):
                     chunk = member_ids[i:i + 500]
-                    for row in conn.execute(
-                        f"SELECT user_id, username, is_public, native_fruit FROM user_public_passports "
-                        f"WHERE user_id IN ({','.join('?' for _ in chunk)})",
-                        tuple(chunk),
+                    PP = UserPublicPassport
+                    for row in conn.run(
+                        select(PP.user_id, PP.username, PP.is_public, PP.native_fruit).where(PP.user_id.in_(list(chunk)))
                     ).fetchall():
                         if int(row["is_public"] or 0):
                             passport_handles[str(row["user_id"])] = str(row["username"])
@@ -8450,20 +8257,17 @@ def api_presence_send_wave():
             "to_session_id": to_session_id or None,
             "created_at": now,
         }
-        conn.execute("""
-            INSERT INTO user_waves (
-                id, from_user_id, from_session_id, to_user_id, to_session_id, status, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-        """, (
-            wave["id"], from_user_id, wave["from_session_id"], wave["to_user_id"], wave["to_session_id"],
-            now, now + WAVE_TTL_SECONDS,
+        conn.run(insert(UserWave).values(
+            id=wave["id"], from_user_id=from_user_id, from_session_id=wave["from_session_id"],
+            to_user_id=wave["to_user_id"], to_session_id=wave["to_session_id"], status="pending",
+            created_at=now, expires_at=now + WAVE_TTL_SECONDS,
         ))
         conn.commit()
 
         wave_payload = _wave_payloads(conn, now, [wave])[0]
         # Live listeners get it instantly; otherwise it stays pending for the next heartbeat.
         if presence_hub.publish_to([_wave_account_key(to_user_id), to_session_id], "wave", wave_payload):
-            conn.execute("UPDATE user_waves SET status = 'delivered' WHERE id = ?", (wave["id"],))
+            conn.run(update(UserWave).where(UserWave.id == wave["id"]).values(status="delivered"))
             conn.commit()
         return jsonify({
             "ok": True,
@@ -9122,10 +8926,9 @@ def api_user_pockets():
     conn = get_db()
     try:
         if request.method == "GET":
-            row = conn.execute(
-                "SELECT order_items, drop_items, villager, updated_at FROM user_pocket_states WHERE user_id = ?",
-                (user_id,)
-            ).fetchone()
+            PS = UserPocketState
+            row = conn.run(select(PS.order_items, PS.drop_items, PS.villager, PS.updated_at)
+                           .where(PS.user_id == user_id)).fetchone()
             if not row:
                 return jsonify({
                     "ok": True,
@@ -9186,10 +8989,8 @@ def api_user_critters():
         hemisphere = (request.args.get("hemisphere") or "north").strip().lower()
 
         if request.method == "GET":
-            rows = conn.execute(
-                "SELECT critter_name FROM user_caught_critters WHERE user_id = ? AND hemisphere = ?",
-                (user_id, hemisphere)
-            ).fetchall()
+            CC = UserCaughtCritter
+            rows = conn.run(select(CC.critter_name).where(CC.user_id == user_id, CC.hemisphere == hemisphere)).fetchall()
             caught = [r["critter_name"] for r in rows if r["critter_name"]]
             return jsonify({
                 "ok": True,
@@ -9208,10 +9009,8 @@ def api_user_critters():
         if "caught" in data or isinstance(data, list):
             items = data.get("caught") if isinstance(data, dict) else data
             if isinstance(items, list):
-                conn.execute(
-                    "DELETE FROM user_caught_critters WHERE user_id = ? AND hemisphere = ?",
-                    (user_id, hemi)
-                )
+                conn.run(delete(UserCaughtCritter).where(UserCaughtCritter.user_id == user_id,
+                                                         UserCaughtCritter.hemisphere == hemi))
                 names = {str(itm).strip()[:128] for itm in items} - {""}
                 if names:
                     conn.run(insert_ignore(UserCaughtCritter, [
@@ -9235,10 +9034,9 @@ def api_user_critters():
             conn.run(insert_ignore(UserCaughtCritter, {
                 "user_id": user_id, "critter_name": name, "hemisphere": hemi, "caught_at": now_iso}))
         else:
-            conn.execute(
-                "DELETE FROM user_caught_critters WHERE user_id = ? AND critter_name = ? AND hemisphere = ?",
-                (user_id, name, hemi)
-            )
+            conn.run(delete(UserCaughtCritter).where(UserCaughtCritter.user_id == user_id,
+                                                     UserCaughtCritter.critter_name == name,
+                                                     UserCaughtCritter.hemisphere == hemi))
         conn.commit()
 
         return jsonify({
@@ -9274,10 +9072,8 @@ def api_user_tracker(tracker):
 
     conn = get_db()
     try:
-        row = conn.execute(
-            "SELECT data, updated_at FROM user_trackers WHERE user_id = ? AND tracker = ?",
-            (user_id, tracker),
-        ).fetchone()
+        row = conn.run(select(UserTracker.data, UserTracker.updated_at)
+                       .where(UserTracker.user_id == user_id, UserTracker.tracker == tracker)).fetchone()
 
         if request.method == "GET":
             if not row:
@@ -9376,7 +9172,7 @@ def api_user_privacy():
         if hide:
             # Take them off the roster now; their next beat comes back as an anonymous resident.
             try:
-                conn.execute("DELETE FROM user_online_presence WHERE user_id = ?", (uid,))
+                conn.run(delete(UserOnlinePresence).where(UserOnlinePresence.user_id == uid))
             except Exception as exc:
                 logger.warning("[Presence] Could not clear presence for %s: %s", uid, exc)
         conn.commit()
@@ -9421,15 +9217,13 @@ def api_user_notifications():
         return jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401
 
     owner_ids = _notification_owner_ids(auth_user, user_id)
-    in_owners = ",".join("?" for _ in owner_ids)
+    N = UserInAppNotification
+    mine = N.user_id.in_(list(owner_ids))
     conn = get_db()
     try:
         if request.method == "GET":
-            rows = conn.execute(
-                f"SELECT id, title, body, type, is_read, timestamp FROM user_in_app_notifications "
-                f"WHERE user_id IN ({in_owners}) ORDER BY timestamp DESC LIMIT 50",
-                owner_ids,
-            ).fetchall()
+            rows = conn.run(select(N.id, N.title, N.body, N.type, N.is_read, N.timestamp).where(mine)
+                            .order_by(N.timestamp.desc()).limit(50)).fetchall()
             notifs = []
             for r in rows:
                 notifs.append({
@@ -9448,7 +9242,7 @@ def api_user_notifications():
             })
 
         if request.method == "DELETE":
-            conn.execute(f"DELETE FROM user_in_app_notifications WHERE user_id IN ({in_owners})", owner_ids)
+            conn.run(delete(N).where(mine))
             conn.commit()
             return jsonify({"ok": True, "success": True, "notifications": []})
 
@@ -9502,10 +9296,8 @@ def api_user_notifications_read():
     owner_ids = _notification_owner_ids(auth_user, user_id)
     conn = get_db()
     try:
-        conn.execute(
-            f"UPDATE user_in_app_notifications SET is_read = 1 WHERE user_id IN ({','.join('?' for _ in owner_ids)})",
-            owner_ids,
-        )
+        conn.run(update(UserInAppNotification).where(UserInAppNotification.user_id.in_(list(owner_ids)))
+                 .values(is_read=1))
         conn.commit()
         return jsonify({"ok": True, "success": True})
     except Exception as exc:
