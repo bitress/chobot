@@ -4874,6 +4874,97 @@ def api_analytics_trend():
     })
 
 
+ACTIVE_USERS_LIMIT = 15
+
+
+@dashboard.route("/api/analytics/active-users", methods=["GET"])
+@api_auth_required
+def api_analytics_active_users():
+    """Members with the most island visits over the last ``days`` (7, 30 or 90, default 30).
+
+    Ranked by Discord account, not IGN: one member can fly under several IGNs, and an IGN
+    can be shared. Flights without a user_id can't be tied to anyone and are left out.
+    ``island_type`` is free / sub as in /api/analytics. Active days are GMT+8 calendar days.
+    """
+    from api.control_panel import sub_destination_filter
+
+    try:
+        days = int(request.args.get("days", 30))
+    except ValueError:
+        days = 30
+    days = days if days in (7, 30, 90) else 30
+    island_type = request.args.get("island_type", "").lower()
+
+    since = int(time.time()) - days * 86400
+    type_sql, type_params = "", []
+    if island_type in ("free", "sub"):
+        sub_sql, sub_params = sub_destination_filter("destination")
+        type_sql = f" AND {sub_sql}" if island_type == "sub" else f" AND NOT {sub_sql}"
+        type_params = list(sub_params)
+    window = f"timestamp >= ? AND user_id IS NOT NULL{type_sql}"
+
+    db = get_db()
+    try:
+        ranked = db.execute(
+            "SELECT user_id, COUNT(*) AS visits, COUNT(DISTINCT destination) AS islands, "
+            "MAX(timestamp) AS last_ts "
+            f"FROM island_visits WHERE {window} "
+            "GROUP BY user_id ORDER BY visits DESC, last_ts DESC LIMIT ?",
+            [since, *type_params, ACTIVE_USERS_LIMIT],
+        ).fetchall()
+        totals = db.execute(
+            f"SELECT COUNT(DISTINCT user_id) AS members, COUNT(*) AS visits FROM island_visits WHERE {window}",
+            [since, *type_params],
+        ).fetchone()
+        ids = [r["user_id"] for r in ranked]
+        detail = []
+        if ids:
+            # Only the ranked members' flights: few enough to work out days and IGNs here,
+            # without date functions that differ between SQLite and MySQL
+            marks = ",".join("?" * len(ids))
+            detail = db.execute(
+                "SELECT user_id, ign, timestamp FROM island_visits "
+                f"WHERE {window} AND user_id IN ({marks}) ORDER BY timestamp DESC",
+                [since, *type_params, *ids],
+            ).fetchall()
+    except Exception as exc:
+        logger.exception("Failed to rank active users")
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    finally:
+        db.close()
+
+    active_days: dict[str, set] = {}
+    igns: dict[str, list[str]] = {}
+    for r in detail:
+        uid = str(r["user_id"])
+        active_days.setdefault(uid, set()).add(datetime.fromtimestamp(int(r["timestamp"]), _GMT8).date())
+        names = igns.setdefault(uid, [])
+        if r["ign"] and r["ign"] not in names:
+            names.append(r["ign"])  # newest first
+
+    names = _resolve_discord_usernames(ids)
+    users = []
+    for r in ranked:
+        uid = str(r["user_id"])  # a string: Discord ids don't fit in a JS number
+        name = names.get(uid)
+        users.append({
+            "user_id": uid,
+            "name": name if name and name != uid else None,
+            "igns": igns.get(uid, []),
+            "visits": int(r["visits"] or 0),
+            "islands": int(r["islands"] or 0),
+            "active_days": len(active_days.get(uid, ())),
+            "last_visit": int(r["last_ts"] or 0),
+        })
+    return jsonify({
+        "ok": True,
+        "days": days,
+        "users": users,
+        "active_members": int((totals["members"] if totals else 0) or 0),
+        "visits": int((totals["visits"] if totals else 0) or 0),
+    })
+
+
 @dashboard.route("/api/bundles/stats", methods=["GET"])
 @api_auth_required
 def api_bundle_stats():
