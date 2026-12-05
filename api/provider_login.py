@@ -232,7 +232,6 @@ def _callback(provider: str):
             avatar=ident.avatar,
             email=ident.email,
             roles=ident.tiers,
-            sub_tier=ident.tiers[0] if ident.tiers else None,
             raw_profile=ident.raw,
             active_user_id=state_uid,
             discord_id_hint=ident.discord_id,
@@ -281,11 +280,10 @@ def _callback(provider: str):
         from api.flask_api import _client_ip, _record_website_login
         _record_website_login({
             "user_id": payload.get("user_id"),
+            "provider": provider,
             "username": payload.get("username"),
-            "account_name": f"{provider}:{ident.username}",
-            "avatar": payload.get("avatar"),
+            "account_name": ident.username,
             "roles": payload.get("roles") or [],
-            "role_count": len(payload.get("roles") or []),
             "is_admin": payload.get("is_admin"),
             "is_mod": payload.get("is_mod"),
             "ip_address": _client_ip(),

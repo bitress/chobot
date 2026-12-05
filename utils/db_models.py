@@ -462,29 +462,26 @@ class FeatureAnnouncement(Base):
 
 
 class WebsiteLoginEvent(Base):
-    """One website sign-in (api/flask_api.py _record_website_login). Matches api/dashboard.py's DDL:
-    created_at is ISO-8601 UTC text, account_name is "provider:username" for Patreon/Twitch logins."""
+    """One website sign-in (api/flask_api.py _record_website_login). Matches api/dashboard.py's DDL.
+
+    A snapshot of who signed in and how. Roles and staff flags are copied on purpose: they record
+    what the person had at that moment. Names and avatars live on user_provider_links.
+    created_at is ISO-8601 UTC text. Rows from before `provider` existed carry it in account_name
+    as "patreon:<name>" / "twitch:<name>" (no prefix = Discord)."""
 
     __tablename__ = "website_login_events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    username: Mapped[str | None] = mapped_column(String(255))
-    discord_name: Mapped[str | None] = mapped_column(String(255))
-    global_name: Mapped[str | None] = mapped_column(String(255))
-    account_name: Mapped[str | None] = mapped_column(String(255))
-    nickname: Mapped[str | None] = mapped_column(String(255))
-    avatar: Mapped[str | None] = mapped_column(Text)
+    provider: Mapped[str | None] = mapped_column(String(16))        # discord, patreon, twitch
+    username: Mapped[str | None] = mapped_column(String(255))       # display name at sign-in
+    account_name: Mapped[str | None] = mapped_column(String(255))   # the login's handle at sign-in
     roles: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    role_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_admin: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_mod: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     ip_address: Mapped[str | None] = mapped_column(String(64))
     user_agent: Mapped[str | None] = mapped_column(Text)
     return_to: Mapped[str | None] = mapped_column(Text)
-    discord_message_id: Mapped[str | None] = mapped_column(String(64))
-    discord_channel_id: Mapped[str | None] = mapped_column(String(64))
-    discord_guild_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[str] = mapped_column(String(40), nullable=False)
 
     __table_args__ = (

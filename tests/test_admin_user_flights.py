@@ -137,21 +137,24 @@ def test_moderation_states_warnings_and_reveals(client):
 def test_sign_ins_hide_ip_unless_owner(client, monkeypatch):
     c, _ = client
     conn = _db()
-    # The way api/flask_api.py _record_website_login writes them: ISO created_at, provider in account_name
-    for i, (account, ua) in enumerate((
-        ("", "Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/120 Safari/537"),
-        ("patreon:bitty", "Mozilla/5.0 (iPhone; CPU iPhone OS 17) Version/17 Mobile Safari/604"),
+    # ISO created_at, as api/flask_api.py _record_website_login writes it. The first two rows are
+    # from before the provider column (provider in account_name); the last is the current shape.
+    for i, (provider, account, ua) in enumerate((
+        (None, "", "Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/120 Safari/537"),
+        (None, "patreon:bitty", "Mozilla/5.0 (iPhone; CPU iPhone OS 17) Version/17 Mobile Safari/604"),
+        ("twitch", "bitty", "Mozilla/5.0 (Windows NT 10.0) Firefox/121"),
     )):
-        conn.execute("INSERT INTO website_login_events (user_id, roles, role_count, is_admin, is_mod, ip_address, user_agent, "
-                     "account_name, created_at) VALUES (?, '[]', 0, 0, 0, ?, ?, ?, ?)",
-                     (DISCORD, f"10.0.0.{i}", ua, account, f"1970-01-01T00:16:4{i}Z"))
+        conn.execute("INSERT INTO website_login_events (user_id, provider, roles, is_admin, is_mod, ip_address, "
+                     "user_agent, account_name, created_at) VALUES (?, ?, '[]', 0, 0, ?, ?, ?, ?)",
+                     (DISCORD, provider, f"10.0.0.{i}", ua, account, f"1970-01-01T00:16:4{i}Z"))
     conn.commit()
     conn.close()
 
     data = c.get(f"/api/control-panel/users/{DISCORD}/sign-ins").get_json()
     assert [(s["provider"], s["device"], s["at"]) for s in data["sign_ins"]] == [
-        ("patreon", "Safari on iPhone", 1001), ("discord", "Chrome on Windows", 1000)]
-    assert "ip_address" not in data["sign_ins"][0] and data["distinct_ips"] == 2 and not data["shows_ip"]
+        ("twitch", "Firefox on Windows", 1002), ("patreon", "Safari on iPhone", 1001),
+        ("discord", "Chrome on Windows", 1000)]
+    assert "ip_address" not in data["sign_ins"][0] and data["distinct_ips"] == 3 and not data["shows_ip"]
 
     from api import control_panel
     owner = {"user_id": DISCORD, "is_admin": True}
@@ -159,7 +162,7 @@ def test_sign_ins_hide_ip_unless_owner(client, monkeypatch):
     from api import admin_users
     monkeypatch.setattr(admin_users, "_get_current_user", lambda: owner)
     data = c.get(f"/api/control-panel/users/{DISCORD}/sign-ins").get_json()
-    assert data["sign_ins"][0]["ip_address"] == "10.0.0.1" and data["shows_ip"]
+    assert data["sign_ins"][0]["ip_address"] == "10.0.0.2" and data["shows_ip"]
 
 
 def test_login_time_from_either_schema():

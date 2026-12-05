@@ -337,7 +337,7 @@ def get_user(uid: str):
         "last_seen_at": (account or {}).get("updated_at"),
         "links": [{
             "provider": l.get("provider"), "provider_user_id": l.get("provider_user_id"),
-            "username": l.get("username"), "email": l.get("email"), "sub_tier": l.get("sub_tier"),
+            "username": l.get("username"), "email": l.get("email"),
             "created_at": l.get("created_at"),
         } for l in links],
         "characters": characters,
@@ -710,8 +710,11 @@ def user_sign_ins(uid: str):
     show_ip = can_manage_settings(_get_current_user())
     sign_ins = []
     for row in rows:
-        account_name = str(row.get("account_name") or "")
-        provider = account_name.split(":", 1)[0] if ":" in account_name else "discord"
+        provider = str(row.get("provider") or "")
+        if not provider:
+            # Rows from before the provider column: "patreon:<name>" / "twitch:<name>", else Discord
+            account_name = str(row.get("account_name") or "")
+            provider = account_name.split(":", 1)[0] if ":" in account_name else "discord"
         item = {
             "id": row["id"], "at": _login_ts(row), "provider": provider if provider in SIGN_IN_PROVIDERS else "discord",
             "device": _device(row.get("user_agent") or ""),

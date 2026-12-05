@@ -246,10 +246,11 @@ def test_legacy_login_table_is_replaced(tmp_path, monkeypatch, legacy_rows):
         assert bool(legacy) == bool(legacy_rows)
 
         # The real writer now succeeds against the new table
-        _record_website_login({"user_id": "42", "account_name": "patreon:x", "roles": [], "created_at": "2026-12-01T00:00:00Z"})
+        _record_website_login({"user_id": "42", "provider": "patreon", "account_name": "x", "roles": [],
+                               "created_at": "2026-12-01T00:00:00Z"})
         conn = database.connect_db()
-        saved = conn.execute("SELECT user_id, account_name, created_at FROM website_login_events").fetchall()
+        saved = conn.execute("SELECT user_id, provider, account_name, created_at FROM website_login_events").fetchall()
         conn.close()
-        assert [tuple(r) for r in saved] == [("42", "patreon:x", "2026-12-01T00:00:00Z")]
+        assert [tuple(r) for r in saved] == [("42", "patreon", "x", "2026-12-01T00:00:00Z")]
     finally:
         database.get_engine.cache_clear()

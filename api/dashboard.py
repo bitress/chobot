@@ -197,6 +197,37 @@ def get_db():
     return connect_db()
 
 
+def _upgrade_login_events(conn) -> None:
+    """Older website_login_events tables: add `provider`, and stop requiring role_count.
+
+    Sign-ins no longer write role_count (it is len(roles)) nor the Discord name / avatar /
+    message columns (they live on user_provider_links). Those columns stay until dropped by
+    hand; role_count was created NOT NULL without a database default, so inserts that leave
+    it out would fail until it is made nullable."""
+    from utils.database import get_backend
+
+    try:
+        conn.execute("ALTER TABLE website_login_events ADD COLUMN provider VARCHAR(16)")
+        conn.commit()
+    except Exception:
+        pass  # already there
+    if get_backend() == "mysql":
+        try:
+            conn.execute("ALTER TABLE website_login_events MODIFY COLUMN role_count INTEGER NULL")
+            conn.commit()
+        except Exception:
+            pass  # column already dropped
+    else:
+        # SQLite can't relax NOT NULL in place; role_count is derived, so drop it
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(website_login_events)").fetchall()}
+            if "role_count" in cols:
+                conn.execute("ALTER TABLE website_login_events DROP COLUMN role_count")
+                conn.commit()
+        except Exception:
+            pass
+
+
 def init_dashboard_db():
     """Create dashboard-specific tables if they do not already exist."""
     conn = None
@@ -292,31 +323,19 @@ def init_dashboard_db():
             CREATE TABLE IF NOT EXISTS website_login_events (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id           TEXT NOT NULL,
+                provider          TEXT,
                 username          TEXT,
-                discord_name      TEXT,
-                global_name       TEXT,
                 account_name      TEXT,
-                nickname          TEXT,
-                avatar            TEXT,
                 roles             TEXT NOT NULL DEFAULT '[]',
-                role_count        INTEGER NOT NULL DEFAULT 0,
                 is_admin          INTEGER NOT NULL DEFAULT 0,
                 is_mod            INTEGER NOT NULL DEFAULT 0,
                 ip_address        TEXT,
                 user_agent        TEXT,
                 return_to         TEXT,
-                discord_message_id TEXT,
-                discord_channel_id TEXT,
-                discord_guild_id TEXT,
                 created_at        TEXT NOT NULL
             )
         """)
-
-        try:
-            conn.execute("ALTER TABLE website_login_events ADD COLUMN discord_guild_id TEXT")
-            conn.commit()
-        except Exception:
-            pass  # Column already exists
+        _upgrade_login_events(conn)
 
         # Legacy table kept for backward compatibility
         conn.execute("""
@@ -5226,10 +5245,9 @@ def api_website_logins():
     if search:
         like = f"%{search}%"
         conditions.append(
-            "(user_id LIKE ? OR username LIKE ? OR discord_name LIKE ? OR "
-            "global_name LIKE ? OR account_name LIKE ? OR nickname LIKE ? OR ip_address LIKE ?)"
+            "(user_id LIKE ? OR username LIKE ? OR account_name LIKE ? OR ip_address LIKE ?)"
         )
-        params.extend([like, like, like, like, like, like, like])
+        params.extend([like, like, like, like])
 
     if access == "mod":
         conditions.append("is_mod = 1")

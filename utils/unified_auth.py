@@ -81,9 +81,9 @@ def persist_discord_roles(discord_id: Any, roles: List[Any]) -> bool:
             if stored == sorted(sub["roles"]):
                 return False
             conn.execute(
-                "UPDATE user_provider_links SET roles_json = ?, sub_tier = ?, updated_at = ? "
+                "UPDATE user_provider_links SET roles_json = ?, updated_at = ? "
                 "WHERE provider = 'discord' AND provider_user_id = ?",
-                (roles_json, sub["sub_tier"] or "", int(time.time()), pid),
+                (roles_json, int(time.time()), pid),
             )
             conn.commit()
             return True
@@ -133,7 +133,6 @@ def _ensure_unified_auth_tables(conn) -> None:
             username VARCHAR(255),
             avatar VARCHAR(512),
             roles_json TEXT,
-            sub_tier VARCHAR(64),
             raw_profile_json TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
@@ -220,11 +219,10 @@ def set_link_tiers(provider: str, provider_user_id: str, tiers: List[str], check
         if not link_columns_available():
             return
         conn.execute(
-            "UPDATE user_provider_links SET roles_json = ?, sub_tier = ?, tier_checked_at = ?, updated_at = ? "
+            "UPDATE user_provider_links SET roles_json = ?, tier_checked_at = ?, updated_at = ? "
             "WHERE provider = ? AND provider_user_id = ?",
             (
                 json.dumps(sorted(sub["roles"]), separators=(",", ":")),
-                sub["sub_tier"] or "",
                 int(checked_at or time.time()),
                 int(time.time()),
                 provider.lower(),
@@ -398,7 +396,6 @@ def provision_or_link_unified_account(
     avatar: str = "",
     email: Optional[str] = None,
     roles: Optional[List[str]] = None,
-    sub_tier: Optional[str] = None,
     raw_profile: Optional[Dict[str, Any]] = None,
     active_user_id: Optional[str] = None,
     discord_id_hint: Optional[str] = None,
@@ -517,16 +514,15 @@ def provision_or_link_unified_account(
             conn.execute(
                 """
                 INSERT INTO user_provider_links
-                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json,
+                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, raw_profile_json,
                  tier_checked_at, external_ref, linked_discord_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, provider_user_id) DO UPDATE SET
                     unified_user_id = excluded.unified_user_id,
                     email           = excluded.email,
                     username        = excluded.username,
                     avatar          = excluded.avatar,
                     roles_json      = excluded.roles_json,
-                    sub_tier        = excluded.sub_tier,
                     raw_profile_json = excluded.raw_profile_json,
                     tier_checked_at = excluded.tier_checked_at,
                     external_ref    = excluded.external_ref,
@@ -541,7 +537,6 @@ def provision_or_link_unified_account(
                     username,
                     avatar,
                     roles_json,
-                    sub_tier or "",
                     raw_json,
                     int(tier_checked_at) if tier_checked_at else None,
                     external_ref or None,
@@ -555,20 +550,19 @@ def provision_or_link_unified_account(
             conn.execute(
                 """
                 INSERT INTO user_provider_links
-                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, sub_tier, raw_profile_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, raw_profile_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, provider_user_id) DO UPDATE SET
                     unified_user_id = excluded.unified_user_id,
                     email           = excluded.email,
                     username        = excluded.username,
                     avatar          = excluded.avatar,
                     roles_json      = excluded.roles_json,
-                    sub_tier        = excluded.sub_tier,
                     raw_profile_json = excluded.raw_profile_json,
                     updated_at      = excluded.updated_at
                 """,
                 (provider, provider_user_id, unified_uid, clean_email, username, avatar, roles_json,
-                 sub_tier or "", raw_json, now, now),
+                 raw_json, now, now),
             )
         conn.commit()
 

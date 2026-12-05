@@ -89,25 +89,20 @@ def _visitor_ip() -> str:
 
 
 def _record_website_login(event: dict) -> None:
-    """Persist a successful website Discord OAuth login for dashboard audit history."""
+    """Persist a successful website sign-in (Discord, Patreon or Twitch) for the audit history."""
     db = get_db()
     try:
         db.execute(
             """INSERT INTO website_login_events
-                   (user_id, username, discord_name, global_name, account_name, nickname,
-                    avatar, roles, role_count, is_admin, is_mod, ip_address, user_agent,
-                    return_to, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (user_id, provider, username, account_name, roles, is_admin, is_mod,
+                    ip_address, user_agent, return_to, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 event.get("user_id") or "",
+                event.get("provider") or "discord",
                 event.get("username") or "",
-                event.get("discord_name") or "",
-                event.get("global_name") or "",
                 event.get("account_name") or "",
-                event.get("nickname") or "",
-                event.get("avatar") or "",
                 json.dumps(event.get("roles") or []),
-                int(event.get("role_count") or 0),
                 int(bool(event.get("is_admin"))),
                 int(bool(event.get("is_mod"))),
                 event.get("ip_address") or "",
@@ -2110,7 +2105,6 @@ def auth_callback():
                 # Only a verified email may match an existing account (it links that account to this Discord)
                 email=user_data.get("email") if user_data.get("verified") else None,
                 roles=member_roles,
-                sub_tier=None,
                 raw_profile=user_data,
                 active_user_id=active_user_id,
             )
@@ -2145,14 +2139,10 @@ def auth_callback():
 
         login_event = {
             "user_id": discord_user_id,
+            "provider": "discord",
             "username": discord_username,
-            "discord_name": discord_global_name or discord_account_name,
-            "global_name": discord_global_name,
             "account_name": discord_account_name,
-            "nickname": member_nickname,
-            "avatar": discord_avatar_url,
             "roles": member_roles,
-            "role_count": len(member_roles),
             "is_admin": is_admin,
             "is_mod": is_mod_user,
             "ip_address": _client_ip(),
