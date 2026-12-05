@@ -92,12 +92,8 @@ _DB_PATH = os.path.join(
 
 ALLOWED_CATEGORIES = ("public", "member", "order")
 ALLOWED_THEMES     = ("pink", "teal", "purple", "gold")
-ALLOWED_STATUSES   = ("ONLINE", "SUB ONLY", "REFRESHING", "OFFLINE")
 
-# Dodo code value that signals a gate-refresh is in progress
-REFRESHING_DODO_CODE = "GETTIN'"
-
-# Display status keys (derived from live fields, not the stored status column)
+# Display status keys (derived from live SysBot telemetry)
 STATUS_ONLINE     = "ONLINE"
 STATUS_REFRESHING = "REFRESHING"
 STATUS_OFFLINE    = "OFFLINE"
@@ -245,9 +241,6 @@ def init_dashboard_db():
                 cat            TEXT NOT NULL DEFAULT 'public',
                 description    TEXT NOT NULL DEFAULT '',
                 seasonal       TEXT NOT NULL DEFAULT '',
-                status         TEXT NOT NULL DEFAULT 'OFFLINE',
-                visitors       INTEGER NOT NULL DEFAULT 0,
-                dodo_code      TEXT,
                 map_url        TEXT,
                 updated_at     TEXT,
                 required_roles TEXT NOT NULL DEFAULT '[]',
@@ -316,6 +309,15 @@ def init_dashboard_db():
             conn.commit()
         except Exception:
             pass
+
+        # islands.status / visitors / dodo_code were saved copies of SysBot telemetry that went
+        # stale the moment they were written; live values are overlaid by _apply_live_status.
+        for column in ("status", "visitors", "dodo_code"):
+            try:
+                conn.execute(f"ALTER TABLE islands DROP COLUMN {column}")
+                conn.commit()
+            except Exception:
+                pass  # Already dropped
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS website_login_events (
@@ -1140,31 +1142,38 @@ def row_to_island_dict(row: dict) -> dict:
     return row
 
 
-def _load_bot_status_map() -> dict:
-    """Return island_id (lowercase name, as islands.id) → is_online from the SysBot telemetry cache.
+def _live_island_fields(live: dict | None) -> dict:
+    """Status, Dodo code, visitors and bot presence for one island from its telemetry entry.
 
-    Islands the worker has not polled yet are absent, so callers get None (unknown) for them.
+    `live` is a raw SysBot telemetry entry (unmasked). None means the worker has not polled the
+    island yet: it reads as OFFLINE with discord_bot_online None (unknown).
     """
+    live = live or {}
+    online = bool(live.get("is_online"))
+    refreshing = online and bool(live.get("is_refreshing_dodo"))
+    return {
+        "status": STATUS_REFRESHING if refreshing else (STATUS_ONLINE if online else STATUS_OFFLINE),
+        "dodo_code": live.get("raw_dodo") if online and live.get("is_dodo_valid") else None,
+        "visitors": int(live.get("visitors_count") or 0) if online else 0,
+        "discord_bot_online": online if live else None,
+    }
+
+
+def _live_telemetry() -> dict[str, dict]:
+    """The SysBot telemetry cache by lowercase island name (= islands.id), unmasked."""
     try:
         from utils.sysbot_telemetry import get_all_cached_telemetry
-        return {k.lower(): bool(v.get("is_online")) for k, v in get_all_cached_telemetry().items()}
+        return {k.lower(): v for k, v in get_all_cached_telemetry(mask_sub_dodo=False).items()}
     except Exception:
         return {}
 
 
-def _effective_status(isl: dict) -> str:
-    """Derive display status from live fields, ignoring the stored status key.
-
-    Rules (in priority order):
-      1. dodo_code == REFRESHING_DODO_CODE  → STATUS_REFRESHING
-      2. discord_bot_online                  → STATUS_ONLINE
-      3. otherwise                           → STATUS_OFFLINE
-    """
-    if (isl.get("dodo_code") or "").strip().upper() == REFRESHING_DODO_CODE:
-        return STATUS_REFRESHING
-    if isl.get("discord_bot_online"):
-        return STATUS_ONLINE
-    return STATUS_OFFLINE
+def _apply_live_status(islands: list[dict]) -> list[dict]:
+    """Overlay live status / dodo_code / visitors / discord_bot_online onto island dicts in place."""
+    telemetry = _live_telemetry()
+    for isl in islands:
+        isl.update(_live_island_fields(telemetry.get(str(isl.get("id") or "").lower())))
+    return islands
 
 
 # Backward-compatible alias for internal callers
@@ -1574,9 +1583,6 @@ def _fs_island_stub(fs: dict) -> dict:
         "cat": cat,
         "description": "",
         "seasonal": "Year-Round" if fs_type == "Order" else "",
-        "status": "OFFLINE",
-        "visitors": 0,
-        "dodo_code": None,
         "map_url": None,
         "updated_at": None,
         "required_roles": [],
@@ -1646,7 +1652,6 @@ def _island_detail_api_dict(isl: dict) -> dict:
     payload.update({
         "allowed_categories": list(ALLOWED_CATEGORIES),
         "allowed_themes": list(ALLOWED_THEMES),
-        "allowed_statuses": list(ALLOWED_STATUSES),
         "r2_configured": bool(
             Config.R2_ACCOUNT_ID
             and Config.R2_ACCESS_KEY_ID
@@ -2078,22 +2083,16 @@ def index():
     db2 = get_db()
     try:
         rows2        = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
-        db_islands2  = [_row_to_island_dict(dict(r)) for r in rows2]
-        bot_status2  = _load_bot_status_map()
+        db_islands2  = _apply_live_status([_row_to_island_dict(dict(r)) for r in rows2])
     except Exception:
         db_islands2 = []
-        bot_status2 = {}
     finally:
         db2.close()
-
-    for isl in db_islands2:
-        isl["discord_bot_online"] = bot_status2.get(isl.get("id", ""))
 
     island_count = len(db_islands2)
     status_map: dict[str, int] = {STATUS_ONLINE: 0, STATUS_REFRESHING: 0, STATUS_OFFLINE: 0}
     for isl in db_islands2:
-        s = _effective_status(isl)
-        status_map[s] = status_map.get(s, 0) + 1
+        status_map[isl["status"]] += 1
 
     online_count = status_map[STATUS_ONLINE]
 
@@ -2128,7 +2127,7 @@ def islands():
     finally:
         db.close()
 
-    merged = _merge_dashboard_fs_islands(db_islands)
+    merged = _apply_live_status(_merge_dashboard_fs_islands(db_islands))
     return _dashboard_frontend_response("dashboard/islands.html", islands=merged)
 
 
@@ -2155,7 +2154,6 @@ def island_detail(name):
         isl_desc         = request.form.get("description", "").strip()
         isl_cat          = request.form.get("cat", "public")
         isl_theme        = request.form.get("theme", "teal")
-        isl_status       = request.form.get("status", "OFFLINE")
         # required_roles comes as a JSON array from the hidden input
         roles_raw = request.form.get("required_roles_json", "") or "[]"
         try:
@@ -2164,10 +2162,6 @@ def island_detail(name):
             isl_required_roles = [str(r) for r in isl_required_roles if str(r).isdigit()]
         except (ValueError, TypeError):
             isl_required_roles = []
-        isl_dodo         = meta["dodo_code"] if meta else (_read_file(fs_path, "Dodo.txt") if fs_path else None)
-        _fs_visitors_raw = _parse_visitor_value(_read_file(fs_path, "Visitors.txt")) if not meta and fs_path else None
-        isl_visitors_raw = str(meta["visitors"]) if meta else (_fs_visitors_raw or "0")
-
         # items come as a JSON array from the hidden input
         items_raw = request.form.get("items_json", "") or request.form.get("items", "")
         try:
@@ -2180,19 +2174,11 @@ def island_detail(name):
         errors = []
         if isl_cat    not in ALLOWED_CATEGORIES: errors.append("Invalid category.")
         if isl_theme  not in ALLOWED_THEMES:     errors.append("Invalid theme.")
-        if isl_status not in ALLOWED_STATUSES:   errors.append("Invalid status.")
-
-        try:
-            isl_visitors = int(isl_visitors_raw)
-        except ValueError:
-            isl_visitors = 0
 
         if errors:
             for e in errors:
                 _dashboard_notice(e, "error")
         else:
-            # dodo_code and visitors are managed by island bots; do not write to filesystem
-
             db2 = get_db()
             try:
                 # We do NOT include `required_roles` in the DO UPDATE SET clause
@@ -2201,20 +2187,18 @@ def island_detail(name):
                 db2.execute(
                     """INSERT INTO islands
                            (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                            status, visitors, dodo_code, map_url, updated_at, required_roles)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            map_url, updated_at, required_roles)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET
                            name=excluded.name, type=excluded.type, items=excluded.items,
                            theme=excluded.theme, cat=excluded.cat,
                            description=excluded.description, seasonal=excluded.seasonal,
-                           status=excluded.status, visitors=excluded.visitors,
-                           dodo_code=excluded.dodo_code, updated_at=excluded.updated_at""",
+                           updated_at=excluded.updated_at""",
                     (
                         island_id, upper, meta.get("display_name") if meta else None,
                         int(bool(meta.get("is_visible", True) if meta else True)),
                         isl_type, json.dumps(items_list),
                         isl_theme, isl_cat, isl_desc, isl_seasonal,
-                        isl_status, isl_visitors, isl_dodo,
                         meta["map_url"] if meta else None,
                         datetime.now(timezone.utc).isoformat(),
                         json.dumps(isl_required_roles),
@@ -2230,9 +2214,9 @@ def island_detail(name):
     island = meta or {
         "id": island_id, "name": upper, "type": "", "items": [],
         "theme": "teal", "cat": "public", "description": "", "seasonal": "",
-        "status": "OFFLINE", "visitors": 0, "dodo_code": None,
         "map_url": None, "updated_at": None, "required_roles": [],
     }
+    _apply_live_status([island])
     island["fs_path"]     = fs_path
     island["fs_type"]     = fs_type
     island["fs_dodo"]     = _read_file(fs_path, "Dodo.txt")     if fs_path else None
@@ -2246,7 +2230,6 @@ def island_detail(name):
         island=island,
         allowed_categories=ALLOWED_CATEGORIES,
         allowed_themes=ALLOWED_THEMES,
-        allowed_statuses=ALLOWED_STATUSES,
         r2_configured=r2_configured,
         sparkline_7d=_island_sparkline_7d(upper),
     )
@@ -2417,7 +2400,7 @@ def island_status():
     db = get_db()
     try:
         rows = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
-        db_islands = _merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows])
+        db_islands = _apply_live_status(_merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows]))
     except Exception:
         db_islands = []
     finally:
@@ -2425,25 +2408,12 @@ def island_status():
 
     island_count = len(db_islands)
 
-    # Load live bot-presence data and annotate each island
-    db2 = get_db()
-    try:
-        bot_status = _load_bot_status_map()
-    except Exception:
-        bot_status = {}
-    finally:
-        db2.close()
-
-    for isl in db_islands:
-        isl["discord_bot_online"] = bot_status.get(isl.get("id", ""))
-
-    # Derive counts from live fields (discord_bot_online / dodo_code)
     online_count    = 0
     refreshing_count = 0
     offline_count   = 0
     grouped: dict[str, list] = {STATUS_ONLINE: [], STATUS_REFRESHING: [], STATUS_OFFLINE: []}
     for isl in db_islands:
-        s = _effective_status(isl)
+        s = isl["status"]
         grouped[s].append(isl)
         if s == STATUS_ONLINE:
             online_count += 1
@@ -3659,11 +3629,9 @@ def api_status_summary():
     db = get_db()
     try:
         rows       = db.execute("SELECT * FROM islands ORDER BY name").fetchall()
-        db_islands = _merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows])
-        bot_status = _load_bot_status_map()
+        db_islands = _apply_live_status(_merge_dashboard_fs_islands([_row_to_island_dict(dict(r)) for r in rows]))
     except Exception:
         db_islands = []
-        bot_status = {}
     finally:
         db.close()
 
@@ -3675,8 +3643,7 @@ def api_status_summary():
     access_problem_count = 0
 
     for isl in db_islands:
-        isl["discord_bot_online"] = bot_status.get(isl.get("id", ""))
-        s = _effective_status(isl)
+        s = isl["status"]
         access_status = _island_access_status(isl)
         if access_status["warnings"]:
             access_problem_count += 1
@@ -4084,10 +4051,9 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
             str(r["id"] or "").lower(): _row_to_island_dict(dict(r))
             for r in db.execute("SELECT * FROM islands").fetchall()
         }
-        bot_status = _load_bot_status_map()
     except Exception:
         logger.exception("Failed to load island metadata for the dashboard")
-        db_rows, bot_status = {}, {}
+        db_rows = {}
     finally:
         db.close()
 
@@ -4117,7 +4083,7 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
             cat = "member" if island_id in sub_names else "public"
         live = telemetry.get(island_id) or {}
         online = bool(live.get("is_online"))
-        refreshing = online and bool(live.get("is_refreshing_dodo"))
+        live_fields = _live_island_fields(telemetry.get(island_id))
 
         access_info = island_access.resolved_island_required_roles(
             raw_name, cat, meta.get("required_roles") or [], meta.get("type"), meta.get("channel_id"),
@@ -4140,9 +4106,9 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
             "updated_at": meta.get("updated_at"),
             "has_metadata": bool(meta),
             "port_index": port_index,
-            "status": "REFRESHING" if refreshing else ("ONLINE" if online else "OFFLINE"),
-            "dodo_code": (live.get("raw_dodo") if online and live.get("is_dodo_valid") else None),
-            "visitors": int(live.get("visitors_count") or 0) if online else 0,
+            "status": live_fields["status"],
+            "dodo_code": live_fields["dodo_code"],
+            "visitors": live_fields["visitors"],
             "visitor_list": live.get("visitor_list") or [] if online else [],
             "game_time": live.get("game_time"),
             "nooks_status": live.get("nooks_status"),
@@ -4151,7 +4117,7 @@ def _dashboard_islands_with_telemetry() -> tuple[list[dict], dict[str, dict]]:
             "console_stage": live.get("console_stage"),
             "last_updated": live.get("last_updated"),
             "last_arrival": live.get("last_arrival"),
-            "discord_bot_online": bot_status.get(island_id),
+            "discord_bot_online": live_fields["discord_bot_online"],
             "required_roles": access_info.required_roles,
             "channel_id": access_info.channel_id,
             "access_source": access_info.access_source,
@@ -4478,36 +4444,27 @@ def api_island_create():
     cat       = data.get("cat", "public")
     desc      = data.get("description", "")
     seasonal  = data.get("seasonal", "")
-    status    = data.get("status", "OFFLINE")
-    visitors  = int(data.get("visitors", 0))
-    dodo_code = data.get("dodoCode") or data.get("dodo_code") or None
     map_url   = data.get("mapUrl")   or data.get("map_url")   or None
 
     if not island_id:
         return jsonify({"error": "id or name is required"}), 400
     if cat    not in ALLOWED_CATEGORIES: return jsonify({"error": f"cat must be one of {ALLOWED_CATEGORIES}"}),  400
     if theme  not in ALLOWED_THEMES:     return jsonify({"error": f"theme must be one of {ALLOWED_THEMES}"}),    400
-    if status not in ALLOWED_STATUSES:   return jsonify({"error": f"status must be one of {ALLOWED_STATUSES}"}), 400
-
-    if (dodo_code or "").strip().upper() == REFRESHING_DODO_CODE:
-        status = STATUS_REFRESHING
 
     db = get_db()
     try:
         db.execute(
             """INSERT INTO islands
                    (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                    status, visitors, dodo_code, map_url, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    map_url, updated_at, required_roles)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'[]')
                ON CONFLICT(id) DO UPDATE SET
                    name=excluded.name, display_name=excluded.display_name,
                    is_visible=excluded.is_visible, type=excluded.type, items=excluded.items,
                    theme=excluded.theme, cat=excluded.cat, description=excluded.description,
-                   seasonal=excluded.seasonal, status=excluded.status,
-                   visitors=excluded.visitors, dodo_code=excluded.dodo_code,
-                   updated_at=excluded.updated_at""",
+                   seasonal=excluded.seasonal, updated_at=excluded.updated_at""",
             (island_id, name, display_name, int(is_visible), isl_type, json.dumps(items),
-             theme, cat, desc, seasonal, status, visitors, dodo_code, map_url,
+             theme, cat, desc, seasonal, map_url,
              datetime.now(timezone.utc).isoformat()),
         )
         db.commit()
@@ -4547,6 +4504,7 @@ def api_island_get(name):
     island["required_roles"] = access_info.required_roles
     island["channel_id"] = access_info.channel_id
     island["access_source"] = access_info.access_source
+    _apply_live_status([island])
     payload = _island_detail_api_dict(island)
     payload["access_status"] = _island_access_status(island)
     return jsonify(payload)
@@ -4568,11 +4526,9 @@ def api_island_update(name):
 
         cat    = data.get("cat",    existing.get("cat",    "public"))
         theme  = data.get("theme",  existing.get("theme",  "teal"))
-        status = data.get("status", existing.get("status", "OFFLINE"))
 
         if cat    not in ALLOWED_CATEGORIES: return jsonify({"error": f"cat must be one of {ALLOWED_CATEGORIES}"}),  400
         if theme  not in ALLOWED_THEMES:     return jsonify({"error": f"theme must be one of {ALLOWED_THEMES}"}),    400
-        if status not in ALLOWED_STATUSES:   return jsonify({"error": f"status must be one of {ALLOWED_STATUSES}"}), 400
 
         items_in = data.get("items", existing.get("items", []))
         if isinstance(items_in, str):
@@ -4586,30 +4542,17 @@ def api_island_update(name):
     
         is_visible = _json_bool(data, "is_visible", _json_bool(data, "isVisible", existing.get("is_visible", True)))
 
-        dodo_code = data.get("dodoCode", data.get("dodo_code", existing.get("dodo_code")))
-        if (dodo_code or "").strip().upper() == REFRESHING_DODO_CODE:
-            status = STATUS_REFRESHING
-
-        # Safely handle the visitors cast to avoid 500s on empty strings/None
-        raw_visitors = data.get("visitors", existing.get("visitors", 0))
-        try:
-            visitors_count = int(raw_visitors) if raw_visitors not in [None, ""] else 0
-        except (ValueError, TypeError):
-            visitors_count = 0
-
         try:
             db.execute(
                 """INSERT INTO islands
                        (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                        status, visitors, dodo_code, map_url, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        map_url, updated_at, required_roles)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'[]')
                    ON CONFLICT(id) DO UPDATE SET
                        name=excluded.name, display_name=excluded.display_name,
                        is_visible=excluded.is_visible, type=excluded.type, items=excluded.items,
                        theme=excluded.theme, cat=excluded.cat, description=excluded.description,
-                       seasonal=excluded.seasonal, status=excluded.status,
-                       visitors=excluded.visitors, dodo_code=excluded.dodo_code,
-                       updated_at=excluded.updated_at""",
+                       seasonal=excluded.seasonal, updated_at=excluded.updated_at""",
                 (
                     island_id,
                     data.get("name", existing.get("name", island_id)).upper(),
@@ -4621,9 +4564,6 @@ def api_island_update(name):
                     cat,
                     data.get("description", existing.get("description", "")),
                     data.get("seasonal",    existing.get("seasonal", "")),
-                    status,
-                    visitors_count,
-                    dodo_code,
                     existing.get("map_url"),
                     datetime.now(timezone.utc).isoformat(),
                 ),
@@ -4690,7 +4630,8 @@ def api_island_upload_map(name):
         )
         if db.execute("SELECT changes()").fetchone()[0] == 0:
             db.execute(
-                "INSERT INTO islands (id, name, map_url, updated_at) VALUES (?,?,?,?)",
+                "INSERT INTO islands (id, name, map_url, updated_at, type, items, theme, cat, description, seasonal, required_roles) "
+                "VALUES (?,?,?,?,'','[]','teal','public','','','[]')",
                 (island_id, island_id.upper(), map_url, datetime.now(timezone.utc).isoformat()),
             )
         db.commit()
@@ -4766,8 +4707,9 @@ def api_sync_maps():
                 if db.execute("SELECT changes()").fetchone()[0] == 0:
                     # Island row doesn't exist yet — create a minimal one
                     db.execute(
-                        "INSERT OR IGNORE INTO islands (id, name, map_url, updated_at) "
-                        "VALUES (?, ?, ?, ?)",
+                        "INSERT OR IGNORE INTO islands (id, name, map_url, updated_at, type, items, theme, cat, "
+                        "description, seasonal, required_roles) "
+                        "VALUES (?, ?, ?, ?, '', '[]', 'teal', 'public', '', '', '[]')",
                         (island_id, island_id.upper(), map_url, now),
                     )
                 synced += 1
@@ -5640,22 +5582,16 @@ def api_overview():
     db2 = get_db()
     try:
         rows2       = db2.execute("SELECT * FROM islands ORDER BY name").fetchall()
-        db_islands2 = [_row_to_island_dict(dict(r)) for r in rows2]
-        bot_status2 = _load_bot_status_map()
+        db_islands2 = _apply_live_status([_row_to_island_dict(dict(r)) for r in rows2])
     except Exception:
         db_islands2 = []
-        bot_status2 = {}
     finally:
         db2.close()
-
-    for isl in db_islands2:
-        isl["discord_bot_online"] = bot_status2.get(isl.get("id", ""))
 
     island_count = len(db_islands2)
     status_map: dict[str, int] = {STATUS_ONLINE: 0, STATUS_REFRESHING: 0, STATUS_OFFLINE: 0}
     for isl in db_islands2:
-        s = _effective_status(isl)
-        status_map[s] = status_map.get(s, 0) + 1
+        status_map[isl["status"]] += 1
 
     online_count = status_map[STATUS_ONLINE]
     online_pct   = round(online_count / island_count * 100) if island_count else 0

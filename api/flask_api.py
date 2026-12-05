@@ -1820,7 +1820,6 @@ def _build_island_response(
 
 ALLOWED_CATEGORIES = {"public", "member", "order"}
 ALLOWED_THEMES = {"pink", "teal", "purple", "gold"}
-ALLOWED_STATUSES = {"ONLINE", "SUB ONLY", "REFRESHING", "OFFLINE"}
 
 # ============================================================================
 # AUTH ROUTES  (Discord OAuth for public website subscribers)
