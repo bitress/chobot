@@ -63,7 +63,9 @@ def test_queries_are_sqlalchemy_core():
     """App code runs SQLAlchemy Core (conn.run), compiled for the configured database. Raw SQL
     (conn.execute) is untranslated, so SQLite SQL there would only break on MariaDB."""
     raw = re.compile(r"\.execute(?:many)?\(")
-    offenders = [rel for rel, text in _app_files() if rel != "utils/database.py" and raw.search(text)]
+    # database.py is the connection itself; db_backup.py runs Core on SQLAlchemy's own connection
+    engine_level = {"utils/database.py", "utils/db_backup.py"}
+    offenders = [rel for rel, text in _app_files() if rel not in engine_level and raw.search(text)]
     assert offenders == []
 
 

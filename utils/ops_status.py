@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-import shutil
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timezone
@@ -16,6 +16,8 @@ from sqlalchemy import literal, select
 
 from utils.database import DEFAULT_SQLITE_PATH, connect_db, get_backend
 from utils import settings_store
+
+logger = logging.getLogger("OpsStatus")
 
 APP_STARTED_AT = time.time()
 MAINTENANCE_KEYS = {
@@ -387,42 +389,31 @@ def backup_dir_path() -> str:
     return str(path)
 
 
-def sqlite_database_path() -> str:
-    return Config.SQLITE_DB_PATH or DEFAULT_SQLITE_PATH
-
-
 def safe_backup_dir_label() -> str:
     path = Path(backup_dir_path())
     return path.name or "backups"
 
 
-def backup_sqlite_database(sqlite_path: str, backup_dir: str) -> str:
-    """Copy the SQLite file into a timestamped backup and return the backup path."""
-    if not os.path.exists(sqlite_path):
-        raise FileNotFoundError(f"SQLite database not found: {sqlite_path}")
-    os.makedirs(backup_dir, exist_ok=True)
-    stem, ext = os.path.splitext(os.path.basename(sqlite_path))
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    backup_path = os.path.join(backup_dir, f"{stem}-{timestamp}{ext or '.db'}")
-    shutil.copy2(sqlite_path, backup_path)
-    return backup_path
+def create_backup(reason: str = "manual") -> dict[str, Any]:
+    """Back up the database to R2 (utils/db_backup.py). Never raises: {"ok": False, "error": ...}."""
+    from utils import db_backup
+    try:
+        return {**db_backup.create_backup(reason), "backend": get_backend()}
+    except Exception as exc:
+        logger.error("Database backup (%s) failed: %s", reason, exc)
+        return {"ok": False, "backend": get_backend(), "reason": reason, "error": str(exc)[:500]}
 
 
-def create_sqlite_backup(reason: str = "manual") -> dict[str, Any]:
-    if get_backend() != "sqlite":
-        return {"ok": False, "backend": get_backend(), "skipped": True, "reason": "sqlite_only"}
-    backup_path = backup_sqlite_database(sqlite_database_path(), backup_dir_path())
-    return {
-        "ok": True,
-        "backend": "sqlite",
-        "reason": reason,
-        "file": os.path.basename(backup_path),
-        "created_at": utc_now_iso(),
-    }
+def _newest_backup_time() -> float:
+    try:
+        stamps = [datetime.fromisoformat(e["created_at"]).timestamp() for e in list_backups(limit=200)["entries"]]
+        return max(stamps, default=0.0)
+    except Exception:
+        return 0.0
 
 
 def start_backup_scheduler(stop_event: threading.Event | None = None) -> bool:
-    """Start a lightweight periodic SQLite backup thread."""
+    """Start the periodic database backup thread (every BACKUP_INTERVAL_HOURS)."""
     global _backup_scheduler_started
     if _backup_scheduler_started:
         return False
@@ -430,14 +421,25 @@ def start_backup_scheduler(stop_event: threading.Event | None = None) -> bool:
     interval_hours = max(int(getattr(Config, "BACKUP_INTERVAL_HOURS", 24) or 24), 1)
     stop_event = stop_event or threading.Event()
 
+    interval = interval_hours * 3600
+    mode = f"{interval_hours}h"
+
     def _loop() -> None:
-        record_service_status("backup_scheduler", mode=f"{interval_hours}h", status="running")
-        while not stop_event.wait(interval_hours * 3600):
-            try:
-                result = create_sqlite_backup("scheduled")
-                record_service_status("backup_scheduler", mode=f"{interval_hours}h", status="running", extra={"last_backup": result})
-            except Exception as exc:
-                record_service_status("backup_scheduler", mode=f"{interval_hours}h", status="error", error=str(exc))
+        # Due by the newest existing backup, not by uptime: the app restarts on every update,
+        # so "wait 24h after start" could mean never backing up at all.
+        last = _newest_backup_time()
+        record_service_status("backup_scheduler", mode=mode, status="running")
+        while not stop_event.wait(60):
+            if time.time() - last < interval:
+                continue
+            result = create_backup("scheduled")
+            if result.get("ok"):
+                last = time.time()
+                record_service_status("backup_scheduler", mode=mode, status="running", extra={"last_backup": result})
+            else:
+                last = time.time() - interval + 1800   # try again in 30 minutes
+                record_service_status("backup_scheduler", mode=mode, status="error", error=result.get("error"),
+                                      extra={"last_backup": result})
 
     thread = threading.Thread(target=_loop, name="chobot-backup-scheduler", daemon=True)
     thread.start()
@@ -445,20 +447,5 @@ def start_backup_scheduler(stop_event: threading.Event | None = None) -> bool:
 
 
 def list_backups(limit: int = 25) -> dict[str, Any]:
-    directory = Path(backup_dir_path())
-    entries = []
-    if directory.exists():
-        for path in sorted(directory.glob("*.db"), key=lambda item: item.stat().st_mtime, reverse=True)[:limit]:
-            stat = path.stat()
-            entries.append(
-                {
-                    "file": path.name,
-                    "size_bytes": stat.st_size,
-                    "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-                }
-            )
-    return {
-        "backend": get_backend(),
-        "backup_dir": safe_backup_dir_label(),
-        "entries": entries,
-    }
+    from utils import db_backup
+    return {**db_backup.list_backups(limit=limit), "backup_dir": safe_backup_dir_label()}

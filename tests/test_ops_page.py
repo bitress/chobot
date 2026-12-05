@@ -42,6 +42,8 @@ OWNER_ONLY = [
     ("get", "/dashboard/api/runtime-status"),
     ("get", "/dashboard/api/backups"),
     ("get", "/dashboard/api/backups/x.db"),
+    ("post", "/dashboard/api/backups"),
+    ("post", "/dashboard/api/backups/chobot-20261201-000000000-manual.jsonl.gz/restore"),
     ("post", "/dashboard/api/database/maintenance"),
     ("post", "/dashboard/api/maintenance-mode"),
     ("post", "/dashboard/api/update"),
@@ -142,3 +144,37 @@ def test_empty_cache_is_still_an_error_in_nhl_mode(monkeypatch):
     dm = _FakeDM(age_seconds=10)
     dm.cache = {}
     assert ops_status.cache_health(dm)["status"] == "error"
+
+
+def test_backup_now_list_download_and_restore(client):
+    from utils import settings_store
+    from utils.database import connect_db
+
+    with connect_db() as conn:
+        settings_store.put(conn, "motd", "before")
+    made = client.post("/dashboard/api/backups", json={}).get_json()
+    assert made["ok"] and made["file"].endswith(".jsonl.gz") and "R2_BACKUP_BUCKET" in made["upload_error"]
+    listed = client.get("/dashboard/api/backups").get_json()["entries"]
+    assert [e["file"] for e in listed] == [made["file"]] and listed[0]["local"]
+    r = client.get(f"/dashboard/api/backups/{made['file']}")
+    assert r.status_code == 200 and r.data[:2] == bytes([0x1F, 0x8B])   # gzip
+    assert client.get("/dashboard/api/backups/..%2Fsecret.jsonl.gz").status_code in (400, 404)
+
+    with connect_db() as conn:
+        settings_store.put(conn, "motd", "after")
+    path = f"/dashboard/api/backups/{made['file']}/restore"
+    assert client.post(path, json={}).get_json()["code"] == "confirm_required"
+    restored = client.post(path, json={"confirm": made["file"]}).get_json()
+    assert restored["ok"] and restored["restart_recommended"]
+    with connect_db() as conn:
+        assert settings_store.get(conn, "motd") == "before"
+    actions = [e["action"] for e in client.get("/dashboard/api/ops/overview").get_json()["activity"]]
+    assert {"backup_create", "backup_restore"} <= set(actions)
+
+
+def test_cleanup_is_refused_when_its_backup_fails(client, monkeypatch):
+    monkeypatch.setattr(ops_status, "create_backup", lambda reason: {"ok": False, "error": "R2 down"})
+    from api import dashboard as dash
+    monkeypatch.setattr(dash, "create_backup", lambda reason: {"ok": False, "error": "R2 down"})
+    r = client.post("/dashboard/api/database/maintenance", json={})
+    assert r.status_code == 503 and "R2 down" in r.get_json()["error"]

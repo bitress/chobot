@@ -183,6 +183,27 @@ MARIADB_PASSWORD=
 MARIADB_DATABASE=chobot
 ```
 
+### Database backups
+
+ChoBot backs up every table to a private Cloudflare R2 bucket (`R2_BACKUP_BUCKET`, for example
+`chobot-backups`): every `BACKUP_INTERVAL_HOURS`, before an update, before a database cleanup, and
+before any restore. Backups are gzipped JSON written by ChoBot itself (no `mariadb-dump`). The newest
+`BACKUP_KEEP` stay in R2 and `BACKUP_KEEP_LOCAL` in `BACKUP_DIR`. The R2 key needs Object Read & Write
+on that bucket. Never use the public maps bucket: a backup holds members' emails and IP addresses.
+
+The Ops page lists them, backs up on demand, downloads and restores. From the command line (also when
+the website is down):
+
+```bash
+python -m utils.db_backup backup
+python -m utils.db_backup list
+python -m utils.db_backup restore <file>     # asks you to type the database name
+```
+
+A restore checks the whole file first, takes a `pre_restore` backup (restore that one to undo), then
+replaces every table's rows in one transaction, so it either completes or changes nothing. The audit
+log is kept as it is. Restart ChoBot afterwards (the Ops page does this for you).
+
 ### Running the tests
 
 The tests run on MariaDB, using the server in `.env` (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`) and a

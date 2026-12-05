@@ -39,7 +39,7 @@ from utils.nookipedia import NookipediaClient
 from utils.acnh_catalog import ACNHCatalog
 from utils.nickname_format import is_valid_acnh_nickname, nickname_warning_for, NICKNAME_FORMAT_EXAMPLE
 from utils.chopaeng_ai import get_ai_answer, conversation_store, add_chat_message
-from utils.ops_status import create_sqlite_backup, get_maintenance_settings
+from utils.ops_status import create_backup, get_maintenance_settings
 from utils.ota_update import UPDATE_ALLOWED_USER_IDS, find_git_executable
 from utils.ota_update import run_update as run_ota_update, venv_python as ota_venv_python
 from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
@@ -5406,9 +5406,9 @@ class DiscordCommandCog(commands.Cog):
                 logger.debug("[DISCORD] Could not edit /update status: %s", exc)
 
         try:
-            backup = await loop.run_in_executor(None, create_sqlite_backup, "pre_update")
+            backup = await loop.run_in_executor(None, create_backup, "pre_update")
             steps["Backup"] = ("✅", f"`{backup.get('file')}`") if backup.get("ok") else (
-                "➖", f"Skipped ({backup.get('backend') or 'non-SQLite'} database: back it up on the database host)")
+                "⚠️", f"Failed: `{(backup.get('error') or 'unknown error')[:150]}`")
         except Exception as exc:
             logger.warning("[DISCORD] Pre-update backup failed: %s", exc)
             steps["Backup"] = ("⚠️", f"Failed: `{exc}`")

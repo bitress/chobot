@@ -79,10 +79,13 @@ def mariadb_schema():
 
 
 @pytest.fixture(autouse=True)
-def clean_tables(mariadb_schema):
-    """Every test starts on the migrated schema with no rows; what it wrote is removed after."""
+def clean_tables(mariadb_schema, tmp_path, monkeypatch):
+    """Every test starts on the migrated schema with no rows; what it wrote is removed after.
+    Backups go to the test's own folder and never to R2."""
     _use(TEST_DB)
     database._schema_ready = True
+    monkeypatch.setattr(Config, "BACKUP_DIR", str(tmp_path / "backups"), raising=False)
+    monkeypatch.setattr(Config, "R2_BACKUP_BUCKET", "", raising=False)
     yield
     database.get_engine().dispose()
     con = _server()

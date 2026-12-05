@@ -21,8 +21,6 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
-import boto3
-from botocore.client import Config as BotocoreConfig
 from botocore.exceptions import ClientError, NoCredentialsError
 
 from flask import (
@@ -99,9 +97,8 @@ from utils.discord_membership import (
     should_refresh,
 )
 from utils.ops_status import (
-    backup_dir_path,
     build_health_payload,
-    create_sqlite_backup,
+    create_backup,
     get_active_data_manager,
     ISLAND_NOTICE_STATUSES,
     get_maintenance_settings,
@@ -248,17 +245,8 @@ def get_db():
 # ---------------------------------------------------------------------------
 def _get_r2_client():
     """Return a boto3 S3 client pointed at Cloudflare R2, or None if unconfigured."""
-    if not (Config.R2_ACCOUNT_ID and Config.R2_ACCESS_KEY_ID and Config.R2_SECRET_ACCESS_KEY):
-        return None
-    endpoint = f"https://{Config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-    return boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=Config.R2_ACCESS_KEY_ID,
-        aws_secret_access_key=Config.R2_SECRET_ACCESS_KEY,
-        config=BotocoreConfig(signature_version="s3v4"),
-        region_name="auto",
-    )
+    from utils.r2 import get_r2_client
+    return get_r2_client()
 
 
 def _upload_map_to_r2(file_bytes: bytes, content_type: str, island_id: str) -> str:
@@ -2192,10 +2180,12 @@ def api_database_maintenance():
     reveal_days = _parse_positive_int(data.get("reveal_days"), 30)
     audit_days = _parse_positive_int(data.get("audit_days"), 180)
     now = int(time.time())
-    backup_file = None
-    if get_backend() == "sqlite":
-        backup = create_sqlite_backup("pre_maintenance")
-        backup_file = backup.get("file")
+    # Cleanup deletes rows for good: only after a backup it could be undone from
+    backup = create_backup("pre_maintenance")
+    if not backup.get("ok"):
+        return jsonify({"ok": False, "error": f"Cleanup cancelled: the backup before it failed "
+                                              f"({backup.get('error') or 'unknown error'})"}), 503
+    backup_file = backup.get("file")
 
     deleted: dict[str, int] = {}
     db = get_db()
@@ -2248,7 +2238,7 @@ def api_runtime_status():
 @dashboard.route("/api/backups", methods=["GET"])
 @ops_owner_required()
 def api_backups():
-    """Return recent SQLite database backups without exposing filesystem paths."""
+    """Recent database backups (R2 and this machine) without exposing filesystem paths."""
     limit = min(max(request.args.get("limit", 25, type=int), 1), 100)
     return jsonify(list_backups(limit=limit))
 
@@ -2256,15 +2246,49 @@ def api_backups():
 @dashboard.route("/api/backups/<filename>", methods=["GET"])
 @ops_owner_required()
 def api_backup_download(filename):
-    """Download a named backup file from the configured backup directory."""
+    """Download a backup (fetched from R2 when this machine doesn't have it)."""
+    from utils import db_backup
+
     safe_name = os.path.basename(filename)
-    if safe_name != filename or not safe_name.endswith(".db"):
+    if safe_name != filename or not db_backup.valid_name(safe_name):
         return jsonify({"ok": False, "error": "Invalid backup filename"}), 400
-    backup_dir = backup_dir_path()
-    if not os.path.exists(os.path.join(backup_dir, safe_name)):
-        return jsonify({"ok": False, "error": "Backup not found"}), 404
+    try:
+        path = db_backup.fetch_backup(safe_name)
+    except db_backup.BackupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
     _record_audit_event("backup_download", safe_name, {})
-    return send_from_directory(backup_dir, safe_name, as_attachment=True)
+    return send_from_directory(str(path.parent), path.name, as_attachment=True)
+
+
+@dashboard.route("/api/backups", methods=["POST"])
+@ops_owner_required()
+def api_backup_create():
+    """Back up the database now (to R2)."""
+    result = create_backup("manual")
+    _record_audit_event("backup_create", result.get("file") or "database",
+                        {k: result.get(k) for k in ("ok", "size_bytes", "uploaded", "upload_error", "error")})
+    return jsonify(result), (200 if result.get("ok") else 500)
+
+
+@dashboard.route("/api/backups/<filename>/restore", methods=["POST"])
+@ops_owner_required()
+def api_backup_restore(filename):
+    """Replace every table's rows with a backup's. Body {"confirm": "<filename>"}. A pre_restore
+    backup is taken first, so the restore can itself be undone."""
+    from utils import db_backup
+
+    if not db_backup.valid_name(filename):
+        return jsonify({"ok": False, "error": "Invalid backup filename"}), 400
+    if str((request.get_json(silent=True) or {}).get("confirm") or "").strip() != filename:
+        return jsonify({"ok": False, "error": "Type the backup's file name to confirm", "code": "confirm_required"}), 400
+    try:
+        result = db_backup.restore_backup(filename)
+    except db_backup.BackupError as exc:
+        _record_audit_event("backup_restore", filename, {"ok": False, "error": str(exc)[:500]})
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    # Written after the restore, into the restored database, so the log keeps a record of it
+    _record_audit_event("backup_restore", filename, result)
+    return jsonify(result)
 
 
 @dashboard.route("/api/update", methods=["POST"])
@@ -2278,11 +2302,9 @@ def api_ota_update():
     data = request.get_json(silent=True) or {}
     want_restart = data.get("restart", True) is not False
 
-    backup = None
-    try:
-        backup = create_sqlite_backup("pre_update")
-    except Exception as exc:
-        logger.warning("Pre-update backup failed: %s", exc)
+    backup = create_backup("pre_update")
+    if not backup.get("ok"):
+        logger.warning("Pre-update backup failed: %s", backup.get("error"))
 
     update = ota_update.run_update()
     result, pip = update["pull"], update["pip"] or {}
@@ -2359,7 +2381,8 @@ def api_maintenance_mode():
 
 # Audit actions shown as "Recent ops activity" on the Ops page
 OPS_AUDIT_ACTIONS = (
-    "ota_update", "ops_restart", "backup_download", "database_maintenance", "maintenance_mode_update",
+    "ota_update", "ops_restart", "backup_download", "backup_create", "backup_restore",
+    "database_maintenance", "maintenance_mode_update",
     "mariadb_migration_dry_run", "mariadb_migration_run",   # past runs of the removed SQLite -> MariaDB copy
     "SETTING_CREATE", "SETTING_UPDATE", "SETTING_DELETE",
 )
