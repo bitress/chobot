@@ -24,9 +24,39 @@ from thefuzz import fuzz
 
 from utils.auth_tokens import get_auth_user
 from utils.config import Config
+from sqlalchemy import String, and_, case, cast, delete, false, func, insert, literal, or_, select, update
+
 from utils.database import connect_db
 from utils.db_core import upsert
-from utils.db_models import ControlPanelIdempotency
+from utils.db_models import (
+    ControlPanelAudit, ControlPanelDiscordSync, ControlPanelIdempotency, DashboardAuditEvent, DodoRevealMessage,
+    IslandVisit, UnifiedAccount, UserModerationStatus, UserProviderLink, UserSavedCharacter, Warning,
+)
+
+V = IslandVisit.__table__
+W = Warning.__table__
+RV = DodoRevealMessage.__table__
+MS = UserModerationStatus.__table__
+SC = UserSavedCharacter.__table__
+PL = UserProviderLink.__table__
+DS = ControlPanelDiscordSync.__table__
+AE = DashboardAuditEvent.__table__
+STRIKE_ACTIONS = ("WARN", "TIMEOUT", "BAN")
+
+
+def _alert_of(visit_ids):
+    """The Discord alert message of the first of these visits that has one."""
+    return (select(V.c.alert_channel_id, V.c.alert_message_id)
+            .where(V.c.id.in_(list(visit_ids)), V.c.alert_message_id.is_not(None)).limit(1))
+
+
+def _active_sanction(now: int):
+    return and_(MS.c.is_active == 1, or_(MS.c.expires_at.is_(None), MS.c.expires_at > now))
+
+
+def _discord_strikes():
+    """(user_id, count) of strike-worthy warnings per Discord member."""
+    return select(W.c.user_id, func.count()).where(W.c.action_type.in_(STRIKE_ACTIONS)).group_by(W.c.user_id)
 from utils.helpers import clean_text
 from utils.website_identity import (
     SAVED_CHARACTERS_QUERY,
@@ -71,66 +101,36 @@ def get_user_moderation_notices(user_or_id: Any) -> dict:
     try:
         conn = connect_db()
         try:
-            placeholders = ",".join("?" for _ in cand_ids)
-            try:
-                cur = conn.execute(
-                    f"""
-                    SELECT id, reason, mod_id, timestamp, action_type, acknowledged_at, mod_name, visit_id
-                    FROM warnings
-                    WHERE user_id IN ({placeholders}) OR web_user_id IN ({placeholders})
-                    ORDER BY timestamp DESC
-                    """,
-                    cand_ids + cand_ids,
-                )
-                rows = cur.fetchall()
-                for r in rows:
-                    act = str(r[4] or "WARN").upper()
-                    if act == "WARN":
-                        total_warnings += 1
-                        if latest_warning is None:
-                            # Rows are newest first; shown on the sub-rules screen after a warning
-                            latest_warning = {
-                                "id": r[0],
-                                "reason": r[1] or "Official warning from moderation",
-                                "timestamp": r[3],
-                                "mod_name": r[6] or "Moderator",
-                            }
-                        is_ack = bool(r[5])
-                        if not is_ack:
-                            unack_warnings.append({
-                                "id": r[0],
-                                "reason": r[1] or "Official warning from moderation",
-                                "mod_id": r[2],
-                                "timestamp": r[3],
-                                "action_type": "WARN",
-                                "acknowledged_at": r[5],
-                                "mod_name": r[6] or "Moderator",
-                                "visit_id": r[7],
-                            })
-            except Exception:
-                cur = conn.execute(
-                    f"""
-                    SELECT id, reason, mod_id, timestamp, action_type, visit_id
-                    FROM warnings
-                    WHERE user_id IN ({placeholders})
-                    ORDER BY timestamp DESC
-                    """,
-                    cand_ids,
-                )
-                rows = cur.fetchall()
-                for r in rows:
-                    act = str(r[4] or "WARN").upper()
-                    if act == "WARN":
-                        total_warnings += 1
+            cur = conn.run(
+                select(W.c.id, W.c.reason, W.c.mod_id, W.c.timestamp, W.c.action_type, W.c.acknowledged_at,
+                       W.c.mod_name, W.c.visit_id)
+                .where(or_(W.c.user_id.in_(cand_ids), W.c.web_user_id.in_(cand_ids)))
+                .order_by(W.c.timestamp.desc())
+            )
+            rows = cur.fetchall()
+            for r in rows:
+                act = str(r[4] or "WARN").upper()
+                if act == "WARN":
+                    total_warnings += 1
+                    if latest_warning is None:
+                        # Rows are newest first; shown on the sub-rules screen after a warning
+                        latest_warning = {
+                            "id": r[0],
+                            "reason": r[1] or "Official warning from moderation",
+                            "timestamp": r[3],
+                            "mod_name": r[6] or "Moderator",
+                        }
+                    is_ack = bool(r[5])
+                    if not is_ack:
                         unack_warnings.append({
                             "id": r[0],
                             "reason": r[1] or "Official warning from moderation",
                             "mod_id": r[2],
                             "timestamp": r[3],
                             "action_type": "WARN",
-                            "acknowledged_at": None,
-                            "mod_name": "Moderator",
-                            "visit_id": r[5],
+                            "acknowledged_at": r[5],
+                            "mod_name": r[6] or "Moderator",
+                            "visit_id": r[7],
                         })
         finally:
             conn.close()
@@ -341,9 +341,9 @@ def _web_strikes(conn) -> dict[str, int]:
     try:
         return {
             str(r[0]): r[1]
-            for r in conn.execute(
-                "SELECT web_user_id, COUNT(*) FROM warnings WHERE web_user_id IS NOT NULL "
-                "AND action_type IN ('WARN', 'TIMEOUT', 'BAN') GROUP BY web_user_id"
+            for r in conn.run(
+                select(W.c.web_user_id, func.count())
+                .where(W.c.web_user_id.is_not(None), W.c.action_type.in_(STRIKE_ACTIONS)).group_by(W.c.web_user_id)
             ).fetchall()
         }
     except Exception:
@@ -387,6 +387,14 @@ def unchecked_sql(alias: str = "v.") -> str:
 
 
 UNCHECKED_SQL = unchecked_sql()
+
+
+def unchecked_clause(visits=None):
+    """unchecked_sql() in Core, for island_visits (or an alias of it)."""
+    v = visits if visits is not None else V
+    return or_(v.c.review_status == "unchecked",
+               and_(v.c.logger_verdict.is_(None), v.c.user_id.is_(None), v.c.guild_id.is_(None),
+                    v.c.handled_by.is_(None)))
 
 
 def classify_logger_verdict(flight: dict) -> tuple[str, dict]:
@@ -446,6 +454,13 @@ def sub_destination_filter(column: str = "v.destination") -> tuple[str, list[str
     if not names:
         return "1=0", []
     return f"LOWER({column}) IN ({','.join('?' for _ in names)})", names
+
+
+def sub_destination_clause(column=None):
+    """sub_destination_filter() in Core: the destination column is one of the sub islands."""
+    names = sorted(get_sub_island_names())
+    column = column if column is not None else V.c.destination
+    return func.lower(column).in_(names) if names else false()
 
 
 def is_sub_island_destination(destination: str | None, island_type: str | None = None) -> bool:
@@ -926,10 +941,10 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
 
     # 3. Dodo reveal for this island in the last 2 hours
     if not found:
-        rows = conn.execute(
-            "SELECT user_id, username, nickname FROM dodo_reveal_messages "
-            "WHERE island_clean = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 40",
-            (clean_text(dest), ts - 7200, ts + 300),
+        rows = conn.run(
+            select(RV.c.user_id, RV.c.username, RV.c.nickname)
+            .where(RV.c.island_clean == clean_text(dest), RV.c.created_at.between(ts - 7200, ts + 300))
+            .order_by(RV.c.created_at.desc()).limit(40)
         ).fetchall()
         from utils.website_identity import saved_characters_contradict
         for uid, username, nickname in rows:
@@ -945,11 +960,11 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
 
     # 4. Recent authorization of this IGN (24h), also used to settle ambiguous matches.
     # Flagged visits keep authorized = 1, so only ones actually cleared count.
-    prior = conn.execute(
-        "SELECT id, user_id FROM island_visits WHERE ign = ? AND timestamp > ? AND timestamp <= ? "
-        "AND authorized = 1 AND user_id IS NOT NULL AND review_status = 'authorised' AND id <> ? "
-        "ORDER BY timestamp DESC LIMIT 1",
-        (ign, ts - 86400, ts, flight["id"]),
+    prior = conn.run(
+        select(V.c.id, V.c.user_id)
+        .where(V.c.ign == ign, V.c.timestamp > ts - 86400, V.c.timestamp <= ts, V.c.authorized == 1,
+               V.c.user_id.is_not(None), V.c.review_status == "authorised", V.c.id != flight["id"])
+        .order_by(V.c.timestamp.desc()).limit(1)
     ).fetchone()
 
     if len(found) > 1:
@@ -1105,10 +1120,8 @@ def _announce_web_verdict(conn, flight: dict, verdict: str, detail: dict, user_i
             message = flight_discord.post_flight_alert(flight, verdict, detail)
             if message and message.get("id"):
                 # Lets web resolutions close this alert like the logger's own alerts
-                conn.execute(
-                    "UPDATE island_visits SET alert_channel_id = ?, alert_message_id = ? WHERE id = ?",
-                    (str(message.get("channel_id")), str(message["id"]), flight["id"]),
-                )
+                conn.run(update(V).where(V.c.id == flight["id"]).values(
+                    alert_channel_id=str(message.get("channel_id")), alert_message_id=str(message["id"])))
                 conn.commit()
     except Exception as exc:
         logger.warning("[ControlPanel] Could not post web verdict for visit #%s: %s", flight["id"], exc)
@@ -1127,19 +1140,14 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
         return 0
     try:
         _auto_check_state["last_run"] = now
-        sub_sql, sub_params = sub_destination_filter()
-        id_sql = f" AND v.id IN ({','.join('?' for _ in only_ids)})" if only_ids else ""
+        query = (select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.timestamp)
+                 .where(V.c.review_status == "unchecked", sub_destination_clause(),
+                        V.c.timestamp <= int(now) - AUTO_CHECK_GRACE_SECONDS))
+        if only_ids:
+            query = query.where(V.c.id.in_(list(only_ids)))
         conn = connect_db()
         try:
-            rows = conn.execute(
-                f"""
-                SELECT v.id, v.ign, v.origin_island, v.destination, v.timestamp
-                FROM island_visits v
-                WHERE v.review_status = 'unchecked' AND {sub_sql} AND v.timestamp <= ?{id_sql}
-                ORDER BY v.id ASC LIMIT ?
-                """,
-                (*sub_params, int(now) - AUTO_CHECK_GRACE_SECONDS, *(only_ids or []), AUTO_CHECK_BATCH),
-            ).fetchall()
+            rows = conn.run(query.order_by(V.c.id.asc()).limit(AUTO_CHECK_BATCH)).fetchall()
             checked = 0
             for r in rows:
                 flight = {"id": r[0], "ign": r[1] or "", "origin_island": r[2] or "", "destination": r[3] or "", "timestamp": r[4] or 0}
@@ -1175,24 +1183,15 @@ def auto_check_unchecked_visits(force: bool = False, only_ids: list[int] | None 
                         verdict, extra = flagged
                         detail = {**detail, **extra, "found_via": detail.get("found_via")}
                 authorised = LOGGER_VERDICT_KIND.get(verdict) == "verified"
-                conn.execute(
-                    """
-                    UPDATE island_visits
-                    SET review_status = ?, authorized = ?, user_id = COALESCE(?, user_id),
-                        logger_verdict = ?, logger_detail = ?
-                    WHERE id = ? AND review_status = 'unchecked'
-                    """,
-                    (
-                        "authorised" if authorised else "pending",
-                        # Like the logger: a matched member keeps authorized = 1 even when
-                        # flagged, so their next flights count as previously verified.
-                        1 if user_id or (account and authorised) else 0,
-                        int(user_id) if user_id and str(user_id).isdigit() else None,
-                        verdict,
-                        json.dumps(detail),
-                        flight["id"],
-                    ),
-                )
+                conn.run(update(V).where(V.c.id == flight["id"], V.c.review_status == "unchecked").values(
+                    review_status="authorised" if authorised else "pending",
+                    # Like the logger: a matched member keeps authorized = 1 even when
+                    # flagged, so their next flights count as previously verified.
+                    authorized=1 if user_id or (account and authorised) else 0,
+                    user_id=func.coalesce(int(user_id) if user_id and str(user_id).isdigit() else None, V.c.user_id),
+                    logger_verdict=verdict,
+                    logger_detail=json.dumps(detail),
+                ))
                 conn.commit()
                 if now - flight["timestamp"] <= AUTO_CHECK_ANNOUNCE_MAX_AGE_SECONDS:
                     _announce_web_verdict(conn, flight, verdict, detail, user_id)
@@ -1239,47 +1238,28 @@ def get_live_feed():
     conn = connect_db()
     try:
         # Build flights query
-        sub_sql, sub_params = sub_destination_filter()
-        where_clauses = [sub_sql]
-        params: list[Any] = list(sub_params)
+        query = select(
+            V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.user_id, V.c.guild_id,
+            V.c.authorized, V.c.timestamp, V.c.island_type, V.c.review_status,
+            V.c.handled_by, V.c.handled_at, V.c.match_score, V.c.correlated_reveal_id,
+            V.c.logger_verdict, V.c.logger_detail,
+            V.c.alert_channel_id, V.c.alert_message_id, V.c.investigating_by, V.c.investigating_at,
+        ).where(sub_destination_clause())
 
         if since_id and since_id.isdigit():
-            where_clauses.append("v.id > ?")
-            params.append(int(since_id))
+            query = query.where(V.c.id > int(since_id))
 
         if island_filter:
-            where_clauses.append("LOWER(v.destination) = LOWER(?)")
-            params.append(island_filter.strip())
+            query = query.where(func.lower(V.c.destination) == island_filter.strip().lower())
 
-        if status_filter == "pending":
-            where_clauses.append("v.review_status = 'pending'")
-        elif status_filter == "alerts":
-            where_clauses.append(f"v.logger_verdict IN ({','.join('?' for _ in LOGGER_FLAG_VERDICTS)})")
-            params.extend(LOGGER_FLAG_VERDICTS)
+        if status_filter == "alerts":
+            query = query.where(V.c.logger_verdict.in_(LOGGER_FLAG_VERDICTS))
         elif status_filter == "unchecked":
-            where_clauses.append(UNCHECKED_SQL)
-        elif status_filter == "authorised":
-            where_clauses.append("v.review_status = 'authorised'")
-        elif status_filter == "dismissed":
-            where_clauses.append("v.review_status = 'dismissed'")
-        elif status_filter == "actioned":
-            where_clauses.append("v.review_status = 'actioned'")
+            query = query.where(unchecked_clause())
+        elif status_filter in ("pending", "authorised", "dismissed", "actioned"):
+            query = query.where(V.c.review_status == status_filter)
 
-        where_sql = " AND ".join(where_clauses)
-        cur = conn.execute(
-            f"""
-            SELECT v.id, v.ign, v.origin_island, v.destination, v.user_id, v.guild_id,
-                   v.authorized, v.timestamp, v.island_type, v.review_status,
-                   v.handled_by, v.handled_at, v.match_score, v.correlated_reveal_id,
-                   v.logger_verdict, v.logger_detail,
-                   v.alert_channel_id, v.alert_message_id, v.investigating_by, v.investigating_at
-            FROM island_visits v
-            WHERE {where_sql}
-            ORDER BY v.id DESC
-            LIMIT ?
-            """,
-            tuple(params + [limit]),
-        )
+        cur = conn.run(query.order_by(V.c.id.desc()).limit(limit))
         flight_rows = cur.fetchall()
 
         if not flight_rows:
@@ -1293,14 +1273,7 @@ def get_live_feed():
             })
 
         # Strike counts (active warnings) for the strike badge
-        cur = conn.execute(
-            """
-            SELECT user_id, COUNT(*)
-            FROM warnings
-            WHERE action_type IN ('WARN', 'TIMEOUT', 'BAN')
-            GROUP BY user_id
-            """
-        )
+        cur = conn.run(_discord_strikes())
         strikes_map = {str(row[0]): row[1] for row in cur.fetchall()}
         strikes_map.update(_web_strikes(conn))
 
@@ -1336,7 +1309,7 @@ def get_live_feed():
             if not is_sub:
                 if flight["island_type"] != "free":
                     try:
-                        conn.execute("UPDATE island_visits SET island_type = 'free' WHERE id = ?", (flight["id"],))
+                        conn.run(update(V).where(V.c.id == flight["id"]).values(island_type="free"))
                         conn.commit()
                     except Exception:
                         pass
@@ -1414,14 +1387,11 @@ def get_live_feed():
 
         # What reached Discord for the latest web action on each flight
         if feed_items:
-            ph = ",".join("?" for _ in feed_items)
             latest_sync: dict[int, dict] = {}
-            for r in conn.execute(
-                f"""
-                SELECT visit_id, action, case_id, dm_status, case_log_url, case_log_status, alert_status, created_at
-                FROM control_panel_discord_sync WHERE visit_id IN ({ph}) ORDER BY id
-                """,
-                [i["id"] for i in feed_items],
+            for r in conn.run(
+                select(DS.c.visit_id, DS.c.action, DS.c.case_id, DS.c.dm_status, DS.c.case_log_url,
+                       DS.c.case_log_status, DS.c.alert_status, DS.c.created_at)
+                .where(DS.c.visit_id.in_([i["id"] for i in feed_items])).order_by(DS.c.id)
             ).fetchall():
                 latest_sync[r[0]] = {
                     "action": r[1], "case_id": r[2], "dm": r[3], "case_log_url": r[4],
@@ -1468,27 +1438,22 @@ def _member_context(conn) -> dict:
     linked account ids, strike counts and active restrictions."""
     all_saved_chars: list[dict] = []
     saved_chars_by_user: dict[str, list[dict]] = {}
-    for c in conn.execute("SELECT user_id, id, ign, island_name, icon, is_default FROM user_saved_characters").fetchall():
+    for c in conn.run(select(SC.c.user_id, SC.c.id, SC.c.ign, SC.c.island_name, SC.c.icon, SC.c.is_default)).fetchall():
         c_dict = {"user_id": c[0], "id": c[1], "ign": c[2], "island_name": c[3], "icon": c[4], "is_default": bool(c[5])}
         all_saved_chars.append(c_dict)
         saved_chars_by_user.setdefault(c[0], []).append(c_dict)
 
     strikes_map = {
         str(r[0]): r[1]
-        for r in conn.execute(
-            "SELECT user_id, COUNT(*) FROM warnings WHERE action_type IN ('WARN', 'TIMEOUT', 'BAN') GROUP BY user_id"
-        ).fetchall()
+        for r in conn.run(_discord_strikes()).fetchall()
     }
     strikes_map.update(_web_strikes(conn))
     active_restr_by_user: dict[str, dict] = {}
-    for ar in conn.execute(
-        """
-        SELECT id, user_id, discord_id, action_type, reason, created_at, expires_at
-        FROM user_moderation_status
-        WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)
-        ORDER BY created_at DESC
-        """,
-        (int(time.time()),),
+    for ar in conn.run(
+        select(MS.c.id, MS.c.user_id, MS.c.discord_id, MS.c.action_type, MS.c.reason, MS.c.created_at,
+               MS.c.expires_at)
+        .where(MS.c.is_active == 1, or_(MS.c.expires_at.is_(None), MS.c.expires_at > int(time.time())))
+        .order_by(MS.c.created_at.desc())
     ).fetchall():
         restr = {"id": ar[0], "user_id": ar[1], "discord_id": ar[2], "action_type": ar[3],
                  "reason": ar[4], "created_at": ar[5], "expires_at": ar[6]}
@@ -1498,7 +1463,7 @@ def _member_context(conn) -> dict:
 
     user_alias_map: dict[str, set[str]] = {}
     try:
-        for prow in conn.execute("SELECT provider_user_id, unified_user_id FROM user_provider_links").fetchall():
+        for prow in conn.run(select(PL.c.provider_user_id, PL.c.unified_user_id)).fetchall():
             p_uid, u_uid = str(prow[0] or "").strip(), str(prow[1] or "").strip()
             if p_uid and u_uid:
                 user_alias_map.setdefault(p_uid, set()).add(u_uid)
@@ -1538,21 +1503,11 @@ def _website_check_result(correlation: dict, reveals: list[dict], ctx: dict, fli
 
 def _load_dodo_reveals(conn, start: int, end: int, island_key: str | None = None, limit: int = 500) -> list[dict]:
     """Rows from dodo_reveal_messages in [start, end], newest first, optionally for one clean_text() island."""
-    cols = "id, user_id, island_clean, channel_id, message_url, username, nickname, created_at"
-    try:
-        rows = conn.execute(
-            f"SELECT {cols}, source FROM dodo_reveal_messages WHERE created_at BETWEEN ? AND ? "
-            f"ORDER BY created_at DESC LIMIT ?",
-            (start, end, limit),
-        ).fetchall()
-        has_source = True
-    except Exception:
-        # Databases from before the `source` column was added
-        rows = conn.execute(
-            f"SELECT {cols} FROM dodo_reveal_messages WHERE created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT ?",
-            (start, end, limit),
-        ).fetchall()
-        has_source = False
+    rows = conn.run(
+        select(RV.c.id, RV.c.user_id, RV.c.island_clean, RV.c.channel_id, RV.c.message_url, RV.c.username,
+               RV.c.nickname, RV.c.created_at, RV.c.source)
+        .where(RV.c.created_at.between(start, end)).order_by(RV.c.created_at.desc()).limit(limit)
+    ).fetchall()
     out = []
     for r in rows:
         if island_key and clean_text(r[2] or "").lower() != island_key:
@@ -1560,7 +1515,7 @@ def _load_dodo_reveals(conn, start: int, end: int, island_key: str | None = None
         out.append({
             "id": r[0], "user_id": r[1], "island_clean": r[2], "channel_id": r[3],
             "message_url": r[4], "username": r[5], "nickname": r[6], "created_at": r[7],
-            "source": (r[8] if has_source else None),
+            "source": r[8],
         })
     return out
 
@@ -1640,13 +1595,12 @@ def _flight_timeline(conn, visit: dict, visit_ids: list[int]) -> list[dict]:
             "text": detail.get("reason") or visit["logger_verdict"],
         })
 
-    ph = ",".join("?" for _ in visit_ids)
     # Discord buttons and web notes/strikes both land in `warnings`. Web rows carry a
     # mod_name; Discord rows only have the moderator's ID.
-    for w in conn.execute(
-        f"SELECT timestamp, action_type, reason, mod_id, mod_name, user_id FROM warnings "
-        f"WHERE visit_id IN ({ph}) AND timestamp >= ? ORDER BY timestamp",
-        [*visit_ids, visit["timestamp"] - REJOIN_MERGE_SECONDS],
+    for w in conn.run(
+        select(W.c.timestamp, W.c.action_type, W.c.reason, W.c.mod_id, W.c.mod_name, W.c.user_id)
+        .where(W.c.visit_id.in_(visit_ids), W.c.timestamp >= visit["timestamp"] - REJOIN_MERGE_SECONDS)
+        .order_by(W.c.timestamp)
     ).fetchall():
         action_type = str(w[1] or "WARN").upper()
         target = f" · member {w[5]}" if w[5] and str(w[5]) != "0" else ""
@@ -1660,18 +1614,16 @@ def _flight_timeline(conn, visit: dict, visit_ids: list[int]) -> list[dict]:
 
     # Web authorise/dismiss/undo have no warnings row; they are in the audit log.
     targets = [f"visit:{i}" for i in visit_ids]
-    tph = ",".join("?" for _ in targets)
     audit_labels = {
         "CONTROL_PANEL_AUTHORISE": "Admitted",
         "CONTROL_PANEL_DISMISS": "Dismissed",
         "CONTROL_PANEL_ACTION_REVERSED": "Reopened (undo)",
     }
-    for a in conn.execute(
-        f"SELECT created_at, actor_name, action, details FROM dashboard_audit_events WHERE target IN ({tph}) "
-        f"AND action IN ('CONTROL_PANEL_AUTHORISE', 'CONTROL_PANEL_DISMISS', 'CONTROL_PANEL_ACTION_REVERSED') "
-        # Visit IDs can be reused after deletes; ignore records from before this flight
-        f"AND created_at >= ?",
-        [*targets, visit["timestamp"] - REJOIN_MERGE_SECONDS],
+    for a in conn.run(
+        select(AE.c.created_at, AE.c.actor_name, AE.c.action, AE.c.details)
+        .where(AE.c.target.in_(targets), AE.c.action.in_(tuple(audit_labels)),
+               # Visit IDs can be reused after deletes; ignore records from before this flight
+               AE.c.created_at >= visit["timestamp"] - REJOIN_MERGE_SECONDS)
     ).fetchall():
         try:
             details = json.loads(a[3] or "{}")
@@ -1773,10 +1725,11 @@ def search_members():
 def _search_website_accounts(q: str, limit: int = 10) -> list[dict]:
     """Website accounts outside the Discord server matching a pasted account ID, account
     name or saved character IGN, so mods can act on travelers who only use the website."""
-    pattern = f"%{q.lower()}%"
+    term = q.lower()
     queries = [
-        ("SELECT user_id, ign FROM user_saved_characters WHERE LOWER(ign) LIKE ? LIMIT 25", True),
-        ("SELECT unified_user_id, NULL FROM user_provider_links WHERE provider <> 'discord' AND LOWER(username) LIKE ? LIMIT 25", False),
+        (select(SC.c.user_id, SC.c.ign).where(func.lower(SC.c.ign).contains(term, autoescape=True)).limit(25), True),
+        (select(PL.c.unified_user_id, literal(None))
+         .where(PL.c.provider != "discord", func.lower(PL.c.username).contains(term, autoescape=True)).limit(25), False),
     ]
     found: dict[str, str | None] = {}
     if q.startswith(("cp_usr_", "u_")):
@@ -1785,7 +1738,7 @@ def _search_website_accounts(q: str, limit: int = 10) -> list[dict]:
     try:
         for sql, is_ign in queries:
             try:
-                for uid, ign in conn.execute(sql, (pattern,)).fetchall():
+                for uid, ign in conn.run(sql).fetchall():
                     if uid and (str(uid) not in found or (is_ign and not found[str(uid)])):
                         found[str(uid)] = ign if is_ign else None
             except Exception as exc:
@@ -1822,13 +1775,11 @@ def investigate_flight(visit_id: int):
     merged = [int(i) for i in request.args.get("merged", "").split(",") if i.strip().isdigit()]
     conn = connect_db()
     try:
-        row = conn.execute(
-            """
-            SELECT id, ign, origin_island, destination, user_id, guild_id, authorized, timestamp,
-                   island_type, review_status, handled_by, handled_at, logger_verdict, logger_detail
-            FROM island_visits WHERE id = ?
-            """,
-            (visit_id,),
+        row = conn.run(
+            select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.user_id, V.c.guild_id, V.c.authorized,
+                   V.c.timestamp, V.c.island_type, V.c.review_status, V.c.handled_by, V.c.handled_at,
+                   V.c.logger_verdict, V.c.logger_detail)
+            .where(V.c.id == visit_id)
         ).fetchone()
         if not row:
             return jsonify({"error": "Flight visit not found"}), 404
@@ -1862,9 +1813,9 @@ def claim_flight(visit_id: int):
     now = int(time.time())
     conn = connect_db()
     try:
-        row = conn.execute(
-            "SELECT review_status, investigating_by, alert_channel_id, alert_message_id FROM island_visits WHERE id = ?",
-            (visit_id,),
+        row = conn.run(
+            select(V.c.review_status, V.c.investigating_by, V.c.alert_channel_id, V.c.alert_message_id)
+            .where(V.c.id == visit_id)
         ).fetchone()
         if not row:
             return jsonify({"error": "Flight record not found"}), 404
@@ -1872,23 +1823,13 @@ def claim_flight(visit_id: int):
         if (status or "pending") not in ("pending", "unchecked"):
             return jsonify({"error": "This flight was already handled.", "code": "already_handled"}), 409
         if releasing:
-            conn.execute(
-                "UPDATE island_visits SET investigating_by = NULL, investigating_at = NULL WHERE id = ?",
-                (visit_id,),
-            )
+            conn.run(update(V).where(V.c.id == visit_id).values(investigating_by=None, investigating_at=None))
         else:
-            conn.execute(
-                "UPDATE island_visits SET investigating_by = ?, investigating_at = ? WHERE id = ?",
-                (f"{mod_name} (Web)", now, visit_id),
-            )
+            conn.run(update(V).where(V.c.id == visit_id).values(investigating_by=f"{mod_name} (Web)",
+                                                                investigating_at=now))
         conn.commit()
         if not alert_message and merged_ids:
-            ph = ",".join("?" for _ in merged_ids)
-            alt = conn.execute(
-                f"SELECT alert_channel_id, alert_message_id FROM island_visits "
-                f"WHERE id IN ({ph}) AND alert_message_id IS NOT NULL LIMIT 1",
-                merged_ids,
-            ).fetchone()
+            alt = conn.run(_alert_of(merged_ids)).fetchone()
             if alt:
                 alert_channel, alert_message = alt
     finally:
@@ -1908,50 +1849,19 @@ def _compute_stats() -> dict:
     now = int(time.time())
     one_day_ago = now - 86400
 
-    sub_sql, sub_params = sub_destination_filter()
+    sub = sub_destination_clause()
     conn = connect_db()
     try:
-        # Flights today
-        cur = conn.execute(
-            f"SELECT COUNT(*) FROM island_visits v WHERE {sub_sql} AND v.timestamp >= ?",
-            (*sub_params, one_day_ago),
-        )
-        flights_today = cur.fetchone()[0]
+        def count(table, *where):
+            return conn.run(select(func.count()).select_from(table).where(*where)).fetchone()[0]
 
-        # Pending count
-        cur = conn.execute(
-            f"SELECT COUNT(*) FROM island_visits v WHERE {sub_sql} AND v.review_status = 'pending'",
-            sub_params,
-        )
-        pending_total = cur.fetchone()[0]
-
-        # Authorised today
-        cur = conn.execute(
-            f"SELECT COUNT(*) FROM island_visits v WHERE {sub_sql} AND v.review_status = 'authorised' AND v.handled_at >= ?",
-            (*sub_params, one_day_ago),
-        )
-        authorised_today = cur.fetchone()[0]
-
-        # Actioned today
-        cur = conn.execute(
-            f"SELECT COUNT(*) FROM island_visits v WHERE {sub_sql} AND v.review_status = 'actioned' AND v.handled_at >= ?",
-            (*sub_params, one_day_ago),
-        )
-        actioned_today = cur.fetchone()[0]
-
+        flights_today = count(V, sub, V.c.timestamp >= one_day_ago)
+        pending_total = count(V, sub, V.c.review_status == "pending")
+        authorised_today = count(V, sub, V.c.review_status == "authorised", V.c.handled_at >= one_day_ago)
+        actioned_today = count(V, sub, V.c.review_status == "actioned", V.c.handled_at >= one_day_ago)
         # Sub flights the flight logger never checked (bot offline)
-        cur = conn.execute(
-            f"SELECT COUNT(*) FROM island_visits v WHERE {sub_sql} AND {UNCHECKED_SQL} AND v.timestamp >= ?",
-            (*sub_params, one_day_ago),
-        )
-        unchecked_today = cur.fetchone()[0]
-
-        # Active restrictions count
-        cur = conn.execute(
-            "SELECT COUNT(*) FROM user_moderation_status WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)",
-            (now,),
-        )
-        active_restrictions = cur.fetchone()[0]
+        unchecked_today = count(V, sub, unchecked_clause(), V.c.timestamp >= one_day_ago)
+        active_restrictions = count(MS, MS.c.is_active == 1, or_(MS.c.expires_at.is_(None), MS.c.expires_at > now))
 
         return {
             "flights_today": flights_today,
@@ -2075,7 +1985,8 @@ def execute_action():
     conn = connect_db()
     try:
         if idempotency_key:
-            cur = conn.execute("SELECT response_json FROM control_panel_idempotency WHERE `key` = ?", (idempotency_key,))
+            cur = conn.run(select(ControlPanelIdempotency.response_json)
+                           .where(ControlPanelIdempotency.key == idempotency_key))
             existing = cur.fetchone()
             if existing:
                 return jsonify(json.loads(existing[0]))
@@ -2129,18 +2040,22 @@ def execute_action():
         warn_mod_id = int(user.get("discord_id")) if str(user.get("discord_id") or "").isdigit() else (int(mod_id) if str(mod_id).isdigit() else 0)
         now = int(time.time())
 
+        def mark_visit(status: str, **extra) -> None:
+            conn.run(update(V).where(V.c.id == visit_id)
+                     .values(review_status=status, handled_by=mod_name, handled_at=now, **extra))
+
         def add_warning_row(action_type: str) -> None:
-            conn.execute(
-                "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type, mod_name, web_user_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (warn_user_id, Config.GUILD_ID or 0, reason, warn_mod_id, now, visit_id, action_type, mod_name, web_user_id or None),
-            )
+            conn.run(insert(W).values(
+                user_id=warn_user_id, guild_id=Config.GUILD_ID or 0, reason=reason, mod_id=warn_mod_id,
+                timestamp=now, visit_id=visit_id, action_type=action_type, mod_name=mod_name,
+                web_user_id=web_user_id or None,
+            ))
 
         # Check optimistic concurrency
-        cur = conn.execute(
-            "SELECT review_status, handled_by, destination, ign, origin_island, alert_channel_id, alert_message_id, "
-            "handled_at FROM island_visits WHERE id = ?",
-            (visit_id,),
+        cur = conn.run(
+            select(V.c.review_status, V.c.handled_by, V.c.destination, V.c.ign, V.c.origin_island,
+                   V.c.alert_channel_id, V.c.alert_message_id, V.c.handled_at)
+            .where(V.c.id == visit_id)
         )
         visit_row = cur.fetchone()
         if not visit_row:
@@ -2173,14 +2088,15 @@ def execute_action():
 
         # Claim the flight atomically: only one request (double click, or two mods at once)
         # can move it from the state we just read. The loser gets "already handled".
-        claim = conn.execute(
-            "UPDATE island_visits SET handled_by = ?, handled_at = ?, investigating_by = NULL, investigating_at = NULL "
-            "WHERE id = ? AND review_status = ? AND COALESCE(handled_at, 0) = ?",
-            (mod_name, now, visit_id, current_status, prev_handled_at or 0),
+        claim = conn.run(
+            update(V)
+            .where(V.c.id == visit_id, V.c.review_status == current_status,
+                   func.coalesce(V.c.handled_at, 0) == (prev_handled_at or 0))
+            .values(handled_by=mod_name, handled_at=now, investigating_by=None, investigating_at=None)
         )
         if claim.rowcount != 1:
             conn.rollback()
-            latest = conn.execute("SELECT review_status, handled_by FROM island_visits WHERE id = ?", (visit_id,)).fetchone()
+            latest = conn.run(select(V.c.review_status, V.c.handled_by).where(V.c.id == visit_id)).fetchone()
             return jsonify({
                 "error": f"Flight was just handled by {(latest[1] if latest else None) or 'another moderator'}.",
                 "code": "already_handled",
@@ -2197,82 +2113,56 @@ def execute_action():
             status_to_set = "authorised"
             # Link the admitted member so later flights by this IGN auto-clear,
             # like the Discord logger's Confirm/Admit flow.
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'authorised', authorized = 1, "
-                "user_id = COALESCE(?, user_id), handled_by = ?, handled_at = ? WHERE id = ?",
-                (warn_user_id or None, mod_name, now, visit_id),
-            )
+            conn.run(update(V).where(V.c.id == visit_id).values(
+                review_status="authorised", authorized=1, user_id=func.coalesce(warn_user_id or None, V.c.user_id),
+                handled_by=mod_name, handled_at=now))
             if web_user_id:
                 # Admitted as a website account (not in the server): store it as the traveler,
                 # and on request add the IGN + island to their passport so next time matches.
                 from utils.website_identity import load_website_account, save_admitted_character, website_member
                 web_acc = load_website_account(web_user_id)
                 if web_acc:
-                    row = conn.execute("SELECT logger_detail, ign, origin_island FROM island_visits WHERE id = ?",
-                                       (visit_id,)).fetchone()
+                    row = conn.run(select(V.c.logger_detail, V.c.ign, V.c.origin_island)
+                                   .where(V.c.id == visit_id)).fetchone()
                     try:
                         stored = json.loads(row[0]) if row and row[0] else {}
                     except ValueError:
                         stored = {}
                     stored.update({"member": website_member(web_acc), "admitted_as": web_user_id})
-                    conn.execute("UPDATE island_visits SET logger_detail = ? WHERE id = ?",
-                                 (json.dumps(stored), visit_id))
+                    conn.run(update(V).where(V.c.id == visit_id).values(logger_detail=json.dumps(stored)))
                     if data.get("save_character") and row:
                         character_saved = save_admitted_character(web_acc, row[1], row[2], conn=conn)
         elif action == "dismiss":
             status_to_set = "dismissed"
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'dismissed', handled_by = ?, handled_at = ? WHERE id = ?",
-                (mod_name, now, visit_id),
-            )
+            mark_visit("dismissed")
         elif action == "warn":
             status_to_set = "actioned"
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'actioned', handled_by = ?, handled_at = ? WHERE id = ?",
-                (mod_name, now, visit_id),
-            )
+            mark_visit("actioned")
             add_warning_row('WARN')
         elif action == "timeout":
             status_to_set = "actioned"
             duration_hours = max(1, duration_hours or 24)
             expires_at = now + (duration_hours * 3600)
 
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'actioned', handled_by = ?, handled_at = ? WHERE id = ?",
-                (mod_name, now, visit_id),
-            )
+            mark_visit("actioned")
             add_warning_row('TIMEOUT')
-            conn.execute(
-                """
-                INSERT INTO user_moderation_status
-                (user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at, is_active)
-                VALUES (?, ?, 'TIMEOUT', ?, ?, ?, ?, ?, 1)
-                """,
-                (user_id or discord_id or flight_ign, discord_id or None, reason, mod_id, mod_name, now, expires_at),
-            )
+            conn.run(insert(MS).values(
+                user_id=user_id or discord_id or flight_ign, discord_id=discord_id or None, action_type="TIMEOUT",
+                reason=reason, mod_id=mod_id, mod_name=mod_name, created_at=now, expires_at=expires_at, is_active=1,
+            ))
         elif action == "kick":
             status_to_set = "actioned"
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'actioned', handled_by = ?, handled_at = ? WHERE id = ?",
-                (mod_name, now, visit_id),
-            )
+            mark_visit("actioned")
             add_warning_row('KICK')
         elif action == "ban":
             # Moderators and admins can ban (require_mod_auth already checked the role)
             status_to_set = "actioned"
-            conn.execute(
-                "UPDATE island_visits SET review_status = 'actioned', authorized = 0, has_island_access = 0, handled_by = ?, handled_at = ? WHERE id = ?",
-                (mod_name, now, visit_id),
-            )
+            mark_visit("actioned", authorized=0, has_island_access=0)
             add_warning_row('BAN')
-            ban_cur = conn.execute(
-                """
-                INSERT INTO user_moderation_status
-                (user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at, is_active)
-                VALUES (?, ?, 'BAN', ?, ?, ?, ?, NULL, 1)
-                """,
-                (user_id or discord_id or flight_ign, discord_id or None, reason, mod_id, mod_name, now),
-            )
+            ban_cur = conn.run(insert(MS).values(
+                user_id=user_id or discord_id or flight_ign, discord_id=discord_id or None, action_type="BAN",
+                reason=reason, mod_id=mod_id, mod_name=mod_name, created_at=now, expires_at=None, is_active=1,
+            ))
             # The ban also covers their other logins, emails and in-game names, so a new
             # account can't walk around it (utils/ban_identifiers.py)
             try:
@@ -2283,15 +2173,12 @@ def execute_action():
 
         # Resolve merged re-join attempts together with the alert they belong to
         if merged_ids:
-            placeholders = ",".join("?" for _ in merged_ids)
-            conn.execute(
-                f"""
-                UPDATE island_visits
-                SET review_status = ?, handled_by = ?, handled_at = ?
-                WHERE id IN ({placeholders}) AND review_status = 'pending'
-                  AND LOWER(ign) = LOWER(?) AND LOWER(destination) = LOWER(?)
-                """,
-                [status_to_set, mod_name, now, *merged_ids, flight_ign, dest_island],
+            conn.run(
+                update(V)
+                .where(V.c.id.in_(merged_ids), V.c.review_status == "pending",
+                       func.lower(V.c.ign) == func.lower(flight_ign),
+                       func.lower(V.c.destination) == func.lower(dest_island))
+                .values(review_status=status_to_set, handled_by=mod_name, handled_at=now)
             )
 
         revoked_access = None
@@ -2329,31 +2216,15 @@ def execute_action():
             "converted_from": converted_from,
         }
         try:
-            conn.execute(
-                """
-                INSERT INTO dashboard_audit_events
-                (actor_user_id, actor_name, action, target, details, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mod_id,
-                    mod_name,
-                    f"CONTROL_PANEL_{action.upper()}",
-                    f"visit:{visit_id}",
-                    json.dumps(audit_details),
-                    now,
-                ),
-            )
+            conn.run(insert(AE).values(
+                actor_user_id=mod_id, actor_name=mod_name, action=f"CONTROL_PANEL_{action.upper()}",
+                target=f"visit:{visit_id}", details=json.dumps(audit_details), created_at=now,
+            ))
         except Exception:
             pass
 
         if not alert_message and merged_ids:
-            placeholders = ",".join("?" for _ in merged_ids)
-            row = conn.execute(
-                f"SELECT alert_channel_id, alert_message_id FROM island_visits "
-                f"WHERE id IN ({placeholders}) AND alert_message_id IS NOT NULL LIMIT 1",
-                merged_ids,
-            ).fetchone()
+            row = conn.run(_alert_of(merged_ids)).fetchone()
             if row:
                 alert_channel, alert_message = row[0], row[1]
 
@@ -2484,14 +2355,10 @@ def _record_discord_sync(visit_id, action: str, case_id: str | None, dm_status: 
     try:
         conn = connect_db()
         try:
-            conn.execute(
-                """
-                INSERT INTO control_panel_discord_sync
-                (visit_id, action, case_id, dm_status, case_log_url, case_log_status, alert_status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (visit_id, action, case_id, dm_status, case_log_url, case_log_status, alert_status, int(time.time())),
-            )
+            conn.run(insert(DS).values(
+                visit_id=visit_id, action=action, case_id=case_id, dm_status=dm_status, case_log_url=case_log_url,
+                case_log_status=case_log_status, alert_status=alert_status, created_at=int(time.time()),
+            ))
             conn.commit()
         finally:
             conn.close()
@@ -2580,18 +2447,9 @@ def acknowledge_notice():
 
     conn = connect_db()
     try:
-        placeholders = ",".join("?" for _ in cand_ids)
-        owner = f"(user_id IN ({placeholders}) OR web_user_id IN ({placeholders}))"
-        if warning_id:
-            conn.execute(
-                f"UPDATE warnings SET acknowledged_at = ? WHERE id = ? AND {owner}",
-                [now, warning_id] + cand_ids + cand_ids,
-            )
-        else:
-            conn.execute(
-                f"UPDATE warnings SET acknowledged_at = ? WHERE acknowledged_at IS NULL AND {owner}",
-                [now] + cand_ids + cand_ids,
-            )
+        owner = or_(W.c.user_id.in_(cand_ids), W.c.web_user_id.in_(cand_ids))
+        which = W.c.id == warning_id if warning_id else W.c.acknowledged_at.is_(None)
+        conn.run(update(W).where(which, owner).values(acknowledged_at=now))
         conn.commit()
         return jsonify({"success": True, "acknowledged_at": now})
     except Exception as exc:
@@ -2628,10 +2486,10 @@ def undo_action():
 
     conn = connect_db()
     try:
-        cur = conn.execute(
-            "SELECT review_status, handled_by, handled_at, ign, destination, origin_island, "
-            "alert_channel_id, alert_message_id FROM island_visits WHERE id = ?",
-            (visit_id,),
+        cur = conn.run(
+            select(V.c.review_status, V.c.handled_by, V.c.handled_at, V.c.ign, V.c.destination, V.c.origin_island,
+                   V.c.alert_channel_id, V.c.alert_message_id)
+            .where(V.c.id == visit_id)
         )
         row = cur.fetchone()
         if not row:
@@ -2641,19 +2499,16 @@ def undo_action():
 
         # The web punishment being reversed, if any (its audit record holds what was revoked)
         punishment = None
-        was_kick = bool(prev_status == "actioned" and prev_handled_at and conn.execute(
-            "SELECT 1 FROM dashboard_audit_events WHERE target = ? AND created_at = ? AND action = 'CONTROL_PANEL_KICK' LIMIT 1",
-            (f"visit:{visit_id}", prev_handled_at),
+        was_kick = bool(prev_status == "actioned" and prev_handled_at and conn.run(
+            select(literal(1)).where(AE.c.target == f"visit:{visit_id}", AE.c.created_at == prev_handled_at,
+                                     AE.c.action == "CONTROL_PANEL_KICK").limit(1)
         ).fetchone())
         if prev_status == "actioned" and prev_handled_at:
-            prow = conn.execute(
-                """
-                SELECT action, details FROM dashboard_audit_events
-                WHERE target = ? AND created_at = ?
-                  AND action IN ('CONTROL_PANEL_WARN', 'CONTROL_PANEL_TIMEOUT', 'CONTROL_PANEL_BAN')
-                ORDER BY id DESC LIMIT 1
-                """,
-                (f"visit:{visit_id}", prev_handled_at),
+            prow = conn.run(
+                select(AE.c.action, AE.c.details)
+                .where(AE.c.target == f"visit:{visit_id}", AE.c.created_at == prev_handled_at,
+                       AE.c.action.in_(("CONTROL_PANEL_WARN", "CONTROL_PANEL_TIMEOUT", "CONTROL_PANEL_BAN")))
+                .order_by(AE.c.id.desc()).limit(1)
             ).fetchone()
             if prow:
                 try:
@@ -2662,13 +2517,11 @@ def undo_action():
                     punishment = None
             elif str(prev_mod or "").endswith("(Discord)"):
                 # Punished with the Discord buttons: the flight logger recorded what it revoked
-                prow = conn.execute(
-                    """
-                    SELECT details FROM dashboard_audit_events
-                    WHERE target = ? AND action = 'DISCORD_PUNISHMENT' AND created_at BETWEEN ? AND ?
-                    ORDER BY id DESC LIMIT 1
-                    """,
-                    (f"visit:{visit_id}", prev_handled_at - 600, prev_handled_at + 60),
+                prow = conn.run(
+                    select(AE.c.details)
+                    .where(AE.c.target == f"visit:{visit_id}", AE.c.action == "DISCORD_PUNISHMENT",
+                           AE.c.created_at.between(prev_handled_at - 600, prev_handled_at + 60))
+                    .order_by(AE.c.id.desc()).limit(1)
                 ).fetchone()
                 if prow:
                     try:
@@ -2677,62 +2530,44 @@ def undo_action():
                         punishment = None
                 if punishment:
                     if punishment.get("warning_id"):
-                        conn.execute("DELETE FROM warnings WHERE id = ?", (punishment["warning_id"],))
+                        conn.run(delete(W).where(W.c.id == punishment["warning_id"]))
                     if punishment.get("action") == "ban":
-                        conn.execute(
-                            """
-                            UPDATE user_moderation_status SET is_active = 0, reverted_at = ?, reverted_by = ?
-                            WHERE is_active = 1 AND action_type = 'BAN' AND (discord_id = ? OR user_id = ?)
-                              AND mod_name = ?
-                            """,
-                            (now, mod_name, punishment.get("target_discord_id"), punishment.get("target_discord_id"),
-                             f"Discord:{punishment.get('mod_id')}"),
+                        target = punishment.get("target_discord_id")
+                        conn.run(
+                            update(MS)
+                            .where(MS.c.is_active == 1, MS.c.action_type == "BAN",
+                                   or_(MS.c.discord_id == target, MS.c.user_id == target),
+                                   MS.c.mod_name == f"Discord:{punishment.get('mod_id')}")
+                            .values(is_active=0, reverted_at=now, reverted_by=mod_name)
                         )
 
         # Reset the visit, plus any re-join attempts resolved by the same action
-        conn.execute(
-            "UPDATE island_visits SET review_status = 'pending', handled_by = NULL, handled_at = NULL WHERE id = ?",
-            (visit_id,),
-        )
+        reopen = {"review_status": "pending", "handled_by": None, "handled_at": None}
+        conn.run(update(V).where(V.c.id == visit_id).values(**reopen))
         if prev_handled_at:
-            conn.execute(
-                """
-                UPDATE island_visits SET review_status = 'pending', handled_by = NULL, handled_at = NULL
-                WHERE handled_at = ? AND handled_by = ? AND LOWER(ign) = LOWER(?) AND LOWER(destination) = LOWER(?)
-                """,
-                (prev_handled_at, prev_mod, ign, destination),
+            conn.run(
+                update(V)
+                .where(V.c.handled_at == prev_handled_at, V.c.handled_by == prev_mod,
+                       func.lower(V.c.ign) == func.lower(ign), func.lower(V.c.destination) == func.lower(destination))
+                .values(**reopen)
             )
 
             # Remove the strike and lift the restriction this action created
             # (execute_action stamps them with the same time as handled_at).
-            conn.execute(
-                "DELETE FROM warnings WHERE visit_id = ? AND timestamp = ? AND action_type IN ('WARN', 'TIMEOUT', 'KICK', 'BAN')",
-                (visit_id, prev_handled_at),
-            )
-            conn.execute(
-                """
-                UPDATE user_moderation_status SET is_active = 0, reverted_at = ?, reverted_by = ?
-                WHERE is_active = 1 AND created_at = ? AND mod_name = ?
-                """,
-                (now, mod_name, prev_handled_at, prev_mod),
+            conn.run(delete(W).where(W.c.visit_id == visit_id, W.c.timestamp == prev_handled_at,
+                                     W.c.action_type.in_(("WARN", "TIMEOUT", "KICK", "BAN"))))
+            conn.run(
+                update(MS).where(MS.c.is_active == 1, MS.c.created_at == prev_handled_at, MS.c.mod_name == prev_mod)
+                .values(is_active=0, reverted_at=now, reverted_by=mod_name)
             )
 
         # Audit log reversal
         try:
-            conn.execute(
-                """
-                INSERT INTO dashboard_audit_events
-                (actor_user_id, actor_name, action, target, details, created_at)
-                VALUES (?, ?, 'CONTROL_PANEL_ACTION_REVERSED', ?, ?, ?)
-                """,
-                (
-                    user.get("user_id") or "system",
-                    mod_name,
-                    f"visit:{visit_id}",
-                    json.dumps({"reverted_from_status": prev_status, "reverted_mod": prev_mod}),
-                    now,
-                ),
-            )
+            conn.run(insert(AE).values(
+                actor_user_id=user.get("user_id") or "system", actor_name=mod_name,
+                action="CONTROL_PANEL_ACTION_REVERSED", target=f"visit:{visit_id}",
+                details=json.dumps({"reverted_from_status": prev_status, "reverted_mod": prev_mod}), created_at=now,
+            ))
         except Exception:
             pass
 
@@ -2834,15 +2669,9 @@ def get_action_history():
     limit = min(int(request.args.get("limit", 50)), 100)
     conn = connect_db()
     try:
-        cur = conn.execute(
-            """
-            SELECT id, actor_name, action, target, details, created_at
-            FROM dashboard_audit_events
-            WHERE action LIKE 'CONTROL_PANEL_%'
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,),
+        cur = conn.run(
+            select(AE.c.id, AE.c.actor_name, AE.c.action, AE.c.target, AE.c.details, AE.c.created_at)
+            .where(AE.c.action.startswith("CONTROL_PANEL_", autoescape=True)).order_by(AE.c.id.desc()).limit(limit)
         )
         rows = cur.fetchall()
 
@@ -2878,19 +2707,18 @@ def _patreon_discord_links(ids: set[str]) -> tuple[str | None, list[dict]]:
     ids = {str(i) for i in ids if i}
     if not ids:
         return None, []
-    ph = ",".join("?" for _ in ids)
+    id_list = sorted(ids)
     try:
         conn = connect_db()
         try:
-            own = conn.execute(
-                f"SELECT linked_discord_id FROM user_provider_links WHERE linked_discord_id IS NOT NULL "
-                f"AND linked_discord_id <> '' AND (provider_user_id IN ({ph}) OR unified_user_id IN ({ph}))",
-                [*ids, *ids],
+            own = conn.run(
+                select(PL.c.linked_discord_id)
+                .where(PL.c.linked_discord_id.is_not(None), PL.c.linked_discord_id != "",
+                       or_(PL.c.provider_user_id.in_(id_list), PL.c.unified_user_id.in_(id_list)))
             ).fetchall()
-            naming = conn.execute(
-                f"SELECT provider, provider_user_id, unified_user_id, username FROM user_provider_links "
-                f"WHERE linked_discord_id IN ({ph})",
-                list(ids),
+            naming = conn.run(
+                select(PL.c.provider, PL.c.provider_user_id, PL.c.unified_user_id, PL.c.username)
+                .where(PL.c.linked_discord_id.in_(id_list))
             ).fetchall()
         finally:
             conn.close()
@@ -2976,27 +2804,11 @@ def user_inspect():
     try:
         # 1. Saved characters (across every linked ID)
         chars = []
-        if ids:
-            ph = ",".join("?" for _ in ids)
-            cur = conn.execute(
-                f"""
-                SELECT id, ign, island_name, icon, is_default, created_at
-                FROM user_saved_characters
-                WHERE user_id IN ({ph})
-                ORDER BY is_default DESC, created_at DESC
-                """,
-                ids,
-            )
-        else:
-            cur = conn.execute(
-                """
-                SELECT id, ign, island_name, icon, is_default, created_at
-                FROM user_saved_characters
-                WHERE LOWER(ign) = LOWER(?)
-                ORDER BY is_default DESC, created_at DESC
-                """,
-                (ign,),
-            )
+        which = SC.c.user_id.in_(list(ids)) if ids else func.lower(SC.c.ign) == func.lower(ign)
+        cur = conn.run(
+            select(SC.c.id, SC.c.ign, SC.c.island_name, SC.c.icon, SC.c.is_default, SC.c.created_at)
+            .where(which).order_by(SC.c.is_default.desc(), SC.c.created_at.desc())
+        )
         seen_chars: set[tuple[str, str]] = set()
         for r in cur.fetchall():
             key = (str(r[1] or "").lower(), str(r[2] or "").lower())
@@ -3014,27 +2826,19 @@ def user_inspect():
 
         # 2. Warnings: Discord rows carry the numeric Discord ID, website rows web_user_id
         numeric_uid = int(discord_id) if discord_id else 0
-        conds, params = [], []
+        conds = []
         if numeric_uid:
-            conds.append("w.user_id = ?")
-            params.append(numeric_uid)
+            conds.append(W.c.user_id == numeric_uid)
         if web_ids:
-            conds.append(f"w.web_user_id IN ({','.join('?' for _ in web_ids)})")
-            params.extend(web_ids)
+            conds.append(W.c.web_user_id.in_(list(web_ids)))
         if ign:
-            conds.append("LOWER(iv.ign) = LOWER(?)")
-            params.append(ign)
+            conds.append(func.lower(V.c.ign) == func.lower(ign))
         warnings_list = []
         if conds:
-            cur = conn.execute(
-                f"""
-                SELECT w.id, w.reason, w.mod_id, w.timestamp, w.action_type, w.mod_name
-                FROM warnings w
-                LEFT JOIN island_visits iv ON w.visit_id = iv.id
-                WHERE {' OR '.join(conds)}
-                ORDER BY w.id DESC LIMIT 20
-                """,
-                params,
+            cur = conn.run(
+                select(W.c.id, W.c.reason, W.c.mod_id, W.c.timestamp, W.c.action_type, W.c.mod_name)
+                .select_from(W.outerjoin(V, W.c.visit_id == V.c.id))
+                .where(or_(*conds)).order_by(W.c.id.desc()).limit(20)
             )
             warnings_list = [
                 {"id": r[0], "reason": r[1], "mod_id": r[2], "timestamp": r[3], "action_type": r[4], "mod_name": r[5]}
@@ -3043,27 +2847,19 @@ def user_inspect():
 
         # 3. Recent flights: island_visits.user_id is the Discord ID; website travelers are
         # stored in the verdict's member id (the unified account ID)
-        conds, params = [], []
+        conds = []
         if numeric_uid:
-            conds.append("user_id = ?")
-            params.append(numeric_uid)
+            conds.append(V.c.user_id == numeric_uid)
         for wid in web_ids:
             if wid.startswith(("u_", "cp_usr_")):
-                conds.append("logger_detail LIKE ?")
-                params.append(f'%"id": "{wid}"%')
+                conds.append(V.c.logger_detail.contains(f'"id": "{wid}"', autoescape=True))
         if ign:
-            conds.append("LOWER(ign) = LOWER(?)")
-            params.append(ign)
+            conds.append(func.lower(V.c.ign) == func.lower(ign))
         recent_flights = []
         if conds:
-            cur = conn.execute(
-                f"""
-                SELECT id, ign, origin_island, destination, review_status, timestamp
-                FROM island_visits
-                WHERE {' OR '.join(conds)}
-                ORDER BY id DESC LIMIT 15
-                """,
-                params,
+            cur = conn.run(
+                select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.review_status, V.c.timestamp)
+                .where(or_(*conds)).order_by(V.c.id.desc()).limit(15)
             )
             recent_flights = [
                 {"id": r[0], "ign": r[1], "origin_island": r[2], "destination": r[3], "review_status": r[4], "timestamp": r[5]}
@@ -3134,15 +2930,10 @@ def list_active_sanctions():
     now = int(time.time())
     conn = connect_db()
     try:
-        cur = conn.execute(
-            """
-            SELECT id, user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at
-            FROM user_moderation_status
-            WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)
-            ORDER BY created_at DESC
-            LIMIT 200
-            """,
-            (now,),
+        cur = conn.run(
+            select(MS.c.id, MS.c.user_id, MS.c.discord_id, MS.c.action_type, MS.c.reason, MS.c.mod_id, MS.c.mod_name,
+                   MS.c.created_at, MS.c.expires_at)
+            .where(_active_sanction(now)).order_by(MS.c.created_at.desc()).limit(200)
         )
         rows = cur.fetchall()
         names = _account_names(conn)
@@ -3185,9 +2976,9 @@ def pardon_sanction():
 
     conn = connect_db()
     try:
-        row = conn.execute(
-            "SELECT user_id, discord_id, action_type, is_active, mod_id FROM user_moderation_status WHERE id = ?",
-            (sanction_id,),
+        row = conn.run(
+            select(MS.c.user_id, MS.c.discord_id, MS.c.action_type, MS.c.is_active, MS.c.mod_id)
+            .where(MS.c.id == sanction_id)
         ).fetchone()
         if not row:
             return jsonify({"error": "Sanction not found"}), 404
@@ -3196,25 +2987,13 @@ def pardon_sanction():
             return jsonify({"error": "Sanction is already inactive"}), 409
         # Moderators can ban, so they can also lift bans (require_mod_auth checked the role)
 
-        conn.execute(
-            "UPDATE user_moderation_status SET is_active = 0, reverted_at = ?, reverted_by = ? WHERE id = ?",
-            (now, mod_name, sanction_id),
-        )
+        conn.run(update(MS).where(MS.c.id == sanction_id).values(is_active=0, reverted_at=now, reverted_by=mod_name))
         try:
-            conn.execute(
-                """
-                INSERT INTO dashboard_audit_events
-                (actor_user_id, actor_name, action, target, details, created_at)
-                VALUES (?, ?, 'CONTROL_PANEL_PARDON', ?, ?, ?)
-                """,
-                (
-                    mod_id,
-                    mod_name,
-                    f"user:{target_user}",
-                    json.dumps({"sanction_id": sanction_id, "action_type": action_type, "reason": reason}),
-                    now,
-                ),
-            )
+            conn.run(insert(AE).values(
+                actor_user_id=mod_id, actor_name=mod_name, action="CONTROL_PANEL_PARDON", target=f"user:{target_user}",
+                details=json.dumps({"sanction_id": sanction_id, "action_type": action_type, "reason": reason}),
+                created_at=now,
+            ))
         except Exception:
             pass
         conn.commit()
@@ -3267,32 +3046,22 @@ def xlog_feed():
     action_type = request.args.get("action_type", "").strip().upper()
     q = request.args.get("q", "").strip()
 
-    where, params = [], []
+    where = []
     if action_type:
-        where.append("UPPER(w.action_type) = ?")
-        params.append(action_type)
+        where.append(func.upper(W.c.action_type) == action_type)
     if q:
-        where.append("(CAST(w.user_id AS CHAR) LIKE ? OR w.web_user_id LIKE ? OR w.reason LIKE ? OR iv.ign LIKE ? OR w.mod_name LIKE ?)")
-        like = f"%{q}%"
-        params.extend([like, like, like, like, like])
-    clause = f"WHERE {' AND '.join(where)}" if where else ""
+        where.append(or_(*(col.contains(q, autoescape=True) for col in (
+            cast(W.c.user_id, String), W.c.web_user_id, W.c.reason, V.c.ign, W.c.mod_name))))
+    joined = W.outerjoin(V, W.c.visit_id == V.c.id)
 
     conn = connect_db()
     try:
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id {clause}",
-            params,
-        ).fetchone()[0]
-        cur = conn.execute(
-            f"""
-            SELECT w.id, w.user_id, w.reason, w.mod_id, w.mod_name, w.timestamp, w.action_type,
-                   w.visit_id, iv.ign, iv.destination, w.web_user_id
-            FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id
-            {clause}
-            ORDER BY w.timestamp DESC, w.id DESC
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
+        total = conn.run(select(func.count()).select_from(joined).where(*where)).fetchone()[0]
+        cur = conn.run(
+            select(W.c.id, W.c.user_id, W.c.reason, W.c.mod_id, W.c.mod_name, W.c.timestamp, W.c.action_type,
+                   W.c.visit_id, V.c.ign, V.c.destination, W.c.web_user_id)
+            .select_from(joined).where(*where)
+            .order_by(W.c.timestamp.desc(), W.c.id.desc()).limit(limit).offset(offset)
         )
         rows = cur.fetchall()
         names = _account_names(conn)
@@ -3360,8 +3129,8 @@ def _account_names(conn) -> dict[str, dict]:
     """{any linked id: {name, avatar}} from user_provider_links, preferring the Discord profile."""
     names: dict[str, dict] = {}
     try:
-        rows = conn.execute(
-            "SELECT provider, provider_user_id, unified_user_id, username, avatar FROM user_provider_links"
+        rows = conn.run(
+            select(PL.c.provider, PL.c.provider_user_id, PL.c.unified_user_id, PL.c.username, PL.c.avatar)
         ).fetchall()
     except Exception:
         return names
@@ -3378,9 +3147,9 @@ def _account_names(conn) -> dict[str, dict]:
 def _arrivals_by_island(conn, start: int, end: int) -> dict[str, list[tuple]]:
     """{clean destination: [(visit_id, ign, origin, timestamp), ...]} for flights in [start, end]."""
     out: dict[str, list[tuple]] = {}
-    for vid, ign, origin, dest, ts in conn.execute(
-        "SELECT id, ign, origin_island, destination, timestamp FROM island_visits WHERE timestamp BETWEEN ? AND ?",
-        (start, end),
+    for vid, ign, origin, dest, ts in conn.run(
+        select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.timestamp)
+        .where(V.c.timestamp.between(start, end))
     ).fetchall():
         out.setdefault(clean_text(dest or "").lower(), []).append((vid, ign, origin, int(ts or 0)))
     return out
@@ -3461,32 +3230,24 @@ def search_characters():
     q = (request.args.get("q") or "").strip()
     if len(q) < 2:
         return jsonify({"results": []})
-    like = f"%{q.lower()}%"
+    term = q.lower()
     now = int(time.time())
     conn = connect_db()
     try:
-        rows = conn.execute(
-            """
-            SELECT user_id, ign, island_name, is_default FROM user_saved_characters
-            WHERE LOWER(ign) LIKE ? OR LOWER(island_name) LIKE ?
-            ORDER BY is_default DESC LIMIT 60
-            """,
-            (like, like),
+        rows = conn.run(
+            select(SC.c.user_id, SC.c.ign, SC.c.island_name, SC.c.is_default)
+            .where(or_(func.lower(SC.c.ign).contains(term, autoescape=True),
+                       func.lower(SC.c.island_name).contains(term, autoescape=True)))
+            .order_by(SC.c.is_default.desc()).limit(60)
         ).fetchall()
         names = _account_names(conn)
         strikes = {
             str(r[0]): r[1]
-            for r in conn.execute(
-                "SELECT user_id, COUNT(*) FROM warnings WHERE action_type IN ('WARN', 'TIMEOUT', 'BAN') GROUP BY user_id"
-            ).fetchall()
+            for r in conn.run(_discord_strikes()).fetchall()
         }
         strikes.update(_web_strikes(conn))
         restricted: set[str] = set()
-        for r in conn.execute(
-            "SELECT user_id, discord_id FROM user_moderation_status WHERE is_active = 1 "
-            "AND (expires_at IS NULL OR expires_at > ?)",
-            (now,),
-        ).fetchall():
+        for r in conn.run(select(MS.c.user_id, MS.c.discord_id).where(_active_sanction(now))).fetchall():
             restricted.update(str(k) for k in r if k)
     finally:
         conn.close()
@@ -3523,9 +3284,9 @@ def _sign_in_provider_map() -> dict[str, set[str]]:
     try:
         conn = connect_db()
         try:
-            for uid, provider, pid in conn.execute(
-                "SELECT unified_user_id, provider, provider_user_id FROM user_provider_links "
-                "WHERE provider IN ('discord', 'patreon', 'twitch')"
+            for uid, provider, pid in conn.run(
+                select(PL.c.unified_user_id, PL.c.provider, PL.c.provider_user_id)
+                .where(PL.c.provider.in_(("discord", "patreon", "twitch")))
             ).fetchall():
                 by_account.setdefault(str(uid), set()).add(str(provider))
                 pairs.append((str(pid), str(uid)))
@@ -3567,8 +3328,9 @@ def list_members():
         names = _account_names(conn)
         last_warn = {
             str(r[0]): int(r[1] or 0)
-            for r in conn.execute(
-                "SELECT user_id, MAX(timestamp) FROM warnings WHERE action_type IN ('WARN', 'TIMEOUT', 'BAN') GROUP BY user_id"
+            for r in conn.run(
+                select(W.c.user_id, func.max(W.c.timestamp)).where(W.c.action_type.in_(STRIKE_ACTIONS))
+                .group_by(W.c.user_id)
             ).fetchall()
         }
     finally:
@@ -3657,9 +3419,10 @@ def revoke_warning(warning_id: int):
 
     conn = connect_db()
     try:
-        row = conn.execute(
-            "SELECT id, user_id, reason, mod_name, timestamp, action_type, visit_id, web_user_id FROM warnings WHERE id = ?",
-            (warning_id,),
+        row = conn.run(
+            select(W.c.id, W.c.user_id, W.c.reason, W.c.mod_name, W.c.timestamp, W.c.action_type, W.c.visit_id,
+                   W.c.web_user_id)
+            .where(W.c.id == warning_id)
         ).fetchone()
         if not row:
             return jsonify({"error": "Warning not found"}), 404
@@ -3669,22 +3432,16 @@ def revoke_warning(warning_id: int):
         action_type = str(action_type or "WARN").upper()
         if action_type not in REVOCABLE_WARNING_TYPES:
             return jsonify({"error": f"{action_type} entries can't be revoked here. Use Pardon for bans and timeouts."}), 409
-        conn.execute("DELETE FROM warnings WHERE id = ?", (warning_id,))
+        conn.run(delete(W).where(W.c.id == warning_id))
         try:
-            conn.execute(
-                """
-                INSERT INTO dashboard_audit_events
-                (actor_user_id, actor_name, action, target, details, created_at)
-                VALUES (?, ?, 'CONTROL_PANEL_REVOKE_WARNING', ?, ?, ?)
-                """,
-                (
-                    mod_id, mod_name, f"user:{target_user}",
-                    json.dumps({"warning_id": warning_id, "action_type": action_type, "reason": old_reason,
-                                "issued_by": old_mod, "issued_at": old_ts, "visit_id": visit_id,
-                                "revoke_reason": reason}),
-                    now,
-                ),
-            )
+            conn.run(insert(AE).values(
+                actor_user_id=mod_id, actor_name=mod_name, action="CONTROL_PANEL_REVOKE_WARNING",
+                target=f"user:{target_user}",
+                details=json.dumps({"warning_id": warning_id, "action_type": action_type, "reason": old_reason,
+                                    "issued_by": old_mod, "issued_at": old_ts, "visit_id": visit_id,
+                                    "revoke_reason": reason}),
+                created_at=now,
+            ))
         except Exception:
             pass
         conn.commit()
