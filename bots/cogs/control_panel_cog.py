@@ -34,11 +34,13 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from utils.config import Config
-from sqlalchemy import func
+from sqlalchemy import func, insert, select
 
 from utils.database import connect_db
 from utils.db_core import upsert
-from utils.db_models import IslandControlPanel, IslandEchoSetting
+from utils.db_models import (
+    ControlPanelAudit, IslandControlPanel, IslandDropsLog, IslandEchoSetting, IslandVisit,
+)
 from utils.sysbot_api import _INVALID_DODO_CODES, get_island_sysbot_client
 
 try:
@@ -176,10 +178,9 @@ def _get_echo_settings(island_name: str) -> dict[str, bool] | None:
     """Retrieve saved echo broadcast settings from the backend database."""
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT echo_dodo, echo_arrivals, echo_updates FROM island_echo_settings WHERE island_name = ?",
-                (island_name.strip().lower(),),
-            ).fetchone()
+            E = IslandEchoSetting
+            row = conn.run(select(E.echo_dodo, E.echo_arrivals, E.echo_updates)
+                           .where(E.island_name == island_name.strip().lower())).fetchone()
             if row:
                 return {
                     "echo_dodo_enabled": bool(row["echo_dodo"]),
@@ -274,22 +275,22 @@ def _upsert_control_panel(channel_id: int, island_name: str, message_id: int | N
 def _get_control_panel(channel_id: int) -> dict | None:
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT channel_id, island_name, message_id, updated_at FROM island_control_panels WHERE channel_id = ?",
-                (str(channel_id),),
-            ).fetchone()
+            row = conn.run(_panels().where(IslandControlPanel.channel_id == str(channel_id))).fetchone()
             return dict(row) if row else None
     except Exception as exc:
         logger.warning("[ControlPanel] Failed to get panel row for %s: %s", channel_id, exc)
         return None
 
 
+def _panels():
+    P = IslandControlPanel
+    return select(P.channel_id, P.island_name, P.message_id, P.updated_at)
+
+
 def _load_all_control_panels() -> list[dict]:
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                "SELECT channel_id, island_name, message_id, updated_at FROM island_control_panels"
-            ).fetchall()
+            rows = conn.run(_panels()).fetchall()
             return [dict(r) for r in rows]
     except Exception as exc:
         logger.warning("[ControlPanel] Failed to load all panels: %s", exc)
@@ -299,13 +300,10 @@ def _load_all_control_panels() -> list[dict]:
 def _log_audit(island: str, action: str, user: discord.abc.User, ok: bool, message: str) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO control_panel_audit (island_name, action, user_id, user_name, ok, message)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (island, action, str(user.id), str(user), 1 if ok else 0, (message or "")[:500]),
-            )
+            conn.run(insert(ControlPanelAudit).values(
+                island_name=island, action=action, user_id=str(user.id), user_name=str(user),
+                ok=1 if ok else 0, message=(message or "")[:500],
+            ))
             conn.commit()
     except Exception as exc:
         logger.warning("[ControlPanel] Failed to write audit log: %s", exc)
@@ -488,27 +486,18 @@ def _build_island_logs_embed(island: str, limit: int = 20, status: dict | None =
     echo_audit_rows = []
     try:
         with connect_db() as conn:
-            drops_rows = conn.execute(
-                """
-                SELECT id, island_name, items, requested_by_user_id, status, response_message, created_at
-                FROM island_drops_log
-                WHERE LOWER(island_name) = LOWER(?)
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (island.strip(), limit),
+            D = IslandDropsLog
+            drops_rows = conn.run(
+                select(D.id, D.island_name, D.items, D.requested_by_user_id, D.status, D.response_message,
+                       D.created_at)
+                .where(func.lower(D.island_name) == island.strip().lower()).order_by(D.id.desc()).limit(limit)
             ).fetchall()
 
-            echo_audit_rows = conn.execute(
-                """
-                SELECT action, user_name, ok, message, created_at
-                FROM control_panel_audit
-                WHERE LOWER(island_name) = LOWER(?)
-                  AND (action LIKE 'echo%' OR action = 'echo')
-                ORDER BY id DESC
-                LIMIT 5
-                """,
-                (island.strip(),),
+            A = ControlPanelAudit
+            echo_audit_rows = conn.run(
+                select(A.action, A.user_name, A.ok, A.message, A.created_at)
+                .where(func.lower(A.island_name) == island.strip().lower(), A.action.startswith("echo"))
+                .order_by(A.id.desc()).limit(5)
             ).fetchall()
     except Exception as exc:
         logger.error("[ControlPanel] Failed to query logs for %s: %s", island, exc, exc_info=True)
@@ -624,15 +613,11 @@ def _build_island_logs_embed(island: str, limit: int = 20, status: dict | None =
     if not flight_events:
         try:
             with connect_db() as conn:
-                v_rows = conn.execute(
-                    """
-                    SELECT ign, origin_island, timestamp
-                    FROM island_visits
-                    WHERE LOWER(destination) = LOWER(?)
-                    ORDER BY timestamp DESC
-                    LIMIT 5
-                    """,
-                    (island.strip(),),
+                V = IslandVisit
+                v_rows = conn.run(
+                    select(V.ign, V.origin_island, V.timestamp)
+                    .where(func.lower(V.destination) == island.strip().lower())
+                    .order_by(V.timestamp.desc()).limit(5)
                 ).fetchall()
                 for vr in v_rows:
                     vr_dict = dict(vr)

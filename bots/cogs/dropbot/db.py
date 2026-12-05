@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, insert, select
 
 from utils.database import connect_db
 from utils.db_core import upsert
@@ -59,10 +59,8 @@ def _upsert_panel(channel_id: int, island_name: str, message_id: int) -> None:
 def _get_panel_row(channel_id: int) -> dict | None:
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT island_name, message_id FROM island_dropbot_panels WHERE channel_id = ?",
-                (str(channel_id),),
-            ).fetchone()
+            row = conn.run(select(IslandDropbotPanel.island_name, IslandDropbotPanel.message_id)
+                           .where(IslandDropbotPanel.channel_id == str(channel_id))).fetchone()
             return dict(row) if row else None
     except Exception:
         return None
@@ -71,9 +69,8 @@ def _get_panel_row(channel_id: int) -> dict | None:
 def _load_all_panels() -> list[dict]:
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                "SELECT channel_id, island_name, message_id FROM island_dropbot_panels"
-            ).fetchall()
+            rows = conn.run(select(IslandDropbotPanel.channel_id, IslandDropbotPanel.island_name,
+                                   IslandDropbotPanel.message_id)).fetchall()
             return [dict(r) for r in rows]
     except Exception:
         return []
@@ -83,9 +80,8 @@ def _panel_channel_ids(island: str) -> list[int]:
     """Channel ids that host a panel for `island`."""
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                "SELECT channel_id FROM island_dropbot_panels WHERE island_name = ?", (island,)
-            ).fetchall()
+            rows = conn.run(select(IslandDropbotPanel.channel_id)
+                            .where(IslandDropbotPanel.island_name == island)).fetchall()
         return [int(r["channel_id"]) for r in rows]
     except Exception:
         return []
@@ -104,13 +100,10 @@ def _panel_channel_ids_cached(island: str) -> list[int]:
 def _log_drop(island: str, user_id: int, items: str, ok: bool, message: str) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO island_drops_log (island_name, items, requested_by_user_id, status, response_message)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (island, items[:500], str(user_id), "queued" if ok else "failed", message[:500]),
-            )
+            conn.run(insert(IslandDropsLog).values(
+                island_name=island, items=items[:500], requested_by_user_id=str(user_id),
+                status="queued" if ok else "failed", response_message=message[:500],
+            ))
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Failed to write drop audit log: %s", exc)
@@ -167,13 +160,10 @@ def _get_user_last_drop(user_id: int) -> dict[str, Any] | None:
         return hit
     try:
         with connect_db() as conn:
-            cursor = conn.execute(
-                """
-                SELECT island_name, items, response_message, created_at FROM island_drops_log
-                WHERE requested_by_user_id = ?
-                ORDER BY id DESC LIMIT 1
-                """,
-                (str(user_id),),
+            D = IslandDropsLog
+            cursor = conn.run(
+                select(D.island_name, D.items, D.response_message, D.created_at)
+                .where(D.requested_by_user_id == str(user_id)).order_by(D.id.desc()).limit(1)
             )
             row = cursor.fetchone()
             if row:
@@ -197,13 +187,10 @@ def _get_user_last_drop(user_id: int) -> dict[str, Any] | None:
 def _fetch_last_drop_from_db(user_id: int) -> dict[str, Any] | None:
     """Blocking: newest successful drop in the audit log. Only the raw payload is recoverable."""
     with connect_db() as conn:
-        row = conn.execute(
-            """
-            SELECT island_name, items FROM island_drops_log
-            WHERE requested_by_user_id = ? AND status = 'queued'
-            ORDER BY id DESC LIMIT 1
-            """,
-            (str(user_id),),
+        D = IslandDropsLog
+        row = conn.run(
+            select(D.island_name, D.items).where(D.requested_by_user_id == str(user_id), D.status == "queued")
+            .order_by(D.id.desc()).limit(1)
         ).fetchone()
     if not row:
         return None
@@ -246,15 +233,12 @@ async def _load_user_last_drop(user_id: int) -> dict[str, Any] | None:
 def _log_injection(island: str, villager: str, plot: int | None, user_id: int, ok: bool, message: str) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO villager_injections_log
-                (island_name, villager_name, plot_number, requested_by_user_id, status, response_message)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (island, villager, plot if plot is not None else -1, str(user_id),  # SysBot index 0-9; -1 = it picked
-                 "queued" if ok else "failed", message[:500]),
-            )
+            conn.run(insert(VillagerInjectionsLog).values(
+                island_name=island, villager_name=villager,
+                plot_number=plot if plot is not None else -1,  # SysBot index 0-9; -1 = it picked
+                requested_by_user_id=str(user_id), status="queued" if ok else "failed",
+                response_message=message[:500],
+            ))
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Failed to write injection audit log: %s", exc)
@@ -283,25 +267,13 @@ def _save_sanrio_wizard_state(
 def _load_sanrio_wizard_state(user_id: int, island: str | None = None) -> dict[str, Any] | None:
     try:
         with connect_db() as conn:
+            W = SanrioWizardState
+            stmt = (select(W.island_name, W.target_villager, W.placeholder_villager, W.step1_done, W.plot,
+                           W.updated_at)
+                    .where(W.user_id == str(user_id)))
             if island:
-                row = conn.execute(
-                    """
-                    SELECT island_name, target_villager, placeholder_villager, step1_done, plot, updated_at
-                    FROM sanrio_wizard_state
-                    WHERE user_id = ? AND island_name = ?
-                    """,
-                    (str(user_id), island),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT island_name, target_villager, placeholder_villager, step1_done, plot, updated_at
-                    FROM sanrio_wizard_state
-                    WHERE user_id = ?
-                    ORDER BY updated_at DESC LIMIT 1
-                    """,
-                    (str(user_id),),
-                ).fetchone()
+                stmt = stmt.where(W.island_name == island)
+            row = conn.run(stmt.order_by(W.updated_at.desc()).limit(1)).fetchone()
 
             if row:
                 updated_at = row["updated_at"]
@@ -334,16 +306,10 @@ def _load_sanrio_wizard_state(user_id: int, island: str | None = None) -> dict[s
 def _clear_sanrio_wizard_state(user_id: int, island: str | None = None) -> None:
     try:
         with connect_db() as conn:
+            stmt = delete(SanrioWizardState).where(SanrioWizardState.user_id == str(user_id))
             if island:
-                conn.execute(
-                    "DELETE FROM sanrio_wizard_state WHERE user_id = ? AND island_name = ?",
-                    (str(user_id), island),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM sanrio_wizard_state WHERE user_id = ?",
-                    (str(user_id),),
-                )
+                stmt = stmt.where(SanrioWizardState.island_name == island)
+            conn.run(stmt)
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Could not clear sanrio wizard state: %s", exc)
@@ -359,9 +325,8 @@ def _save_cart_rows(user_id: int, island: str, rows: list[dict[str, Any]]) -> No
                     "updated_at": int(time.time()),
                 }, key=["user_id", "island_name"]))
             else:
-                conn.execute(
-                    "DELETE FROM dropbot_carts WHERE user_id = ? AND island_name = ?", (str(user_id), island)
-                )
+                conn.run(delete(DropbotCart).where(DropbotCart.user_id == str(user_id),
+                                                   DropbotCart.island_name == island))
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Could not save cart: %s", exc)
@@ -371,10 +336,8 @@ def _load_cart_rows(user_id: int, island: str) -> list[dict[str, Any]]:
     """Blocking. Returns [] when there is no cart or it is older than CART_TTL_SECONDS."""
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT payload, updated_at FROM dropbot_carts WHERE user_id = ? AND island_name = ?",
-                (str(user_id), island),
-            ).fetchone()
+            row = conn.run(select(DropbotCart.payload, DropbotCart.updated_at)
+                           .where(DropbotCart.user_id == str(user_id), DropbotCart.island_name == island)).fetchone()
         if not row or time.time() - int(row["updated_at"] or 0) > CART_TTL_SECONDS:
             return []
         data = json.loads(row["payload"])

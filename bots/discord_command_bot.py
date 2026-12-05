@@ -27,8 +27,12 @@ from rapidfuzz import fuzz as rf_fuzz
 from utils.config import Config
 from utils.database import connect_db, connect_async_db, ensure_schema
 from utils import settings_store
+from sqlalchemy import delete, func, insert, or_, select, update
+
 from utils.db_core import insert_ignore
-from utils.db_models import CommandClaim
+from utils.db_models import (
+    CommandClaim, CommunityLoadout, Island, IslandStatusPanel, OrderBotQueue, PocketBundle, SharedPocket,
+)
 from utils.helpers import normalize_text, get_best_suggestions, clean_text
 from utils.island_access import configured_subscription_role_ids, is_mod, resolved_island_required_roles
 from utils.nookipedia import NookipediaClient
@@ -154,10 +158,7 @@ def _resolve_island_by_channel(self, channel_id: int) -> str | None:
     any island (e.g. a general chat channel)."""
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT name FROM islands WHERE channel_id = ?",
-                (str(channel_id),),
-            ).fetchone()
+            row = conn.run(select(Island.name).where(Island.channel_id == str(channel_id))).fetchone()
             return row.get("name") if row else None
     except Exception as exc:
         logger.error(f"[DISCORD] Failed to resolve island for channel {channel_id}: {exc}")
@@ -188,6 +189,10 @@ _SEEN_MESSAGE_IDS = set()
 _last_claim_cleanup = 0.0
 
 
+def _expired_claims(now: float):
+    return delete(CommandClaim).where(CommandClaim.claimed_at < now - COMMAND_CLAIM_EXPIRY_SECONDS)
+
+
 def _claim(message_id: int, now: float):
     """Insert this message's claim; rowcount is 0 when another process claimed it first."""
     return insert_ignore(CommandClaim, {"message_id": message_id, "claimed_at": now})
@@ -210,10 +215,7 @@ async def _async_try_claim_command(message_id: int) -> bool:
         now = time.time()
         async with connect_async_db() as conn:
             if now - _last_claim_cleanup > 300:
-                await conn.execute(
-                    "DELETE FROM command_claims WHERE claimed_at < ?",
-                    (now - COMMAND_CLAIM_EXPIRY_SECONDS,),
-                )
+                await conn.run(_expired_claims(now))
                 _last_claim_cleanup = now
             cursor = await conn.run(_claim(message_id, now))
             return cursor.rowcount > 0
@@ -235,10 +237,7 @@ def _try_claim_command(message_id: int) -> bool:
         now = time.time()
         with connect_db() as conn:
             if now - _last_claim_cleanup > 300:
-                conn.execute(
-                    "DELETE FROM command_claims WHERE claimed_at < ?",
-                    (now - COMMAND_CLAIM_EXPIRY_SECONDS,),
-                )
+                conn.run(_expired_claims(now))
                 _last_claim_cleanup = now
             cursor = conn.run(_claim(message_id, now))
             return cursor.rowcount > 0
@@ -289,7 +288,8 @@ def _get_accessible_islands(member: discord.abc.Snowflake) -> list[str]:
     
     try:
         with connect_db() as conn:
-            rows = conn.execute("SELECT name, is_visible, cat, type, required_roles, channel_id FROM islands").fetchall()
+            I = Island
+            rows = conn.run(select(I.name, I.is_visible, I.cat, I.type, I.required_roles, I.channel_id)).fetchall()
             for row in rows:
                 if row.get("is_visible") is False:
                     continue
@@ -335,7 +335,7 @@ def _discord_conv_key(message: discord.Message) -> str:
 def _load_island_status_panel() -> dict[str, int | None] | None:
     try:
         with connect_db() as conn:
-            row = conn.execute("SELECT channel_id, message_id FROM island_status_panels LIMIT 1").fetchone()
+            row = conn.run(select(IslandStatusPanel.channel_id, IslandStatusPanel.message_id).limit(1)).fetchone()
     except Exception as exc:
         logger.warning(f"[DISCORD] Could not read island status panel: {exc}")
         return None
@@ -354,11 +354,11 @@ def _load_island_status_panel() -> dict[str, int | None] | None:
 def _save_island_status_panel(channel_id: int | None, message_id: int | None) -> None:
     try:
         with connect_db() as conn:
-            conn.execute("DELETE FROM island_status_panels")
-            conn.execute(
-                "INSERT INTO island_status_panels (channel_id, message_id, updated_at) VALUES (?, ?, ?)",
-                (str(channel_id or 0), str(message_id) if message_id else None, int(time.time())),
-            )
+            conn.run(delete(IslandStatusPanel))  # one panel
+            conn.run(insert(IslandStatusPanel).values(
+                channel_id=str(channel_id or 0), message_id=str(message_id) if message_id else None,
+                updated_at=int(time.time()),
+            ))
             conn.commit()
     except Exception as exc:
         logger.warning(f"[DISCORD] Could not save island status panel: {exc}")
@@ -2116,10 +2116,8 @@ class DiscordCommandCog(commands.Cog):
                 from utils.database import connect_async_db
                 async with connect_async_db() as db:
                     for roles_json, chan_id, isl_name in updates:
-                        await db.execute(
-                            "UPDATE islands SET required_roles = ?, channel_id = ? WHERE UPPER(name) = ?",
-                            (roles_json, chan_id, isl_name)
-                        )
+                        await db.run(update(Island).where(func.upper(Island.name) == isl_name)
+                                     .values(required_roles=roles_json, channel_id=chan_id))
                     await db.commit()
             except Exception as e:
                 logger.error(f"[DISCORD] Failed to batch save required_roles: {e}")
@@ -5688,16 +5686,16 @@ class DiscordCommandCog(commands.Cog):
             row = None
             try:
                 code = name.strip().upper()
-                row = conn.execute(
-                    "SELECT * FROM community_loadouts WHERE UPPER(short_code) = ? OR UPPER(name) LIKE ? OR id = ?",
-                    (code, f"%{code}%", name.strip())
-                ).fetchone()
+                CL = CommunityLoadout.__table__
+                row = conn.run(select(CL).where(or_(
+                    func.upper(CL.c.short_code) == code, func.upper(CL.c.name).contains(code, autoescape=True),
+                    CL.c.id == name.strip()))).fetchone()
                 if not row:
                     clean_id = code.replace("STAFF-", "").replace("BDL-", "").replace("CHOP-", "").lower()
-                    b_row = conn.execute(
-                        "SELECT * FROM pocket_bundles WHERE UPPER(id) = ? OR UPPER(name) LIKE ? OR LOWER(id) = ? OR id = ?",
-                        (code, f"%{code}%", clean_id, name.strip())
-                    ).fetchone()
+                    PB = PocketBundle.__table__
+                    b_row = conn.run(select(PB).where(or_(
+                        func.upper(PB.c.id) == code, func.upper(PB.c.name).contains(code, autoescape=True),
+                        func.lower(PB.c.id) == clean_id, PB.c.id == name.strip()))).fetchone()
                     if b_row:
                         row = {
                             "name": b_row["name"],
@@ -5767,16 +5765,15 @@ class DiscordCommandCog(commands.Cog):
         conn = connect_db()
         row = None
         try:
-            row = conn.execute(
-                "SELECT * FROM community_loadouts WHERE UPPER(short_code) = ? OR id = ?",
-                (code, code_or_id)
-            ).fetchone()
+            CL = CommunityLoadout.__table__
+            row = conn.run(select(CL).where(or_(func.upper(CL.c.short_code) == code,
+                                                CL.c.id == code_or_id))).fetchone()
             if not row:
                 clean_bundle_id = code.replace("STAFF-", "").replace("BDL-", "").replace("CHOP-", "").lower()
-                b_row = conn.execute(
-                    "SELECT * FROM pocket_bundles WHERE UPPER(id) = ? OR UPPER(name) = ? OR LOWER(id) = ? OR id = ?",
-                    (code, code, clean_bundle_id, code_or_id)
-                ).fetchone()
+                PB = PocketBundle.__table__
+                b_row = conn.run(select(PB).where(or_(
+                    func.upper(PB.c.id) == code, func.upper(PB.c.name) == code,
+                    func.lower(PB.c.id) == clean_bundle_id, PB.c.id == code_or_id))).fetchone()
                 if b_row:
                     row = {
                         "id": b_row["id"],
@@ -5793,7 +5790,8 @@ class DiscordCommandCog(commands.Cog):
                         "is_official": 1
                     }
             if not row:
-                row = conn.execute("SELECT * FROM shared_pockets WHERE id = ?", (code_or_id,)).fetchone()
+                SP = SharedPocket.__table__
+                row = conn.run(select(SP).where(SP.c.id == code_or_id)).fetchone()
                 if row:
                     row = {
                         "id": row["id"],
@@ -5937,11 +5935,11 @@ class DiscordCommandCog(commands.Cog):
         now_ts = int(time.time())
         try:
             with connect_db() as conn:
-                conn.execute("""
-                    INSERT INTO order_bot_queue
-                    (id, user_id, username, command, order_type, status, queue_position, estimated_minutes, island_name, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'order', 'queued', 1, 2, 'Sinta', ?, ?)
-                """, (order_id, str(ctx.author.id), str(ctx.author), cmd_to_send, now_ts, now_ts))
+                conn.run(insert(OrderBotQueue).values(
+                    id=order_id, user_id=str(ctx.author.id), username=str(ctx.author), command=cmd_to_send,
+                    order_type="order", status="queued", queue_position=1, estimated_minutes=2,
+                    island_name="Sinta", created_at=now_ts, updated_at=now_ts,
+                ))
         except Exception as db_err:
             logger.warning(f"[ORDER_TEST] DB queue insert error: {db_err}")
 
@@ -6003,8 +6001,11 @@ class DiscordCommandCog(commands.Cog):
         if not dodo_found:
             try:
                 with connect_db() as conn:
-                    row = conn.execute(
-                        "SELECT dodo_code FROM order_bot_queue WHERE island_name = 'Sinta' AND dodo_code IS NOT NULL AND status IN ('ready', 'active') ORDER BY updated_at DESC LIMIT 1"
+                    Q = OrderBotQueue
+                    row = conn.run(
+                        select(Q.dodo_code)
+                        .where(Q.island_name == "Sinta", Q.dodo_code.is_not(None), Q.status.in_(("ready", "active")))
+                        .order_by(Q.updated_at.desc()).limit(1)
                     ).fetchone()
                     if row and row[0] and _is_valid_dodo_code(row[0]):
                         dodo_found = row[0]

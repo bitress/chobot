@@ -32,8 +32,12 @@ from utils.config import Config
 from utils.dashboard_access import FULL, dashboard_access
 from utils.database import connect_db
 from utils import settings_store
+from sqlalchemy import delete as sa_delete, insert, select, update as sa_update
+
 from utils.db_core import insert_ignore
-from utils.db_models import FeatureAnnouncement
+from utils.db_models import DashboardAuditEvent, FeatureAnnouncement
+
+A = FeatureAnnouncement.__table__
 
 logger = logging.getLogger("Announcements")
 
@@ -278,12 +282,13 @@ def _ensure_seeded(conn) -> None:
     conn.commit()
 
 
+def _get(conn, aid: str):
+    return conn.run(select(A).where(A.c.id == aid)).fetchone()
+
+
 def _select(conn, statuses: tuple[str, ...]) -> list[Any]:
-    ph = ",".join("?" for _ in statuses)
-    return conn.execute(
-        f"SELECT * FROM feature_announcements WHERE status IN ({ph}) ORDER BY added_at DESC, priority DESC",
-        statuses,
-    ).fetchall()
+    return conn.run(select(A).where(A.c.status.in_(statuses))
+                    .order_by(A.c.added_at.desc(), A.c.priority.desc())).fetchall()
 
 
 # -----------------------------------------------------------------------------
@@ -319,11 +324,10 @@ def _actor() -> tuple[str, str]:
 def _audit(conn, action: str, aid: str, details: dict) -> None:
     actor_id, actor_name = _actor()
     try:
-        conn.execute(
-            "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (actor_id, actor_name, action, f"announcement:{aid}", json.dumps(details, default=str), int(time.time())),
-        )
+        conn.run(insert(DashboardAuditEvent).values(
+            actor_user_id=actor_id, actor_name=actor_name, action=action, target=f"announcement:{aid}",
+            details=json.dumps(details, default=str), created_at=int(time.time()),
+        ))
     except Exception as exc:
         logger.warning("[Announcements] Audit row for %s on %s not written: %s", action, aid, exc)
 
@@ -377,18 +381,16 @@ def create():
     conn = connect_db()
     try:
         _ensure_seeded(conn)
-        if conn.execute("SELECT 1 FROM feature_announcements WHERE id = ?", (clean["id"],)).fetchone():
+        if _get(conn, clean["id"]):
             return jsonify({"error": f'An announcement with ID "{clean["id"]}" already exists', "code": "exists", "field": "id"}), 409
-        conn.execute(
-            "INSERT INTO feature_announcements "
-            "(id, status, priority, added_at, content, created_at, updated_at, updated_by, updated_by_name) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (clean["id"], clean["status"], clean["priority"], clean["added_at"],
-             json.dumps(clean["content"], ensure_ascii=False), now, now, actor_id, actor_name),
-        )
+        conn.run(insert(A).values(
+            id=clean["id"], status=clean["status"], priority=clean["priority"], added_at=clean["added_at"],
+            content=json.dumps(clean["content"], ensure_ascii=False), created_at=now, updated_at=now,
+            updated_by=actor_id, updated_by_name=actor_name,
+        ))
         _audit(conn, "ANNOUNCEMENT_CREATE", clean["id"], {"status": clean["status"], "title": clean["content"]["title"]})
         conn.commit()
-        row = conn.execute("SELECT * FROM feature_announcements WHERE id = ?", (clean["id"],)).fetchone()
+        row = _get(conn, clean["id"])
     finally:
         conn.close()
     return jsonify({"success": True, "announcement": _row_out(row, admin=True)}), 201
@@ -407,7 +409,7 @@ def update(aid: str):
     actor_id, actor_name = _actor()
     conn = connect_db()
     try:
-        current = conn.execute("SELECT * FROM feature_announcements WHERE id = ?", (aid,)).fetchone()
+        current = _get(conn, aid)
         if not current:
             return jsonify({"error": "Announcement not found", "code": "not_found"}), 404
         current = dict(current)
@@ -415,18 +417,18 @@ def update(aid: str):
             who = current.get("updated_by_name") or "someone"
             return jsonify({"error": f"{who} changed this announcement after you opened it. Reload to see their version.",
                             "code": "conflict"}), 409
-        conn.execute(
-            "UPDATE feature_announcements SET status = ?, priority = ?, added_at = ?, content = ?, "
-            "updated_at = ?, updated_by = ?, updated_by_name = ? WHERE id = ?",
-            (clean["status"], clean["priority"], clean["added_at"], json.dumps(clean["content"], ensure_ascii=False),
-             max(int(time.time()), int(current["updated_at"] or 0) + 1), actor_id, actor_name, aid),
-        )
+        conn.run(sa_update(A).where(A.c.id == aid).values(
+            status=clean["status"], priority=clean["priority"], added_at=clean["added_at"],
+            content=json.dumps(clean["content"], ensure_ascii=False),
+            updated_at=max(int(time.time()), int(current["updated_at"] or 0) + 1),
+            updated_by=actor_id, updated_by_name=actor_name,
+        ))
         details = {"title": clean["content"]["title"]}
         if clean["status"] != current["status"]:
             details["status"] = [current["status"], clean["status"]]
         _audit(conn, "ANNOUNCEMENT_UPDATE", aid, details)
         conn.commit()
-        row = conn.execute("SELECT * FROM feature_announcements WHERE id = ?", (aid,)).fetchone()
+        row = _get(conn, aid)
     finally:
         conn.close()
     return jsonify({"success": True, "announcement": _row_out(row, admin=True)})
@@ -437,7 +439,7 @@ def update(aid: str):
 def delete(aid: str):
     conn = connect_db()
     try:
-        row = conn.execute("SELECT status, content FROM feature_announcements WHERE id = ?", (aid,)).fetchone()
+        row = conn.run(select(A.c.status, A.c.content).where(A.c.id == aid)).fetchone()
         if not row:
             return jsonify({"error": "Announcement not found", "code": "not_found"}), 404
         row = dict(row)
@@ -445,7 +447,7 @@ def delete(aid: str):
             title = json.loads(row["content"]).get("title")
         except (TypeError, ValueError):
             title = None
-        conn.execute("DELETE FROM feature_announcements WHERE id = ?", (aid,))
+        conn.run(sa_delete(A).where(A.c.id == aid))
         _audit(conn, "ANNOUNCEMENT_DELETE", aid, {"status": row["status"], "title": title})
         conn.commit()
     finally:

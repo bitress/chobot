@@ -32,8 +32,10 @@ from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 
+from sqlalchemy import func, select
+
 from utils.db_core import insert_ignore
-from utils.db_models import UserAchievement, UserCheckin
+from utils.db_models import OrderBotQueue, UserAchievement, UserCaughtCritter, UserCheckin, UserItem
 
 logger = logging.getLogger("PassportStamps")
 
@@ -250,7 +252,7 @@ def load_streak(conn, user_id: str) -> tuple[Streak, str | None]:
     """(streak, equipped frame id) for a member; defaults when they have never stamped."""
     from utils import user_settings
 
-    rows = conn.execute("SELECT day, is_grace FROM user_checkins WHERE user_id = ?", (user_id,)).fetchall()
+    rows = conn.run(select(UserCheckin.day, UserCheckin.is_grace).where(UserCheckin.user_id == user_id)).fetchall()
     return replay_streak((r[0], r[1]) for r in rows), user_settings.passport_frame(conn, user_id)
 
 
@@ -276,9 +278,9 @@ def check_in(conn, user_id: str, day: date) -> CheckinResult:
 def recent_days(conn, user_id: str, today: date, days: int = RECENT_DAYS) -> list[dict[str, Any]]:
     """The last `days` days, oldest first: {"day", "stamped", "grace"} for the calendar strip."""
     start = today - timedelta(days=days - 1)
-    rows = conn.execute(
-        "SELECT day, is_grace FROM user_checkins WHERE user_id = ? AND day >= ? AND day <= ?",
-        (user_id, start.isoformat(), today.isoformat()),
+    rows = conn.run(
+        select(UserCheckin.day, UserCheckin.is_grace)
+        .where(UserCheckin.user_id == user_id, UserCheckin.day.between(start.isoformat(), today.isoformat()))
     ).fetchall()
     marks = {}
     for r in rows:
@@ -292,9 +294,9 @@ def recent_days(conn, user_id: str, today: date, days: int = RECENT_DAYS) -> lis
     return out
 
 
-def _count(conn, sql: str, params: tuple) -> int:
+def _count(conn, table, *where) -> int:
     try:
-        row = conn.execute(sql, params).fetchone()
+        row = conn.run(select(func.count()).select_from(table).where(*where)).fetchone()
         return int(row[0] or 0) if row else 0
     except Exception as exc:
         logger.warning("[PassportStamps] count failed: %s", exc)
@@ -308,28 +310,22 @@ def _order_ids(user_id: str, order_user_ids: list[str]) -> list[str]:
 def gather_metrics(conn, user_id: str, order_user_ids: list[str], streak: Streak) -> dict[str, int]:
     """The numbers each stamp counts, straight from the database."""
     order_ids = _order_ids(user_id, order_user_ids)
-    id_marks = ",".join("?" for _ in order_ids)
-    status_marks = ",".join("?" for _ in DELIVERED_ORDER_STATUSES)
     from utils import user_items
     try:
         user_items.ensure(conn)  # the old collection table is moved in before it is counted
     except Exception as exc:
         logger.warning("[PassportStamps] user_items unavailable: %s", exc)
     metrics = {
-        "orders": _count(
-            conn,
-            f"SELECT COUNT(*) FROM order_bot_queue WHERE user_id IN ({id_marks}) AND status IN ({status_marks})",
-            tuple(order_ids) + DELIVERED_ORDER_STATUSES,
-        ),
-        "collection": _count(conn, "SELECT COUNT(*) FROM user_items WHERE user_id = ? AND list_name = 'collection'",
-                             (user_id,)),
+        "orders": _count(conn, OrderBotQueue, OrderBotQueue.user_id.in_(order_ids),
+                         OrderBotQueue.status.in_(DELIVERED_ORDER_STATUSES)),
+        "collection": _count(conn, UserItem, UserItem.user_id == user_id, UserItem.list_name == "collection"),
         "streak": streak.longest,
     }
 
     # A museum wing counts critters caught in either hemisphere.
     caught: set[str] = set()
     try:
-        rows = conn.execute("SELECT critter_name FROM user_caught_critters WHERE user_id = ?", (user_id,)).fetchall()
+        rows = conn.run(select(UserCaughtCritter.critter_name).where(UserCaughtCritter.user_id == user_id)).fetchall()
         caught = {str(r["critter_name"] or "").strip().lower() for r in rows}
     except Exception as exc:
         logger.warning("[PassportStamps] critter read failed: %s", exc)
@@ -339,9 +335,8 @@ def gather_metrics(conn, user_id: str, order_user_ids: list[str], streak: Streak
 
 
 def earned_stamps(conn, user_id: str) -> dict[str, int]:
-    rows = conn.execute(
-        "SELECT achievement_id, earned_at FROM user_achievements WHERE user_id = ?", (user_id,)
-    ).fetchall()
+    rows = conn.run(select(UserAchievement.achievement_id, UserAchievement.earned_at)
+                    .where(UserAchievement.user_id == user_id)).fetchall()
     return {str(r["achievement_id"]): int(r["earned_at"] or 0) for r in rows}
 
 
@@ -377,27 +372,23 @@ def milestone_time(conn, stamp: Stamp, user_id: str, order_user_ids: list[str]) 
     nth = int(stamp.goal) - 1
     try:
         if stamp.metric == "orders":
-            ids = _order_ids(user_id, order_user_ids)
-            id_marks = ",".join("?" for _ in ids)
-            status_marks = ",".join("?" for _ in DELIVERED_ORDER_STATUSES)
-            row = conn.execute(
-                f"SELECT created_at FROM order_bot_queue WHERE user_id IN ({id_marks}) AND status IN ({status_marks}) "
-                f"ORDER BY created_at ASC LIMIT 1 OFFSET {nth}",
-                tuple(ids) + DELIVERED_ORDER_STATUSES,
+            Q = OrderBotQueue
+            row = conn.run(
+                select(Q.created_at)
+                .where(Q.user_id.in_(_order_ids(user_id, order_user_ids)), Q.status.in_(DELIVERED_ORDER_STATUSES))
+                .order_by(Q.created_at.asc()).limit(1).offset(nth)
             ).fetchone()
             return _epoch(row[0]) if row else None
         if stamp.metric == "collection":
-            row = conn.execute(
-                f"SELECT created_at FROM user_items WHERE user_id = ? AND list_name = 'collection' "
-                f"ORDER BY created_at ASC, id ASC LIMIT 1 OFFSET {nth}",
-                (user_id,),
+            row = conn.run(
+                select(UserItem.created_at).where(UserItem.user_id == user_id, UserItem.list_name == "collection")
+                .order_by(UserItem.created_at.asc(), UserItem.id.asc()).limit(1).offset(nth)
             ).fetchone()
             return _epoch(row[0]) if row else None
         wing = critter_categories().get(stamp.metric)
         if wing:
-            rows = conn.execute(
-                "SELECT critter_name, caught_at FROM user_caught_critters WHERE user_id = ?", (user_id,)
-            ).fetchall()
+            rows = conn.run(select(UserCaughtCritter.critter_name, UserCaughtCritter.caught_at)
+                            .where(UserCaughtCritter.user_id == user_id)).fetchall()
             first_caught: dict[str, int] = {}
             for r in rows:
                 name = str(r["critter_name"] or "").strip().lower()

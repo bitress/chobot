@@ -25,6 +25,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import discord
+from sqlalchemy import and_, delete, distinct, func, select
+
+from utils.db_models import DodoRevealMessage as R, DodoRevealPanel
 from discord.ext import commands
 
 from utils.config import Config
@@ -117,44 +120,30 @@ def fetch_reveals(island: str, since: int, page: int, page_size: int = PAGE_SIZE
     from utils.database import connect_db
 
     keys = island_clean_keys(island)
-    ph = ",".join("?" for _ in keys)
-    where = f"island_clean IN ({ph}) AND created_at >= ?"
-    params = [*keys, int(since)]
+    where = and_(R.island_clean.in_(list(keys)), R.created_at >= int(since))
 
     with connect_db() as conn:
-        try:
-            src_col = "source"
-            conn.execute(f"SELECT source FROM dodo_reveal_messages WHERE {where} LIMIT 1", params).fetchall()
-        except Exception:
-            src_col = "NULL"  # column not migrated yet: everything shows as unknown source
-
-        stats = conn.execute(
-            f"SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS u FROM dodo_reveal_messages WHERE {where}",
-            params,
+        stats = conn.run(
+            select(func.count().label("n"), func.count(distinct(R.user_id)).label("u")).where(where)
         ).fetchone()
         result = RevealPage(total=int(stats["n"] or 0), unique_members=int(stats["u"] or 0))
         if not result.total:
             return result
 
-        rows = conn.execute(
-            f"SELECT user_id, username, nickname, message_url, created_at, {src_col} AS source "
-            f"FROM dodo_reveal_messages WHERE {where} "
-            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-            [*params, int(page_size), int(max(page, 0) * page_size)],
+        rows = conn.run(
+            select(R.user_id, R.username, R.nickname, R.message_url, R.created_at, R.source).where(where)
+            .order_by(R.created_at.desc(), R.id.desc())
+            .limit(int(page_size)).offset(int(max(page, 0) * page_size))
         ).fetchall()
         result.rows = [_row(r) for r in rows]
 
-        for r in conn.execute(
-            f"SELECT {src_col} AS source, COUNT(*) AS n FROM dodo_reveal_messages WHERE {where} GROUP BY {src_col}",
-            params,
-        ).fetchall():
+        for r in conn.run(select(R.source, func.count().label("n")).where(where).group_by(R.source)).fetchall():
             result.by_source[str(r["source"] or "")] = int(r["n"] or 0)
 
-        for r in conn.execute(
-            "SELECT user_id, MAX(username) AS username, MAX(nickname) AS nickname, COUNT(*) AS n "
-            f"FROM dodo_reveal_messages WHERE {where} GROUP BY user_id HAVING COUNT(*) > 1 "
-            "ORDER BY n DESC LIMIT 3",
-            params,
+        n = func.count().label("n")
+        for r in conn.run(
+            select(R.user_id, func.max(R.username).label("username"), func.max(R.nickname).label("nickname"), n)
+            .where(where).group_by(R.user_id).having(func.count() > 1).order_by(n.desc()).limit(3)
         ).fetchall():
             result.repeaters.append((
                 RevealRow(str(r["user_id"] or ""), str(r["username"] or ""), str(r["nickname"] or ""), "", 0, None),
@@ -268,10 +257,9 @@ def fetch_island_counts(since: int) -> dict[str, IslandActivity]:
     from utils.database import connect_db
 
     with connect_db() as conn:
-        rows = conn.execute(
-            "SELECT island_clean, COUNT(*) AS n, MAX(created_at) AS last FROM dodo_reveal_messages "
-            "WHERE created_at >= ? GROUP BY island_clean",
-            [int(since)],
+        rows = conn.run(
+            select(R.island_clean, func.count().label("n"), func.max(R.created_at).label("last"))
+            .where(R.created_at >= int(since)).group_by(R.island_clean)
         ).fetchall()
     by_key = {str(r["island_clean"] or ""): (int(r["n"] or 0), int(r["last"] or 0)) for r in rows}
     result: dict[str, IslandActivity] = {}
@@ -644,7 +632,7 @@ def load_panels() -> dict[int, int]:
     from utils.database import connect_db
 
     with connect_db() as conn:
-        rows = conn.execute("SELECT channel_id, message_id FROM dodo_reveal_panels").fetchall()
+        rows = conn.run(select(DodoRevealPanel.channel_id, DodoRevealPanel.message_id)).fetchall()
     panels: dict[int, int] = {}
     for r in rows:
         try:
@@ -657,8 +645,6 @@ def load_panels() -> dict[int, int]:
 def save_panel(channel_id: int, message_id: int) -> None:
     from utils.database import connect_db
     from utils.db_core import upsert
-    from utils.db_models import DodoRevealPanel
-
     with connect_db() as conn:
         conn.run(upsert(DodoRevealPanel, {"channel_id": str(channel_id), "message_id": str(message_id),
                                           "updated_at": int(time.time())}, key=["channel_id"]))
@@ -669,7 +655,7 @@ def forget_panel(channel_id: int) -> None:
     from utils.database import connect_db
 
     with connect_db() as conn:
-        conn.execute("DELETE FROM dodo_reveal_panels WHERE channel_id = ?", (str(channel_id),))
+        conn.run(delete(DodoRevealPanel).where(DodoRevealPanel.channel_id == str(channel_id)))
         conn.commit()
 
 
