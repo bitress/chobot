@@ -101,7 +101,7 @@ def _normalize(raw: dict | None) -> dict[str, Any]:
                 cfg[key] = raw[key]
         cfg["messages"] = {**_default_config()["messages"], **(raw.get("messages") or {})}
     if cfg["action"] not in ACTIONS:
-        cfg["action"] = "softban"
+        cfg["action"] = "ban"
     cfg["channels"] = [int(c) for c in cfg["channels"]][:MAX_CHANNELS]
     cfg["exempt_roles"] = [int(r) for r in cfg["exempt_roles"]]
     cfg["options"] = [o for o in cfg["options"] if o in OPTIONS]
