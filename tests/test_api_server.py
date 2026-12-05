@@ -33,3 +33,22 @@ def test_api_errors_are_json_and_pages_are_not():
     assert r.status_code == 405 and r.get_json()["code"] == 405 and "GET" in r.headers["Allow"]
     assert c.get("/dashboard/api/nope").get_json()["code"] == 404
     assert c.get("/not-an-api-page").content_type.startswith("text/html")
+
+
+def test_without_waitress_the_api_still_starts(monkeypatch):
+    import builtins
+    from api import flask_api
+
+    real_import = builtins.__import__
+
+    def no_waitress(name, *a, **k):
+        if name == "waitress" or name.startswith("waitress."):
+            raise ImportError("No module named 'waitress'")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_waitress)
+    server = flask_api._serve("127.0.0.1", 0)
+    try:
+        assert type(server).__name__ == "ThreadedWSGIServer" and callable(server.run)
+    finally:
+        server.server_close()

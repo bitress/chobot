@@ -8745,7 +8745,18 @@ def _serve(host: str, port: int):
     else. On Windows, Waitress waits with select(), which handles at most 512 sockets: the
     connection limit stays under it.
     """
-    from waitress import create_server
+    try:
+        from waitress import create_server
+    except ImportError:
+        # requirements.txt not installed yet (a failed pip install during an update): keep the
+        # API up on Werkzeug's server rather than not at all
+        from werkzeug.serving import ThreadedWSGIServer
+        logger.error("[FLASK] waitress is not installed (pip install -r requirements.txt): "
+                     "serving with Werkzeug's development server for now")
+        server = ThreadedWSGIServer("127.0.0.1" if host == "localhost" else host, port, app)
+        server.run = server.serve_forever
+        server.adj = type("Adj", (), {"threads": "werkzeug"})()
+        return server
 
     from utils.presence_hub import MAX_SUBSCRIBERS
 
