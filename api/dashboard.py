@@ -337,16 +337,17 @@ def init_dashboard_db():
         """)
         _upgrade_login_events(conn)
 
-        # Legacy table kept for backward compatibility
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS island_metadata (
-                name       TEXT PRIMARY KEY,
-                category   TEXT NOT NULL DEFAULT 'public',
-                theme      TEXT NOT NULL DEFAULT 'teal',
-                notes      TEXT NOT NULL DEFAULT '',
-                updated_at TEXT
-            )
-        """)
+        # island_metadata held category/theme already stored on islands (cat/theme) and nothing
+        # reads or writes it. Dropped when empty; renamed aside if an old deploy left rows in it.
+        try:
+            rows = conn.execute("SELECT COUNT(*) FROM island_metadata").fetchone()[0]
+            if rows:
+                conn.execute("ALTER TABLE island_metadata RENAME TO island_metadata_legacy")
+            else:
+                conn.execute("DROP TABLE island_metadata")
+            conn.commit()
+        except Exception:
+            pass  # Already retired
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dashboard_audit_events (

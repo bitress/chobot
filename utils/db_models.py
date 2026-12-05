@@ -55,16 +55,6 @@ class Island(Base):
     is_visible: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
 
 
-class IslandMetadata(Base):
-    __tablename__ = "island_metadata"
-
-    name: Mapped[str] = mapped_column(String(255), primary_key=True)
-    category: Mapped[str] = mapped_column(String(64), nullable=False, default="public")
-    theme: Mapped[str] = mapped_column(String(64), nullable=False, default="teal")
-    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    updated_at: Mapped[str | None] = mapped_column(String(64))
-
-
 class IslandVisit(Base):
     __tablename__ = "island_visits"
 

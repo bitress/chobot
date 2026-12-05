@@ -76,3 +76,14 @@ def test_init_drops_the_copied_table_and_columns(client):
     assert "island_bot_status" not in tables
     assert not columns & {"status", "visitors", "dodo_code"}
     assert {"id", "name", "map_url"} <= columns
+
+
+def test_unused_island_metadata_is_retired(client):
+    with connect_db() as conn:
+        conn.execute("CREATE TABLE island_metadata (name TEXT PRIMARY KEY, notes TEXT)")
+        conn.execute("INSERT INTO island_metadata VALUES ('KILIG', 'keep me')")
+        conn.commit()
+    client.dash.init_dashboard_db()
+    with connect_db() as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "island_metadata" not in tables and "island_metadata_legacy" in tables
