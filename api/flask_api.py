@@ -7402,8 +7402,9 @@ def _ensure_presence_table(conn):
 
     One row per open tab, kept 90 seconds after its last heartbeat. The name, avatar, role and
     tier columns are a snapshot of that tab's live session (refreshed from Discord), not copies
-    of stored account data. Visitors' IP addresses are not stored. Whether the member has a public passport and its native fruit are
-    read from user_public_passports when the roster is built, and is_subscriber is sub_tier > 0.
+    of stored account data. Visitors' IP addresses are not stored. Whether the member has a public passport, and that passport's native
+    fruit, are read from user_public_passports when the roster is built. native_fruit here is only
+    what a guest's browser sends (members' and hidden members' browsers send their own passport's), and is_subscriber is sub_tier > 0.
     """
     conn.execute("""
         CREATE TABLE IF NOT EXISTS user_online_presence (
@@ -8010,8 +8011,9 @@ def api_presence_heartbeat():
 
             ign = str(data.get("ign") or "").strip()
             island_name = str(data.get("islandName") or "").strip()
-            # What the browser sent; a passport's native fruit wins when the roster is built
-            native_fruit = str(data.get("nativeFruit") or "Peach").strip()
+            # Not what the browser sends: that is the member's own passport fruit even when the passport
+            # is private. The roster shows the fruit of a public passport only.
+            native_fruit = ""
 
             # No IGN sent: use the default saved character (the one the Discord nickname uses)
             if not ign or not island_name:
@@ -8047,7 +8049,8 @@ def api_presence_heartbeat():
             is_booster = 0
             ign = str(data.get("ign") or "").strip()
             island_name = str(data.get("islandName") or "").strip()
-            native_fruit = str(data.get("nativeFruit") or "Peach").strip()
+            # A hidden member's browser sends their own passport fruit: keep it out of the anonymous row
+            native_fruit = "" if hidden else str(data.get("nativeFruit") or "Peach").strip()
 
         # Determine status & activity
         status, activity = _presence_for_path(current_path, current_island, client_activity)
@@ -8091,7 +8094,7 @@ def api_presence_heartbeat():
                 current_island = excluded.current_island,
                 ign = COALESCE(NULLIF(excluded.ign, ''), user_online_presence.ign),
                 island_name = COALESCE(NULLIF(excluded.island_name, ''), user_online_presence.island_name),
-                native_fruit = COALESCE(NULLIF(excluded.native_fruit, ''), user_online_presence.native_fruit),
+                native_fruit = excluded.native_fruit,
                 is_guest = excluded.is_guest,
                 viewing_item = excluded.viewing_item,
                 ordering_items = excluded.ordering_items,
@@ -8455,7 +8458,7 @@ def api_presence_online():
         # Public passport handles by account. The roster's username is the Discord name, which is not the
         # passport link (handles are chosen freely), so the Passport button needs the handle itself.
         passport_handles: dict[str, str] = {}
-        # A passport's native fruit, whether or not the passport is public (it always set the roster's fruit)
+        # A public passport's native fruit (a private passport's stays private)
         passport_fruits: dict[str, str] = {}
         member_ids = sorted({str(r.get("user_id")) for r in people if r.get("user_id") and not r.get("is_guest")})
         if signed_in and member_ids:
@@ -8469,8 +8472,8 @@ def api_presence_online():
                     ).fetchall():
                         if int(row["is_public"] or 0):
                             passport_handles[str(row["user_id"])] = str(row["username"])
-                        if row["native_fruit"]:
-                            passport_fruits[str(row["user_id"])] = str(row["native_fruit"])
+                            if row["native_fruit"]:
+                                passport_fruits[str(row["user_id"])] = str(row["native_fruit"])
             except Exception as handle_err:
                 logger.debug("[Presence] Passport lookup failed: %s", handle_err)
 

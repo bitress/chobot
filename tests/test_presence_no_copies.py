@@ -61,15 +61,16 @@ def _passport(uid, handle, public, fruit):
 
 def test_roster_reads_passport_facts_live(api):
     _passport(ALICE["user_id"], "alicepass", 1, "Cherry")
-    _passport(BOB["user_id"], "bobpass", 0, "Pear")   # private: its fruit still shows, as before
+    _passport(BOB["user_id"], "bobpass", 0, "Pear")   # private: its fruit stays private
     api.beat(ALICE, fruit="Apple")
     api.beat(BOB, fruit="Apple")
 
     people = api.roster(ALICE)
     assert (people["alice"]["nativeFruit"], people["alice"]["hasPublicPassport"], people["alice"]["passportHandle"]) == (
         "Cherry", True, "alicepass")
+    # Bob's browser sends his own (private) fruit; neither it nor the passport's is shown
     assert (people["bob"]["nativeFruit"], people["bob"]["hasPublicPassport"], people["bob"]["passportHandle"]) == (
-        "Pear", False, "")
+        "Peach", False, "")
     assert (people["bob"]["subTier"], people["bob"]["isSubscriber"]) == (2, True)
 
     # A passport change shows at once, without waiting for that member's next heartbeat
@@ -88,16 +89,28 @@ def test_subscribers_still_sort_ahead_of_members(api):
     assert order.index("bob") < order.index("alice")
 
 
-def test_hidden_member_keeps_the_browser_fruit(api):
+def test_hidden_member_shows_no_fruit_of_their_own(api):
     _passport(ALICE["user_id"], "alicepass", 1, "Cherry")
     from utils import user_settings
     conn = connect_db()
     user_settings.set_hide_presence(conn, ALICE["user_id"], True)
     conn.commit()
     conn.close()
-    api.beat(ALICE, fruit="Apple")
+    api.beat(ALICE, fruit="Cherry")   # her browser sends her own passport's fruit
     hidden = [r for r in api.roster(BOB).values() if r["isGuest"]]
-    assert [r["nativeFruit"] for r in hidden] == ["Apple"]   # anonymous: nothing read from her passport
+    assert [r["nativeFruit"] for r in hidden] == ["Peach"]   # anonymous: nothing from her passport
+
+
+def test_guests_keep_the_fruit_their_browser_sends(api):
+    signed_in = api.mod._current_auth_user
+    api.mod._current_auth_user = lambda **_: None
+    r = api.mod.app.test_client().post("/api/presence/heartbeat",
+                                       json={"sessionId": "guest-tab-1", "path": "/", "nativeFruit": "Coconut"})
+    api.mod._current_auth_user = signed_in
+    assert r.status_code == 200, r.get_json()
+    api.mod._invalidate_presence_cache()
+    guests = [r for r in api.roster(BOB).values() if r["isGuest"]]
+    assert [g["nativeFruit"] for g in guests] == ["Coconut"]
 
 
 def test_no_ip_address_is_stored(api):
