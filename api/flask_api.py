@@ -7402,7 +7402,7 @@ def _ensure_presence_table(conn):
 
     One row per open tab, kept 90 seconds after its last heartbeat. The name, avatar, role and
     tier columns are a snapshot of that tab's live session (refreshed from Discord), not copies
-    of stored account data. Whether the member has a public passport and its native fruit are
+    of stored account data. Visitors' IP addresses are not stored. Whether the member has a public passport and its native fruit are
     read from user_public_passports when the roster is built, and is_subscriber is sub_tier > 0.
     """
     conn.execute("""
@@ -7421,7 +7421,6 @@ def _ensure_presence_table(conn):
             island_name         VARCHAR(64),
             native_fruit        VARCHAR(32),
             is_guest            INTEGER DEFAULT 0,
-            ip_address          VARCHAR(64),
             viewing_item        VARCHAR(160),
             ordering_items      TEXT,
             last_heartbeat      INTEGER NOT NULL,
@@ -7432,7 +7431,6 @@ def _ensure_presence_table(conn):
     if not _PRESENCE_COLUMNS_READY:
         # The table may predate these columns (or be created by the dashboard without them).
         for column, ddl in (
-            ("ip_address", "VARCHAR(64)"),
             ("viewing_item", "VARCHAR(160)"),
             ("ordering_items", "TEXT"),
             ("sub_tier", "INTEGER DEFAULT 0"),
@@ -8033,10 +8031,9 @@ def api_presence_heartbeat():
                 except Exception as char_err:
                     logger.debug("[Presence] Saved character lookup failed: %s", char_err)
         else:
-            ip = _visitor_ip() or "127.0.0.1"
-            ip_hash = hashlib.sha256(ip.encode()).hexdigest()[:12]
             if not session_id:
-                session_id = f"guest_{ip_hash}_{now}"
+                # Random, not derived from the visitor's IP (which would put the IP in the stored id)
+                session_id = f"guest_{_secrets.token_hex(6)}_{now}"
             user_id = None
             # A hidden member's session id is usr_<account id>: label them from the opaque id instead
             label_source = _public_presence_id(session_id) if hidden else session_id
@@ -8078,10 +8075,10 @@ def api_presence_heartbeat():
             INSERT INTO user_online_presence (
                 session_id, user_id, username, display_name, avatar_url, role, status,
                 current_activity, `current_path`, current_island, ign, island_name,
-                native_fruit, is_guest, ip_address,
+                native_fruit, is_guest,
                 viewing_item, ordering_items, sub_tier, is_booster, tier_role_id, staff_role_id,
                 last_heartbeat, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 user_id = excluded.user_id,
                 username = excluded.username,
@@ -8096,7 +8093,6 @@ def api_presence_heartbeat():
                 island_name = COALESCE(NULLIF(excluded.island_name, ''), user_online_presence.island_name),
                 native_fruit = COALESCE(NULLIF(excluded.native_fruit, ''), user_online_presence.native_fruit),
                 is_guest = excluded.is_guest,
-                ip_address = excluded.ip_address,
                 viewing_item = excluded.viewing_item,
                 ordering_items = excluded.ordering_items,
                 sub_tier = excluded.sub_tier,
@@ -8114,7 +8110,6 @@ def api_presence_heartbeat():
             session_id, user_id, username, display_name, avatar_url, role, status,
             activity, current_path, current_island, ign, island_name,
             native_fruit, is_guest,
-            _visitor_ip()[:64],
             viewing_item, ordering_json, sub_tier, is_booster,
             tier_role_id or None, staff_role_id or None,
             now, now

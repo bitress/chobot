@@ -610,7 +610,6 @@ def init_dashboard_db():
                 island_name         VARCHAR(64),
                 native_fruit        VARCHAR(32),
                 is_guest            INTEGER DEFAULT 0,
-                ip_address          VARCHAR(64),
                 last_heartbeat      INTEGER NOT NULL,
                 created_at          INTEGER NOT NULL
             )

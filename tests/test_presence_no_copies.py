@@ -98,3 +98,24 @@ def test_hidden_member_keeps_the_browser_fruit(api):
     api.beat(ALICE, fruit="Apple")
     hidden = [r for r in api.roster(BOB).values() if r["isGuest"]]
     assert [r["nativeFruit"] for r in hidden] == ["Apple"]   # anonymous: nothing read from her passport
+
+
+def test_no_ip_address_is_stored(api):
+    import hashlib
+
+    api.beat(ALICE)
+    api.mod._current_auth_user = lambda **_: None
+    r = api.mod.app.test_client().post("/api/presence/heartbeat", json={"path": "/"},
+                                       environ_base={"REMOTE_ADDR": "203.0.113.7"})
+    assert r.status_code == 200, r.get_json()
+
+    conn = connect_db()
+    try:
+        cols = [c[1] for c in conn.execute("PRAGMA table_info(user_online_presence)").fetchall()]
+        rows = [dict(x) for x in conn.execute("SELECT * FROM user_online_presence").fetchall()]
+    finally:
+        conn.close()
+    assert "ip_address" not in cols and "ip_hash" not in cols
+    ip_digest = hashlib.sha256(b"203.0.113.7").hexdigest()
+    assert len(rows) == 2
+    assert not any(ip_digest[:12] in str(v) or "203.0.113.7" in str(v) for row in rows for v in row.values())
