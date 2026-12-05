@@ -9196,26 +9196,30 @@ def run_flask_app(host='0.0.0.0', port=8100):
 # USER COLLECTION, WISHLIST, POCKETS, CRITTERS, AND NOTIFICATIONS ENDPOINTS
 # ============================================================================
 
+def _item_list_user_id():
+    """(user id, error response) for the collection and wishlist endpoints."""
+    auth_user = _current_auth_user()
+    if not auth_user:
+        return "", (jsonify({"ok": False, "success": False, "error": "Authentication required"}), 401)
+    user_id = str(auth_user.get("user_id") or auth_user.get("discord_id") or "").strip()
+    if not user_id:
+        return "", (jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401)
+    return user_id, None
+
+
 @app.route("/api/user/collection", methods=["GET", "POST", "DELETE"])
 @app.route("/api/profile/collection", methods=["GET", "POST", "DELETE"])
 def api_user_collection():
     """Get, update, or clear authenticated user item collection."""
-    auth_user = _current_auth_user()
-    if not auth_user:
-        return jsonify({"ok": False, "success": False, "error": "Authentication required"}), 401
-
-    user_id = str(auth_user.get("user_id") or auth_user.get("discord_id") or "").strip()
-    if not user_id:
-        return jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401
+    from utils import user_items
+    user_id, error = _item_list_user_id()
+    if error:
+        return error
 
     conn = get_db()
     try:
         if request.method == "GET":
-            rows = conn.execute(
-                "SELECT item_id FROM user_collection_items WHERE user_id = ? ORDER BY id ASC",
-                (user_id,)
-            ).fetchall()
-            collection = [r["item_id"] for r in rows if r["item_id"]]
+            collection = user_items.items(conn, user_id, user_items.COLLECTION)
             return jsonify({
                 "ok": True,
                 "success": True,
@@ -9224,7 +9228,7 @@ def api_user_collection():
             })
 
         if request.method == "DELETE":
-            conn.execute("DELETE FROM user_collection_items WHERE user_id = ?", (user_id,))
+            user_items.clear(conn, user_id, user_items.COLLECTION)
             conn.commit()
             return jsonify({"ok": True, "success": True, "collection": [], "count": 0})
 
@@ -9236,14 +9240,7 @@ def api_user_collection():
         if "collection" in data or isinstance(data, list):
             items = data.get("collection") if isinstance(data, dict) else data
             if isinstance(items, list):
-                conn.execute("DELETE FROM user_collection_items WHERE user_id = ?", (user_id,))
-                for itm in items:
-                    clean_id = str(itm).strip()[:128]
-                    if clean_id:
-                        conn.execute("""
-                            INSERT OR IGNORE INTO user_collection_items (user_id, item_id, created_at)
-                            VALUES (?, ?, ?)
-                        """, (user_id, clean_id, now_iso))
+                user_items.replace(conn, user_id, user_items.COLLECTION, items, now_iso)
                 conn.commit()
                 return jsonify({"ok": True, "success": True, "count": len(items)})
 
@@ -9258,15 +9255,9 @@ def api_user_collection():
         is_collected = bool(is_collected)
 
         if is_collected:
-            conn.execute("""
-                INSERT OR IGNORE INTO user_collection_items (user_id, item_id, created_at)
-                VALUES (?, ?, ?)
-            """, (user_id, item_id, now_iso))
+            user_items.add(conn, user_id, user_items.COLLECTION, item_id, now_iso)
         else:
-            conn.execute(
-                "DELETE FROM user_collection_items WHERE user_id = ? AND item_id = ?",
-                (user_id, item_id)
-            )
+            user_items.remove(conn, user_id, user_items.COLLECTION, item_id)
         conn.commit()
 
         return jsonify({
@@ -9287,22 +9278,15 @@ def api_user_collection():
 @app.route("/api/user/item-favorites", methods=["GET", "POST", "DELETE"])
 def api_user_wishlist():
     """Get, update, or clear authenticated user item wishlist / favorites."""
-    auth_user = _current_auth_user()
-    if not auth_user:
-        return jsonify({"ok": False, "success": False, "error": "Authentication required"}), 401
-
-    user_id = str(auth_user.get("user_id") or auth_user.get("discord_id") or "").strip()
-    if not user_id:
-        return jsonify({"ok": False, "success": False, "error": "User ID not found"}), 401
+    from utils import user_items
+    user_id, error = _item_list_user_id()
+    if error:
+        return error
 
     conn = get_db()
     try:
         if request.method == "GET":
-            rows = conn.execute(
-                "SELECT item_id FROM user_wishlist_items WHERE user_id = ? ORDER BY id ASC",
-                (user_id,)
-            ).fetchall()
-            wishlist = [r["item_id"] for r in rows if r["item_id"]]
+            wishlist = user_items.items(conn, user_id, user_items.WISHLIST)
             return jsonify({
                 "ok": True,
                 "success": True,
@@ -9312,7 +9296,7 @@ def api_user_wishlist():
             })
 
         if request.method == "DELETE":
-            conn.execute("DELETE FROM user_wishlist_items WHERE user_id = ?", (user_id,))
+            user_items.clear(conn, user_id, user_items.WISHLIST)
             conn.commit()
             return jsonify({"ok": True, "success": True, "wishlist": [], "count": 0})
 
@@ -9324,14 +9308,7 @@ def api_user_wishlist():
         if "wishlist" in data or "favorites" in data or isinstance(data, list):
             items = data.get("wishlist") or data.get("favorites") if isinstance(data, dict) else data
             if isinstance(items, list):
-                conn.execute("DELETE FROM user_wishlist_items WHERE user_id = ?", (user_id,))
-                for itm in items:
-                    clean_id = str(itm).strip()[:128]
-                    if clean_id:
-                        conn.execute("""
-                            INSERT OR IGNORE INTO user_wishlist_items (user_id, item_id, created_at)
-                            VALUES (?, ?, ?)
-                        """, (user_id, clean_id, now_iso))
+                user_items.replace(conn, user_id, user_items.WISHLIST, items, now_iso)
                 conn.commit()
                 return jsonify({"ok": True, "success": True, "count": len(items)})
 
@@ -9348,15 +9325,9 @@ def api_user_wishlist():
         is_fav = bool(is_fav)
 
         if is_fav:
-            conn.execute("""
-                INSERT OR IGNORE INTO user_wishlist_items (user_id, item_id, created_at)
-                VALUES (?, ?, ?)
-            """, (user_id, item_id, now_iso))
+            user_items.add(conn, user_id, user_items.WISHLIST, item_id, now_iso)
         else:
-            conn.execute(
-                "DELETE FROM user_wishlist_items WHERE user_id = ? AND item_id = ?",
-                (user_id, item_id)
-            )
+            user_items.remove(conn, user_id, user_items.WISHLIST, item_id)
         conn.commit()
 
         return jsonify({

@@ -303,13 +303,19 @@ def gather_metrics(conn, user_id: str, order_user_ids: list[str], streak: Streak
     order_ids = _order_ids(user_id, order_user_ids)
     id_marks = ",".join("?" for _ in order_ids)
     status_marks = ",".join("?" for _ in DELIVERED_ORDER_STATUSES)
+    from utils import user_items
+    try:
+        user_items.ensure(conn)  # the old collection table is moved in before it is counted
+    except Exception as exc:
+        logger.warning("[PassportStamps] user_items unavailable: %s", exc)
     metrics = {
         "orders": _count(
             conn,
             f"SELECT COUNT(*) FROM order_bot_queue WHERE user_id IN ({id_marks}) AND status IN ({status_marks})",
             tuple(order_ids) + DELIVERED_ORDER_STATUSES,
         ),
-        "collection": _count(conn, "SELECT COUNT(*) FROM user_collection_items WHERE user_id = ?", (user_id,)),
+        "collection": _count(conn, "SELECT COUNT(*) FROM user_items WHERE user_id = ? AND list_name = 'collection'",
+                             (user_id,)),
         "streak": streak.longest,
     }
 
@@ -375,7 +381,7 @@ def milestone_time(conn, stamp: Stamp, user_id: str, order_user_ids: list[str]) 
             return _epoch(row[0]) if row else None
         if stamp.metric == "collection":
             row = conn.execute(
-                f"SELECT created_at FROM user_collection_items WHERE user_id = ? "
+                f"SELECT created_at FROM user_items WHERE user_id = ? AND list_name = 'collection' "
                 f"ORDER BY created_at ASC, id ASC LIMIT 1 OFFSET {nth}",
                 (user_id,),
             ).fetchone()

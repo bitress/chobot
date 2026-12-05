@@ -180,7 +180,7 @@ def test_grace_day_is_recorded_and_shown(client):
 def test_milestones_come_from_the_database(client):
     uid = USER["user_id"]
     for i in range(100):
-        _sql("INSERT INTO user_collection_items (user_id, item_id, created_at) VALUES (?, ?, 'x')", (uid, f"i{i}"))
+        _sql("INSERT INTO user_items (user_id, list_name, item_id, created_at) VALUES (?, 'collection', ?, 'x')", (uid, f"i{i}"))
     for name in ps.critter_categories()["sea"]:
         # Stored in the website's title case, split across hemispheres
         hemi = "south" if len(name) % 2 else "north"
@@ -203,7 +203,7 @@ def test_milestones_come_from_the_database(client):
     assert [n["title"] for n in notes] == ["3 new passport stamps"]
 
     # Stamps are kept even after the collection shrinks, and not announced twice
-    _sql("DELETE FROM user_collection_items")
+    _sql("DELETE FROM user_items")
     again = client.get(f"/api/user/passport-stamps?date={_today()}").get_json()
     assert {s["id"] for s in again["stamps"] if s["earned"]} == earned and again["newStamps"] == []
     assert len(_rows("SELECT * FROM user_in_app_notifications")) == 1
@@ -224,7 +224,7 @@ def test_stamps_are_dated_when_the_goal_was_reached(client):
     # Collection: the 100th item added (ISO strings, as the API writes them)
     for i in range(120):
         added = (datetime(2025, 5, 1) + timedelta(days=i)).isoformat()
-        _sql("INSERT INTO user_collection_items (user_id, item_id, created_at) VALUES (?, ?, ?)", (uid, f"i{i}", added))
+        _sql("INSERT INTO user_items (user_id, list_name, item_id, created_at) VALUES (?, 'collection', ?, ?)", (uid, f"i{i}", added))
     # Deep sea wing: the day the last one was first caught; a later re-catch in the other hemisphere doesn't count
     sea = sorted(ps.critter_categories()["sea"])
     for i, name in enumerate(sea):

@@ -508,29 +508,19 @@ class AccountNote(Base):
     )
 
 
-class UserCollectionItem(Base):
-    __tablename__ = "user_collection_items"
+class UserItem(Base):
+    """A catalog item on one of a user's lists (utils/user_items.py). Replaces user_collection_items
+    and user_wishlist_items."""
+    __tablename__ = "user_items"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    item_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    created_at: Mapped[str] = mapped_column(String(64), nullable=False)
-
-    __table_args__ = (
-        Index("ix_user_collection_uid_item", "user_id", "item_id", unique=True),
-    )
-
-
-class UserWishlistItem(Base):
-    __tablename__ = "user_wishlist_items"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    item_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    created_at: Mapped[str] = mapped_column(String(64), nullable=False)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)  # keeps the order added
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    list_name: Mapped[str] = mapped_column(String(16), nullable=False)  # "collection" or "wishlist"
+    item_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(64), nullable=False)  # ISO-8601
 
     __table_args__ = (
-        Index("ix_user_wishlist_uid_item", "user_id", "item_id", unique=True),
+        Index("ix_user_items_uid_list_item", "user_id", "list_name", "item_id", unique=True),
     )
 
 
