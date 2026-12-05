@@ -2088,7 +2088,18 @@ def auth_callback():
             else:
                 logger.warning("Discord link into %s ignored: state not from this browser", state_uid)
 
-        from utils.unified_auth import provision_or_link_unified_account
+        from utils.unified_auth import linked_elsewhere, provision_or_link_unified_account
+        if active_user_id:
+            try:
+                owner = linked_elsewhere("discord", discord_user_id, str(active_user_id))
+            except Exception as exc:
+                logger.warning("Discord link check for %s failed: %s", discord_user_id, exc)
+                return redirect(f"{return_to}?error=auth_internal_error&provider=discord")
+            if owner:
+                logger.info("Rejecting Discord link of %s into %s: already linked to %s",
+                            discord_user_id, active_user_id, owner)
+                return redirect(f"{return_to}?error=already_linked&provider=discord")
+
         unified_user = None
         try:
             unified_user = provision_or_link_unified_account(

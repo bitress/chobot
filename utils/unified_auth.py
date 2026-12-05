@@ -244,6 +244,20 @@ def get_provider_link(provider: str, provider_user_id: str) -> Optional[Dict[str
         return dict(row) if row else None
 
 
+def linked_elsewhere(provider: str, provider_user_id: str, active_user_id: str) -> Optional[str]:
+    """The account that already owns this login, when linking it into `active_user_id` would
+    take it from that account. None when the login is unlinked or already belongs to it.
+
+    Linking upserts the login's row, which would otherwise move it silently: the other account
+    loses the login, and with Discord its roles and the way back in."""
+    link = get_provider_link(provider, provider_user_id)
+    owner = str((link or {}).get("unified_user_id") or "")
+    if not owner:
+        return None
+    target = find_unified_user_id(provider, str(provider_user_id), active_user_id=str(active_user_id))
+    return owner if owner != str(target or "") else None
+
+
 def get_account_links(unified_user_id: str) -> List[Dict[str, Any]]:
     with connect_db() as conn:
         _ensure_unified_auth_tables(conn)
