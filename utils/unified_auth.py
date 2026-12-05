@@ -16,9 +16,31 @@ import time
 from typing import Any, Dict, List, Optional
 
 from utils.config import Config
+from sqlalchemy import and_, case, delete, insert, or_, select, update
+
 from utils.database import connect_db
 from utils.db_core import upsert
-from utils.db_models import UserProviderLink
+from utils.db_models import UnifiedAccount, UserProviderLink
+
+L = UserProviderLink.__table__
+U = UnifiedAccount.__table__
+
+
+def _link_of(provider: str, provider_user_id: str):
+    return and_(L.c.provider == provider, L.c.provider_user_id == provider_user_id)
+
+
+def _account(conn, unified_user_id: str):
+    return conn.run(select(U).where(U.c.unified_user_id == unified_user_id)).fetchone()
+
+
+def _links(conn, unified_user_id: str):
+    return conn.run(select(L).where(L.c.unified_user_id == unified_user_id)).fetchall()
+
+
+def _if_blank(column, value):
+    """The column's value, or `value` when it is NULL or empty."""
+    return case((or_(column.is_(None), column == ""), value), else_=column)
 
 logger = logging.getLogger("UnifiedAuth")
 
@@ -70,10 +92,7 @@ def persist_discord_roles(discord_id: Any, roles: List[Any]) -> bool:
     roles_json = json.dumps(sorted(sub["roles"]), separators=(",", ":"))
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT roles_json FROM user_provider_links WHERE provider = 'discord' AND provider_user_id = ?",
-                (pid,),
-            ).fetchone()
+            row = conn.run(select(L.c.roles_json).where(_link_of("discord", pid))).fetchone()
             if not row:
                 return False
             try:
@@ -82,11 +101,8 @@ def persist_discord_roles(discord_id: Any, roles: List[Any]) -> bool:
                 stored = None
             if stored == sorted(sub["roles"]):
                 return False
-            conn.execute(
-                "UPDATE user_provider_links SET roles_json = ?, updated_at = ? "
-                "WHERE provider = 'discord' AND provider_user_id = ?",
-                (roles_json, int(time.time()), pid),
-            )
+            conn.run(update(L).where(_link_of("discord", pid)).values(roles_json=roles_json,
+                                                                         updated_at=int(time.time())))
             conn.commit()
             return True
     except Exception as exc:
@@ -129,26 +145,17 @@ def set_link_tiers(provider: str, provider_user_id: str, tiers: List[str], check
     """Store a re-checked Patreon/Twitch tier on its link ([] = no longer paid)."""
     sub = resolve_subscription(tiers)
     with connect_db() as conn:
-        conn.execute(
-            "UPDATE user_provider_links SET roles_json = ?, tier_checked_at = ?, updated_at = ? "
-            "WHERE provider = ? AND provider_user_id = ?",
-            (
-                json.dumps(sorted(sub["roles"]), separators=(",", ":")),
-                int(checked_at or time.time()),
-                int(time.time()),
-                provider.lower(),
-                str(provider_user_id),
-            ),
-        )
+        conn.run(update(L).where(_link_of(provider.lower(), str(provider_user_id))).values(
+            roles_json=json.dumps(sorted(sub["roles"]), separators=(",", ":")),
+            tier_checked_at=int(checked_at or time.time()),
+            updated_at=int(time.time()),
+        ))
         conn.commit()
 
 
 def get_provider_link(provider: str, provider_user_id: str) -> Optional[Dict[str, Any]]:
     with connect_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM user_provider_links WHERE provider = ? AND provider_user_id = ?",
-            (provider.lower(), str(provider_user_id)),
-        ).fetchone()
+        row = conn.run(select(L).where(_link_of(provider.lower(), str(provider_user_id)))).fetchone()
         return dict(row) if row else None
 
 
@@ -168,11 +175,7 @@ def linked_elsewhere(provider: str, provider_user_id: str, active_user_id: str) 
 
 def get_account_links(unified_user_id: str) -> List[Dict[str, Any]]:
     with connect_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM user_provider_links WHERE unified_user_id = ?",
-            (str(unified_user_id),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in _links(conn, str(unified_user_id))]
 
 
 def get_unified_account_by_id(unified_user_id: str) -> Optional[Dict[str, Any]]:
@@ -182,15 +185,8 @@ def get_unified_account_by_id(unified_user_id: str) -> Optional[Dict[str, Any]]:
 
     conn = connect_db()
     try:
-        account_row = conn.execute(
-            "SELECT * FROM unified_accounts WHERE unified_user_id = ?",
-            (unified_user_id,),
-        ).fetchone()
-
-        links = conn.execute(
-            "SELECT * FROM user_provider_links WHERE unified_user_id = ?",
-            (unified_user_id,),
-        ).fetchall()
+        account_row = _account(conn, unified_user_id)
+        links = _links(conn, unified_user_id)
 
         if not account_row and not links:
             return None
@@ -221,18 +217,12 @@ def find_unified_user_id(
         conn = connect_db()
         try:
             # 1a. Check if active_user_id matches a unified_user_id directly
-            u_chk = conn.execute(
-                "SELECT unified_user_id FROM unified_accounts WHERE unified_user_id = ?",
-                (act_id,),
-            ).fetchone()
+            u_chk = conn.run(select(U.c.unified_user_id).where(U.c.unified_user_id == act_id)).fetchone()
             if u_chk:
                 return str(u_chk["unified_user_id"])
 
             # 1b. Check if active_user_id is a provider_user_id (e.g. Discord snowflake)
-            p_chk = conn.execute(
-                "SELECT unified_user_id FROM user_provider_links WHERE provider_user_id = ? LIMIT 1",
-                (act_id,),
-            ).fetchone()
+            p_chk = conn.run(select(L.c.unified_user_id).where(L.c.provider_user_id == act_id).limit(1)).fetchone()
             if p_chk:
                 return str(p_chk["unified_user_id"])
 
@@ -244,28 +234,20 @@ def find_unified_user_id(
     try:
 
         # 1. Direct link check
-        row = conn.execute(
-            "SELECT unified_user_id FROM user_provider_links WHERE provider = ? AND provider_user_id = ?",
-            (provider.lower(), str(provider_user_id)),
-        ).fetchone()
+        row = conn.run(select(L.c.unified_user_id).where(_link_of(provider.lower(), str(provider_user_id)))).fetchone()
         if row:
             return str(row["unified_user_id"])
 
         # 1b. Discord connected on Patreon links the two accounts both ways
         if provider.lower() == "discord" and str(provider_user_id).isdigit():
-            hint_row = conn.execute(
-                "SELECT unified_user_id FROM user_provider_links WHERE linked_discord_id = ? LIMIT 1",
-                (str(provider_user_id),),
-            ).fetchone()
+            hint_row = conn.run(select(L.c.unified_user_id)
+                                .where(L.c.linked_discord_id == str(provider_user_id)).limit(1)).fetchone()
             if hint_row:
                 logger.info("Linking Discord %s to unified account %s (connected on Patreon)",
                             provider_user_id, hint_row["unified_user_id"])
                 return str(hint_row["unified_user_id"])
         elif discord_id_hint and str(discord_id_hint).isdigit():
-            hint_row = conn.execute(
-                "SELECT unified_user_id FROM user_provider_links WHERE provider = 'discord' AND provider_user_id = ?",
-                (str(discord_id_hint),),
-            ).fetchone()
+            hint_row = conn.run(select(L.c.unified_user_id).where(_link_of("discord", str(discord_id_hint)))).fetchone()
             if hint_row:
                 logger.info("Linking %s:%s to unified account %s (Discord connected on %s)",
                             provider, provider_user_id, hint_row["unified_user_id"], provider)
@@ -274,10 +256,8 @@ def find_unified_user_id(
         # 2. Email auto-link check
         if email and email.strip():
             clean_email = email.strip().lower()
-            email_row = conn.execute(
-                "SELECT unified_user_id FROM user_provider_links WHERE email = ? AND email != '' LIMIT 1",
-                (clean_email,),
-            ).fetchone()
+            email_row = conn.run(select(L.c.unified_user_id)
+                                 .where(L.c.email == clean_email, L.c.email != "").limit(1)).fetchone()
             if email_row:
                 logger.info(
                     "Auto-linking provider %s:%s to unified account %s by matching email %s",
@@ -342,72 +322,49 @@ def provision_or_link_unified_account(
                 unified_uid = f"u_{provider}_{provider_user_id}"
                 # The ID is taken when this login was unlinked from that account earlier:
                 # a fresh sign-in gets its own account rather than silently re-joining it
-                if conn.execute("SELECT 1 FROM unified_accounts WHERE unified_user_id = ?", (unified_uid,)).fetchone():
+                if _account(conn, unified_uid):
                     import secrets
                     unified_uid = f"{unified_uid}_{secrets.token_hex(3)}"
 
             logger.info("JIT Provisioning new unified account %s from %s:%s", unified_uid, provider, username)
-            conn.execute(
-                """
-                INSERT INTO unified_accounts
-                (unified_user_id, primary_username, primary_avatar, primary_email, primary_provider, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (unified_uid, username, avatar, clean_email, provider, now, now),
-            )
+            conn.run(insert(U).values(
+                unified_user_id=unified_uid, primary_username=username, primary_avatar=avatar,
+                primary_email=clean_email, primary_provider=provider, created_at=now, updated_at=now,
+            ))
         else:
             logger.info("JIT Linking provider %s:%s to unified account %s", provider, username, unified_uid)
-            account_row_chk = conn.execute(
-                "SELECT 1 FROM unified_accounts WHERE unified_user_id = ?",
-                (unified_uid,),
-            ).fetchone()
+            account_row_chk = _account(conn, unified_uid)
 
             # Check if Discord is already linked to this unified account
-            has_discord = conn.execute(
-                "SELECT username, avatar, email FROM user_provider_links WHERE unified_user_id = ? AND provider = 'discord'",
-                (unified_uid,),
-            ).fetchone()
+            has_discord = conn.run(select(L.c.username, L.c.avatar, L.c.email)
+                                   .where(L.c.unified_user_id == unified_uid, L.c.provider == "discord")).fetchone()
 
             if not account_row_chk:
                 p_prov = "discord" if (has_discord or provider == "discord") else provider
                 p_user = (has_discord["username"] if has_discord else username)
                 p_av = (has_discord["avatar"] if has_discord else avatar)
                 p_em = (has_discord["email"] if has_discord else clean_email)
-                conn.execute(
-                    """
-                    INSERT INTO unified_accounts
-                    (unified_user_id, primary_username, primary_avatar, primary_email, primary_provider, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (unified_uid, p_user, p_av, p_em, p_prov, now, now),
-                )
+                conn.run(insert(U).values(
+                    unified_user_id=unified_uid, primary_username=p_user, primary_avatar=p_av,
+                    primary_email=p_em, primary_provider=p_prov, created_at=now, updated_at=now,
+                ))
             elif has_discord or provider == "discord":
                 # Discord is main! Ensure primary_provider remains 'discord' and Discord username/avatar take priority
                 disc_name = has_discord["username"] if has_discord else (username if provider == "discord" else "")
                 disc_av = has_discord["avatar"] if has_discord else (avatar if provider == "discord" else "")
-                conn.execute(
-                    """
-                    UPDATE unified_accounts
-                    SET updated_at = ?,
-                        primary_provider = 'discord',
-                        primary_username = CASE WHEN (? != '') THEN ? ELSE primary_username END,
-                        primary_avatar = CASE WHEN (? != '') THEN ? ELSE primary_avatar END,
-                        primary_email  = CASE WHEN (primary_email IS NULL OR primary_email = '') THEN ? ELSE primary_email END
-                    WHERE unified_user_id = ?
-                    """,
-                    (now, disc_name, disc_name, disc_av, disc_av, clean_email, unified_uid),
-                )
+                values = {"updated_at": now, "primary_provider": "discord",
+                          "primary_email": _if_blank(U.c.primary_email, clean_email)}
+                if disc_name:
+                    values["primary_username"] = disc_name
+                if disc_av:
+                    values["primary_avatar"] = disc_av
+                conn.run(update(U).where(U.c.unified_user_id == unified_uid).values(**values))
             else:
-                conn.execute(
-                    """
-                    UPDATE unified_accounts
-                    SET updated_at = ?,
-                        primary_avatar = CASE WHEN (primary_avatar IS NULL OR primary_avatar = '') THEN ? ELSE primary_avatar END,
-                        primary_email  = CASE WHEN (primary_email IS NULL OR primary_email = '') THEN ? ELSE primary_email END
-                    WHERE unified_user_id = ?
-                    """,
-                    (now, avatar, clean_email, unified_uid),
-                )
+                conn.run(update(U).where(U.c.unified_user_id == unified_uid).values(
+                    updated_at=now,
+                    primary_avatar=_if_blank(U.c.primary_avatar, avatar),
+                    primary_email=_if_blank(U.c.primary_email, clean_email),
+                ))
 
         # Upsert user_provider_links
         roles_json = json.dumps(expand_roles(roles), separators=(",", ":"))
@@ -435,15 +392,8 @@ def provision_or_link_unified_account(
         conn.commit()
 
         # Query all linked providers for this unified user to aggregate session
-        account_row = conn.execute(
-            "SELECT * FROM unified_accounts WHERE unified_user_id = ?",
-            (unified_uid,),
-        ).fetchone()
-
-        links = conn.execute(
-            "SELECT * FROM user_provider_links WHERE unified_user_id = ?",
-            (unified_uid,),
-        ).fetchall()
+        account_row = _account(conn, unified_uid)
+        links = _links(conn, unified_uid)
 
         return _build_unified_payload(account_row, links, unified_uid)
     finally:
@@ -475,21 +425,11 @@ def unlink_provider_from_unified_account(unified_user_id: str, provider: str) ->
         return None
     conn = connect_db()
     try:
-        conn.execute(
-            "DELETE FROM user_provider_links WHERE unified_user_id = ? AND provider = ?",
-            (unified_user_id, provider),
-        )
+        conn.run(delete(L).where(L.c.unified_user_id == unified_user_id, L.c.provider == provider))
         conn.commit()
 
-        account_row = conn.execute(
-            "SELECT * FROM unified_accounts WHERE unified_user_id = ?",
-            (unified_user_id,),
-        ).fetchone()
-
-        links = conn.execute(
-            "SELECT * FROM user_provider_links WHERE unified_user_id = ?",
-            (unified_user_id,),
-        ).fetchall()
+        account_row = _account(conn, unified_user_id)
+        links = _links(conn, unified_user_id)
 
         if not account_row and not links:
             return None
@@ -669,10 +609,8 @@ def resolve_all_user_ids(user_or_id: Any) -> List[str]:
         try:
             with connect_db() as conn:
                 for cp_uid in cp_uids:
-                    rows = conn.execute(
-                        "SELECT provider, provider_user_id FROM user_provider_links WHERE unified_user_id = ?",
-                        (cp_uid,),
-                    ).fetchall()
+                    rows = conn.run(select(L.c.provider, L.c.provider_user_id)
+                                    .where(L.c.unified_user_id == cp_uid)).fetchall()
                     for r in rows:
                         p_uid = str(r["provider_user_id"] or "").strip()
                         if p_uid:
@@ -684,10 +622,7 @@ def resolve_all_user_ids(user_or_id: Any) -> List[str]:
         try:
             with connect_db() as conn:
                 for uid in list(cands):
-                    rows = conn.execute(
-                        "SELECT unified_user_id FROM user_provider_links WHERE provider_user_id = ?",
-                        (uid,),
-                    ).fetchall()
+                    rows = conn.run(select(L.c.unified_user_id).where(L.c.provider_user_id == uid)).fetchall()
                     for r in rows:
                         u_uid = str(r["unified_user_id"] or "").strip()
                         if u_uid:

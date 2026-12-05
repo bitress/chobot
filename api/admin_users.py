@@ -24,7 +24,23 @@ from utils.dashboard_access import (
     higher_access,
     role_access,
 )
+from sqlalchemy import and_, case, delete, func, insert, or_, select, update
+
 from utils.database import connect_db
+from utils.db_models import (
+    AccountNote, DashboardAuditEvent as AuditEvent, WebsiteLoginEvent, DashboardStaffGrant, DodoRevealMessage, IslandVisit,
+    UnifiedAccount, UserModerationStatus, UserProviderLink, UserPublicPassport, UserSavedCharacter, Warning,
+)
+
+U = UnifiedAccount.__table__
+L = UserProviderLink.__table__
+G = DashboardStaffGrant.__table__
+C = UserSavedCharacter.__table__
+V = IslandVisit.__table__
+W = Warning.__table__
+M = UserModerationStatus.__table__
+R = DodoRevealMessage.__table__
+N = AccountNote.__table__
 
 logger = logging.getLogger("AdminUsers")
 
@@ -52,11 +68,10 @@ def _reason() -> str:
 def _audit(conn, action: str, uid: str, details: dict) -> None:
     actor_id, actor_name = _actor()
     try:
-        conn.execute(
-            "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (actor_id, actor_name, action, f"user:{uid}", json.dumps(details, default=str), int(time.time())),
-        )
+        conn.run(insert(AuditEvent).values(
+            actor_user_id=actor_id, actor_name=actor_name, action=action, target=f"user:{uid}",
+            details=json.dumps(details, default=str), created_at=int(time.time()),
+        ))
     except Exception as exc:
         logger.warning("[AdminUsers] Audit row for %s on %s not written: %s", action, uid, exc)
 
@@ -69,10 +84,8 @@ def _roles(roles_json: Any) -> list[str]:
 
 
 def _account(conn, uid: str) -> tuple[dict | None, list[dict]]:
-    row = conn.execute("SELECT * FROM unified_accounts WHERE unified_user_id = ?", (uid,)).fetchone()
-    links = [dict(r) for r in conn.execute(
-        "SELECT * FROM user_provider_links WHERE unified_user_id = ?", (uid,),
-    ).fetchall()]
+    row = conn.run(select(U).where(U.c.unified_user_id == uid)).fetchone()
+    links = [dict(r) for r in conn.run(select(L).where(L.c.unified_user_id == uid)).fetchall()]
     return (dict(row) if row else None), links
 
 
@@ -95,9 +108,9 @@ def _all_ids(uid: str, links: list[dict]) -> list[str]:
 def _grant_for(conn, discord_id: str | None) -> dict | None:
     if not discord_id:
         return None
-    row = conn.execute(
-        "SELECT access, note, granted_by, granted_by_name, created_at FROM dashboard_staff_grants WHERE discord_id = ?",
-        (discord_id,),
+    row = conn.run(
+        select(G.c.access, G.c.note, G.c.granted_by, G.c.granted_by_name, G.c.created_at)
+        .where(G.c.discord_id == discord_id)
     ).fetchone()
     if not row:
         return None
@@ -172,11 +185,10 @@ def _subscription_brief(links: list[dict]) -> dict:
 
 
 def _characters(conn, ids: list[str]) -> list[dict]:
-    ph = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"SELECT user_id, id, ign, island_name, title, icon, is_default, created_at, updated_at "
-        f"FROM user_saved_characters WHERE user_id IN ({ph}) ORDER BY is_default DESC, updated_at DESC",
-        ids,
+    rows = conn.run(
+        select(C.c.user_id, C.c.id, C.c.ign, C.c.island_name, C.c.title, C.c.icon, C.c.is_default,
+               C.c.created_at, C.c.updated_at)
+        .where(C.c.user_id.in_(ids)).order_by(C.c.is_default.desc(), C.c.updated_at.desc())
     ).fetchall()
     out, seen = [], set()
     for owner, cid, ign, island, title, icon, is_def, created, updated in rows:
@@ -232,27 +244,23 @@ def list_users():
     try:
         accounts = {
             str(r[0]): {"name": r[1], "avatar": r[2], "email": r[3], "created_at": r[4], "updated_at": r[5]}
-            for r in conn.execute(
-                "SELECT unified_user_id, primary_username, primary_avatar, primary_email, created_at, updated_at "
-                "FROM unified_accounts"
-            ).fetchall()
+            for r in conn.run(select(U.c.unified_user_id, U.c.primary_username, U.c.primary_avatar,
+                                     U.c.primary_email, U.c.created_at, U.c.updated_at)).fetchall()
         }
         links: dict[str, list[dict]] = {}
-        for p, pid, uid, username, avatar, email, roles_json, created, tier_checked in conn.execute(
-            "SELECT provider, provider_user_id, unified_user_id, username, avatar, email, roles_json, created_at, "
-            "tier_checked_at FROM user_provider_links"
+        for p, pid, uid, username, avatar, email, roles_json, created, tier_checked in conn.run(
+            select(L.c.provider, L.c.provider_user_id, L.c.unified_user_id, L.c.username, L.c.avatar, L.c.email,
+                   L.c.roles_json, L.c.created_at, L.c.tier_checked_at)
         ).fetchall():
             links.setdefault(str(uid), []).append({
                 "provider": str(p or "").lower(), "provider_user_id": str(pid or ""), "username": username,
                 "avatar": avatar, "email": email, "roles_json": roles_json, "created_at": created,
                 "tier_checked_at": tier_checked,
             })
-        char_counts = {str(u): int(n) for u, n in conn.execute(
-            "SELECT user_id, COUNT(*) FROM user_saved_characters GROUP BY user_id"
+        char_counts = {str(u): int(n) for u, n in conn.run(
+            select(C.c.user_id, func.count()).group_by(C.c.user_id)
         ).fetchall()}
-        grants = {str(d): str(a) for d, a in conn.execute(
-            "SELECT discord_id, access FROM dashboard_staff_grants"
-        ).fetchall()}
+        grants = {str(d): str(a) for d, a in conn.run(select(G.c.discord_id, G.c.access)).fetchall()}
     finally:
         conn.close()
 
@@ -313,10 +321,10 @@ def get_user(uid: str):
         grant = _grant_for(conn, did)
         audit = [
             {"id": r[0], "actor_name": r[1], "action": r[2], "details": r[3], "created_at": r[4]}
-            for r in conn.execute(
-                "SELECT id, actor_name, action, details, created_at FROM dashboard_audit_events "
-                "WHERE target = ? ORDER BY created_at DESC LIMIT 20",
-                (f"user:{uid}",),
+            for r in conn.run(
+                select(AuditEvent.id, AuditEvent.actor_name, AuditEvent.action, AuditEvent.details,
+                       AuditEvent.created_at)
+                .where(AuditEvent.target == f"user:{uid}").order_by(AuditEvent.created_at.desc()).limit(20)
             ).fetchall()
         ]
         characters = _characters(conn, _all_ids(uid, links))
@@ -399,22 +407,18 @@ def check_subscription(uid: str):
 FLIGHT_STATUSES = ("pending", "unchecked", "authorised", "actioned", "dismissed")
 
 
-def _flight_match(uid: str, links: list[dict]) -> tuple[str, list] | None:
+def _flight_match(uid: str, links: list[dict]):
     """WHERE clause for this account's island visits: island_visits.user_id is the Discord ID;
     a website traveler without Discord is only named in the logger's verdict (logger_detail).
     IGN alone isn't used: other players can share it."""
-    conds, params = [], []
+    conds = []
     did = _discord_id(links) or (uid if uid.isdigit() else None)
     if did:
-        conds.append("user_id = ?")
-        params.append(int(did))
+        conds.append(V.c.user_id == int(did))
     for wid in _all_ids(uid, links):
         if wid.startswith(("u_", "cp_usr_")):
-            conds.append("(user_id IS NULL AND logger_detail LIKE ?)")
-            params.append(f'%"id": "{wid}"%')
-    if not conds:
-        return None
-    return f"({' OR '.join(conds)})", params
+            conds.append(and_(V.c.user_id.is_(None), V.c.logger_detail.contains(f'"id": "{wid}"', autoescape=True)))
+    return or_(*conds) if conds else None
 
 
 @admin_users_bp.route("/<uid>/flights", methods=["GET"])
@@ -436,21 +440,13 @@ def user_flights(uid: str):
         match = _flight_match(uid, links)
         if match is None:
             return jsonify({"flights": [], "next_before": None, "summary": _empty_flight_summary()})
-        where, params = match
-
-        page_where, page_params = where, list(params)
+        page = select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.island_type, V.c.timestamp,
+                      V.c.review_status, V.c.handled_by, V.c.handled_at, V.c.logger_verdict).where(match)
         if status:
-            page_where += " AND review_status = ?"
-            page_params.append(status)
+            page = page.where(V.c.review_status == status)
         if before:
-            page_where += " AND id < ?"
-            page_params.append(before)
-        rows = conn.execute(
-            "SELECT id, ign, origin_island, destination, island_type, timestamp, review_status, "
-            "handled_by, handled_at, logger_verdict "
-            f"FROM island_visits WHERE {page_where} ORDER BY id DESC LIMIT ?",
-            (*page_params, limit + 1),
-        ).fetchall()
+            page = page.where(V.c.id < before)
+        rows = conn.run(page.order_by(V.c.id.desc()).limit(limit + 1)).fetchall()
         flights = [{
             "id": r[0], "ign": r[1], "origin_island": r[2], "destination": r[3], "island_type": r[4],
             "timestamp": int(r[5] or 0), "review_status": r[6] or "pending", "handled_by": r[7],
@@ -459,11 +455,9 @@ def user_flights(uid: str):
 
         # Sanctions issued on these flights
         if flights:
-            ph = ",".join("?" for _ in flights)
             actions: dict[int, list[str]] = {}
-            for visit_id, action in conn.execute(
-                f"SELECT visit_id, action_type FROM warnings WHERE visit_id IN ({ph})",
-                [f["id"] for f in flights],
+            for visit_id, action in conn.run(
+                select(W.c.visit_id, W.c.action_type).where(W.c.visit_id.in_([f["id"] for f in flights]))
             ).fetchall():
                 actions.setdefault(int(visit_id), []).append(str(action or "WARN").upper())
             for f in flights:
@@ -471,7 +465,7 @@ def user_flights(uid: str):
 
         summary = None
         if not before:
-            summary = _flight_summary(conn, where, params)
+            summary = _flight_summary(conn, match)
     except Exception as exc:
         logger.warning("[AdminUsers] Flight history for %s failed: %s", uid, exc)
         return jsonify({"error": "Couldn't load flight history"}), 500
@@ -489,28 +483,27 @@ def _empty_flight_summary() -> dict:
     return {"total": 0, "by_status": {}, "first_at": None, "last_at": None, "destinations": [], "igns": []}
 
 
-def _flight_summary(conn, where: str, params: list) -> dict:
-    total, first_at, last_at = conn.execute(
-        f"SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM island_visits WHERE {where}", params,
+def _flight_summary(conn, where) -> dict:
+    total, first_at, last_at = conn.run(
+        select(func.count(), func.min(V.c.timestamp), func.max(V.c.timestamp)).where(where)
     ).fetchone()
     by_status = {
         str(s or "pending"): int(n)
-        for s, n in conn.execute(
-            f"SELECT review_status, COUNT(*) FROM island_visits WHERE {where} GROUP BY review_status", params,
-        ).fetchall()
+        for s, n in conn.run(select(V.c.review_status, func.count()).where(where).group_by(V.c.review_status)).fetchall()
     }
+    n = func.count().label("n")
     destinations = [
         {"destination": d, "count": int(n)}
-        for d, n in conn.execute(
-            f"SELECT destination, COUNT(*) AS n FROM island_visits WHERE {where} "
-            "GROUP BY destination ORDER BY n DESC LIMIT 5", params,
+        for d, n in conn.run(
+            select(V.c.destination, n).where(where).group_by(V.c.destination).order_by(n.desc()).limit(5)
         ).fetchall()
     ]
+    last_at_col = func.max(V.c.timestamp).label("last_at")
     igns = [
         {"ign": i, "origin_island": o, "count": int(n), "last_at": int(last or 0)}
-        for i, o, n, last in conn.execute(
-            f"SELECT ign, origin_island, COUNT(*) AS n, MAX(timestamp) AS last_at FROM island_visits WHERE {where} "
-            "GROUP BY ign, origin_island ORDER BY last_at DESC LIMIT 10", params,
+        for i, o, n, last in conn.run(
+            select(V.c.ign, V.c.origin_island, func.count(), last_at_col).where(where)
+            .group_by(V.c.ign, V.c.origin_island).order_by(last_at_col.desc()).limit(10)
         ).fetchall()
     ]
     return {
@@ -524,10 +517,6 @@ def _flight_summary(conn, where: str, params: list) -> dict:
 
 
 REVEAL_FLIGHT_WINDOW = 2400  # a reveal "leads to" a flight that lands within 40 minutes
-
-
-def _in(ids: list[str]) -> str:
-    return ",".join("?" for _ in ids)
 
 
 @admin_users_bp.route("/<uid>/moderation", methods=["GET"])
@@ -548,10 +537,9 @@ def user_moderation(uid: str):
     try:
         # Bans and timeouts, newest first, active or not
         restrictions = []
-        for r in conn.execute(
-            f"SELECT * FROM user_moderation_status WHERE user_id IN ({_in(ids)}) "
-            f"OR (discord_id IS NOT NULL AND discord_id IN ({_in(ids)})) ORDER BY created_at DESC LIMIT 50",
-            (*ids, *ids),
+        for r in conn.run(
+            select(M).where(or_(M.c.user_id.in_(ids), and_(M.c.discord_id.is_not(None), M.c.discord_id.in_(ids))))
+            .order_by(M.c.created_at.desc()).limit(50)
         ).fetchall():
             row = dict(r)
             expires = row.get("expires_at")
@@ -569,21 +557,17 @@ def user_moderation(uid: str):
             })
 
         # Warnings, notes and other logged actions: Discord rows by ID, website rows by web_user_id
-        conds, params = [], []
+        conds = []
         if did:
-            conds.append("w.user_id = ?")
-            params.append(int(did))
+            conds.append(W.c.user_id == int(did))
         if web_ids:
-            conds.append(f"w.web_user_id IN ({_in(web_ids)})")
-            params += web_ids
+            conds.append(W.c.web_user_id.in_(web_ids))
         warnings = []
         if conds:
-            # w.* : mod_name is added by a runtime migration, so older tables may not have it
-            for r in conn.execute(
-                "SELECT w.*, iv.ign AS flight_ign, iv.destination AS flight_destination "
-                f"FROM warnings w LEFT JOIN island_visits iv ON w.visit_id = iv.id WHERE {' OR '.join(conds)} "
-                "ORDER BY w.id DESC LIMIT 50",
-                params,
+            for r in conn.run(
+                select(W, V.c.ign.label("flight_ign"), V.c.destination.label("flight_destination"))
+                .select_from(W.outerjoin(V, W.c.visit_id == V.c.id))
+                .where(or_(*conds)).order_by(W.c.id.desc()).limit(50)
             ).fetchall():
                 w = dict(r)
                 warnings.append({
@@ -594,27 +578,23 @@ def user_moderation(uid: str):
                 })
 
         # Dodo reveals and what happened next
-        reveal_total = conn.execute(
-            f"SELECT COUNT(*) FROM dodo_reveal_messages WHERE user_id IN ({_in(ids)})", ids,
-        ).fetchone()[0]
-        reveal_rows = conn.execute(
-            f"SELECT id, island_clean, source, message_url, created_at FROM dodo_reveal_messages "
-            f"WHERE user_id IN ({_in(ids)}) ORDER BY created_at DESC LIMIT 30",
-            ids,
+        reveal_total = conn.run(select(func.count()).where(R.c.user_id.in_(ids))).fetchone()[0]
+        reveal_rows = conn.run(
+            select(R.c.id, R.c.island_clean, R.c.source, R.c.message_url, R.c.created_at)
+            .where(R.c.user_id.in_(ids)).order_by(R.c.created_at.desc()).limit(30)
         ).fetchall()
         reveals = []
         match = _flight_match(uid, links)
         if reveal_rows:
             lo = min(int(r[4]) for r in reveal_rows) - 60
             hi = max(int(r[4]) for r in reveal_rows) + REVEAL_FLIGHT_WINDOW
-            arrivals = conn.execute(
-                "SELECT id, ign, destination, timestamp FROM island_visits WHERE timestamp BETWEEN ? AND ?", (lo, hi),
+            arrivals = conn.run(
+                select(V.c.id, V.c.ign, V.c.destination, V.c.timestamp).where(V.c.timestamp.between(lo, hi))
             ).fetchall()
             mine: set[int] = set()
-            if match:
-                where, mparams = match
-                mine = {int(r[0]) for r in conn.execute(
-                    f"SELECT id FROM island_visits WHERE {where} AND timestamp BETWEEN ? AND ?", (*mparams, lo, hi),
+            if match is not None:
+                mine = {int(r[0]) for r in conn.run(
+                    select(V.c.id).where(match, V.c.timestamp.between(lo, hi))
                 ).fetchall()}
             for rid, island, source, url, created in reveal_rows:
                 created = int(created)
@@ -695,8 +675,9 @@ def user_sign_ins(uid: str):
     conn, _account_row, links = loaded
     ids = _all_ids(uid, links)
     try:
-        rows = [dict(r) for r in conn.execute(
-            f"SELECT * FROM website_login_events WHERE user_id IN ({_in(ids)}) ORDER BY id DESC LIMIT 50", ids,
+        E = WebsiteLoginEvent.__table__
+        rows = [dict(r) for r in conn.run(
+            select(E).where(E.c.user_id.in_(ids)).order_by(E.c.id.desc()).limit(50)
         ).fetchall()]
     except Exception as exc:
         logger.warning("[AdminUsers] Sign-in history for %s failed: %s", uid, exc)
@@ -752,15 +733,13 @@ def user_notes(uid: str):
             if len(body) > NOTE_MAX:
                 return jsonify({"error": f"Notes are up to {NOTE_MAX} characters", "code": "too_long"}), 400
             actor_id, actor_name = _actor()
-            conn.execute(
-                "INSERT INTO account_notes (account_id, author_id, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)",
-                (uid, actor_id, actor_name, body, int(time.time())),
-            )
+            conn.run(insert(N).values(account_id=uid, author_id=actor_id, author_name=actor_name, body=body,
+                                      created_at=int(time.time())))
             _audit(conn, "ADMIN_USER_NOTE_ADD", uid, {"length": len(body)})
             conn.commit()
-        rows = conn.execute(
-            "SELECT * FROM account_notes WHERE account_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 100",
-            (uid,),
+        rows = conn.run(
+            select(N).where(N.c.account_id == uid, N.c.deleted_at.is_(None))
+            .order_by(N.c.created_at.desc(), N.c.id.desc()).limit(100)
         ).fetchall()
     finally:
         conn.close()
@@ -775,15 +754,15 @@ def delete_user_note(uid: str, nid: int):
 
     conn = connect_db()
     try:
-        row = conn.execute(
-            "SELECT * FROM account_notes WHERE id = ? AND account_id = ? AND deleted_at IS NULL", (nid, uid),
+        row = conn.run(
+            select(N).where(N.c.id == nid, N.c.account_id == uid, N.c.deleted_at.is_(None))
         ).fetchone()
         if not row:
             return jsonify({"error": "Note not found", "code": "not_found"}), 404
         actor_id, actor_name = _actor()
         if dict(row)["author_id"] != actor_id and not can_manage_settings(_get_current_user()):
             return jsonify({"error": "Only the note's author can remove it", "code": "forbidden"}), 403
-        conn.execute("UPDATE account_notes SET deleted_at = ?, deleted_by = ? WHERE id = ?", (int(time.time()), actor_name, nid))
+        conn.run(update(N).where(N.c.id == nid).values(deleted_at=int(time.time()), deleted_by=actor_name))
         _audit(conn, "ADMIN_USER_NOTE_DELETE", uid, {"note_id": nid})
         conn.commit()
     finally:
@@ -879,17 +858,13 @@ def delete_user(uid: str):
         for link in links:
             delete_refresh_token(str(link.get("provider") or ""), str(link.get("provider_user_id") or ""))
 
-        ph = ",".join("?" for _ in ids)
-        conn.execute(f"DELETE FROM user_saved_characters WHERE user_id IN ({ph})", ids)
-        try:
-            conn.execute(f"DELETE FROM user_public_passports WHERE user_id IN ({ph})", ids)
-        except Exception as exc:
-            logger.debug("[AdminUsers] No passport table: %s", exc)
+        conn.run(delete(C).where(C.c.user_id.in_(ids)))
+        conn.run(delete(UserPublicPassport).where(UserPublicPassport.user_id.in_(ids)))
         did = _discord_id(links)
         if did:
-            conn.execute("DELETE FROM dashboard_staff_grants WHERE discord_id = ?", (did,))
-        conn.execute("DELETE FROM user_provider_links WHERE unified_user_id = ?", (uid,))
-        conn.execute("DELETE FROM unified_accounts WHERE unified_user_id = ?", (uid,))
+            conn.run(delete(G).where(G.c.discord_id == did))
+        conn.run(delete(L).where(L.c.unified_user_id == uid))
+        conn.run(delete(U).where(U.c.unified_user_id == uid))
         _audit(conn, "ADMIN_USER_DELETE", uid, {
             "reason": " ".join(str(data.get("reason") or "").split())[:300],
             "account": account,
@@ -923,14 +898,11 @@ def set_user_access(uid: str):
         if not did:
             return jsonify({"error": "Console access needs a linked Discord account.", "code": "no_discord"}), 409
         previous = (_grant_for(conn, did) or {}).get("access")
-        conn.execute("DELETE FROM dashboard_staff_grants WHERE discord_id = ?", (did,))
+        conn.run(delete(G).where(G.c.discord_id == did))
         if access:
             actor_id, actor_name = _actor()
-            conn.execute(
-                "INSERT INTO dashboard_staff_grants (discord_id, access, note, granted_by, granted_by_name, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (did, access, note, actor_id, actor_name, int(time.time())),
-            )
+            conn.run(insert(G).values(discord_id=did, access=access, note=note, granted_by=actor_id,
+                                      granted_by_name=actor_name, created_at=int(time.time())))
         _audit(conn, "ADMIN_USER_ACCESS", uid, {"discord_id": did, "from": previous, "to": access, "note": note})
         conn.commit()
     finally:
@@ -976,11 +948,8 @@ def add_user_character(uid: str):
         owner = existing[0]["owner_id"] if existing else (_discord_id(links) or uid)
         now = datetime.utcnow().isoformat()
         cid = f"char_{int(time.time() * 1000)}_admin"
-        conn.execute(
-            "INSERT INTO user_saved_characters (user_id, id, ign, island_name, title, icon, is_default, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (owner, cid, char["ign"], char["island_name"], char["title"], char["icon"], 0 if existing else 1, now, now),
-        )
+        conn.run(insert(C).values(user_id=owner, id=cid, **char, is_default=0 if existing else 1,
+                                  created_at=now, updated_at=now))
         _audit(conn, "ADMIN_USER_CHARACTER_ADD", uid, {"id": cid, **char})
         conn.commit()
     finally:
@@ -1001,23 +970,19 @@ def edit_user_character(uid: str, cid: str):
         current = next((c for c in chars if c["id"] == cid), None)
         if not current:
             return jsonify({"error": "Character not found", "code": "not_found"}), 404
-        ph = ",".join("?" for _ in ids)
         if request.method == "DELETE":
-            conn.execute(f"DELETE FROM user_saved_characters WHERE id = ? AND user_id IN ({ph})", [cid, *ids])
+            conn.run(delete(C).where(C.c.id == cid, C.c.user_id.in_(ids)))
             rest = [c for c in chars if c["id"] != cid]
             if current["is_default"] and rest:
-                conn.execute("UPDATE user_saved_characters SET is_default = 1 WHERE id = ? AND user_id = ?",
-                             (rest[0]["id"], rest[0]["owner_id"]))
+                conn.run(update(C).where(C.c.id == rest[0]["id"], C.c.user_id == rest[0]["owner_id"])
+                         .values(is_default=1))
             _audit(conn, "ADMIN_USER_CHARACTER_DELETE", uid, current)
         else:
             char, err = _clean_char(request.get_json(silent=True) or {}, current)
             if err:
                 return jsonify({"error": err, "code": "invalid"}), 400
-            conn.execute(
-                f"UPDATE user_saved_characters SET ign = ?, island_name = ?, title = ?, icon = ?, updated_at = ? "
-                f"WHERE id = ? AND user_id IN ({ph})",
-                [char["ign"], char["island_name"], char["title"], char["icon"], datetime.utcnow().isoformat(), cid, *ids],
-            )
+            conn.run(update(C).where(C.c.id == cid, C.c.user_id.in_(ids))
+                     .values(**char, updated_at=datetime.utcnow().isoformat()))
             _audit(conn, "ADMIN_USER_CHARACTER_EDIT", uid, {"id": cid, "before": current, "after": char})
         conn.commit()
     finally:
@@ -1036,11 +1001,8 @@ def set_default_character(uid: str, cid: str):
         ids = _all_ids(uid, links)
         if not any(c["id"] == cid for c in _characters(conn, ids)):
             return jsonify({"error": "Character not found", "code": "not_found"}), 404
-        ph = ",".join("?" for _ in ids)
-        conn.execute(
-            f"UPDATE user_saved_characters SET is_default = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE user_id IN ({ph})",
-            [cid, *ids],
-        )
+        conn.run(update(C).where(C.c.user_id.in_(ids))
+                 .values(is_default=case((C.c.id == cid, 1), else_=0)))
         _audit(conn, "ADMIN_USER_CHARACTER_DEFAULT", uid, {"id": cid})
         conn.commit()
     finally:
