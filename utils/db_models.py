@@ -234,6 +234,8 @@ class AuthToken(Base):
     user_json: Mapped[str] = mapped_column(LongText, nullable=False)
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # The account (payload user_id); existing tables get it from utils/auth_tokens.py
+    user_id: Mapped[str | None] = mapped_column(String(128), index=True)
 
 
 class CommunityLoadout(Base):
