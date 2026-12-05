@@ -24,7 +24,7 @@ from thefuzz import fuzz
 
 from utils.auth_tokens import get_auth_user
 from utils.config import Config
-from utils.database import connect_db, get_backend
+from utils.database import connect_db
 from utils.helpers import clean_text
 from utils.website_identity import (
     SAVED_CHARACTERS_SQL,
@@ -41,184 +41,6 @@ logger = logging.getLogger("ControlPanel")
 
 control_panel_bp = Blueprint("control_panel", __name__, url_prefix="/api/control-panel")
 
-# -----------------------------------------------------------------------------
-# Database Schema Initialization & Migrations
-# -----------------------------------------------------------------------------
-
-_schema_ready = False
-_schema_lock = threading.Lock()
-
-
-def init_control_panel_db(force: bool = False) -> None:
-    """Safely apply migrations for Control Panel tables and columns across SQLite and MySQL.
-
-    Runs at API startup; later calls are no-ops once it has succeeded (it used to run
-    its column checks on every live-feed refresh).
-    """
-    global _schema_ready
-    if _schema_ready and not force:
-        return
-    with _schema_lock:
-        if _schema_ready and not force:
-            return
-        _apply_control_panel_migrations()
-
-
-def _apply_control_panel_migrations() -> None:
-    global _schema_ready
-    try:
-        conn = connect_db()
-        try:
-            backend = get_backend()
-            existing_cols = set()
-            if backend == "mysql":
-                try:
-                    cur = conn.execute("SHOW COLUMNS FROM island_visits")
-                    existing_cols = {str(row[0]).lower() for row in cur.fetchall()}
-                except Exception as exc:
-                    logger.warning("[ControlPanel] Could not inspect columns via SHOW COLUMNS: %s", exc)
-            else:
-                try:
-                    cur = conn.execute("PRAGMA table_info(island_visits)")
-                    existing_cols = {str(row[1]).lower() for row in cur.fetchall()}
-                except Exception as exc:
-                    logger.warning("[ControlPanel] Could not inspect columns via PRAGMA: %s", exc)
-
-            new_cols = [
-                ("review_status", "VARCHAR(32) DEFAULT 'pending'"),
-                ("handled_by", "VARCHAR(255) DEFAULT NULL"),
-                ("handled_at", "BIGINT DEFAULT NULL"),
-                ("match_score", "INTEGER DEFAULT NULL"),
-                ("correlated_reveal_id", "BIGINT DEFAULT NULL"),
-                # Written by bots/flight_logger.py: why it authorised or flagged the visit
-                ("logger_verdict", "VARCHAR(48) DEFAULT NULL"),
-                ("logger_detail", "TEXT DEFAULT NULL"),
-                # The #flight-logs alert for the visit, edited when the web resolves it
-                ("alert_channel_id", "VARCHAR(32) DEFAULT NULL"),
-                ("alert_message_id", "VARCHAR(32) DEFAULT NULL"),
-                # Who is investigating the alert (Discord Investigate button or the web claim)
-                ("investigating_by", "VARCHAR(64) DEFAULT NULL"),
-                ("investigating_at", "BIGINT DEFAULT NULL"),
-            ]
-            for col_name, col_def in new_cols:
-                if col_name.lower() not in existing_cols:
-                    try:
-                        conn.execute(f"ALTER TABLE island_visits ADD COLUMN {col_name} {col_def}")
-                        conn.commit()
-                    except Exception:
-                        pass  # Column already exists or table not ready
-
-            if backend == "mysql" and "review_status" in existing_cols:
-                try:
-                    conn.execute(
-                        "UPDATE island_visits SET review_status = "
-                        "CASE WHEN authorized = 1 THEN 'authorised' ELSE 'pending' END "
-                        "WHERE review_status IS NULL OR review_status = ''"
-                    )
-                    conn.commit()
-                except Exception as exc:
-                    logger.warning(
-                        "[ControlPanel] Could not backfill empty review_status values: %s",
-                        exc,
-                    )
-                try:
-                    conn.execute(
-                        "ALTER TABLE island_visits MODIFY COLUMN review_status "
-                        "VARCHAR(32) NOT NULL DEFAULT 'pending'"
-                    )
-                    conn.commit()
-                except Exception as exc:
-                    logger.warning(
-                        "[ControlPanel] Could not normalize review_status default: %s",
-                        exc,
-                    )
-
-            try:
-                conn.execute("CREATE INDEX ix_island_visits_review_status ON island_visits(review_status)")
-                conn.commit()
-            except Exception:
-                pass
-
-            # Backfill existing visits if review_status is empty. Never touch 'pending':
-            # flagged visits keep authorized = 1 for the bot's 24h follow-up logic.
-            try:
-                conn.execute(
-                    "UPDATE island_visits SET review_status = 'authorised' "
-                    "WHERE authorized = 1 AND review_status IS NULL"
-                )
-                conn.execute("UPDATE island_visits SET review_status = 'pending' WHERE review_status IS NULL")
-                conn.commit()
-            except Exception:
-                pass
-
-            # 3. Warnings table extensions (acknowledged_at, mod_name)
-            warn_cols = set()
-            if backend == "mysql":
-                try:
-                    cur = conn.execute("SHOW COLUMNS FROM warnings")
-                    warn_cols = {str(row[0]).lower() for row in cur.fetchall()}
-                except Exception:
-                    pass
-            else:
-                try:
-                    cur = conn.execute("PRAGMA table_info(warnings)")
-                    warn_cols = {str(row[1]).lower() for row in cur.fetchall()}
-                except Exception:
-                    pass
-
-            for col_name, col_def in [
-                ("acknowledged_at", "BIGINT DEFAULT NULL"),
-                ("mod_name", "VARCHAR(255) DEFAULT NULL"),
-                # Website accounts outside Discord (user_id is a numeric Discord ID)
-                ("web_user_id", "VARCHAR(64) DEFAULT NULL"),
-            ]:
-                if col_name.lower() not in warn_cols:
-                    try:
-                        conn.execute(f"ALTER TABLE warnings ADD COLUMN {col_name} {col_def}")
-                        conn.commit()
-                    except Exception:
-                        pass
-            try:
-                conn.execute("CREATE INDEX ix_warnings_web_user_id ON warnings(web_user_id)")
-                conn.commit()
-            except Exception:
-                pass  # Index already exists
-
-            # 4. user_moderation_status extensions (mod_name)
-            mod_status_cols = set()
-            if backend == "mysql":
-                try:
-                    cur = conn.execute("SHOW COLUMNS FROM user_moderation_status")
-                    mod_status_cols = {str(row[0]).lower() for row in cur.fetchall()}
-                except Exception:
-                    pass
-            else:
-                try:
-                    cur = conn.execute("PRAGMA table_info(user_moderation_status)")
-                    mod_status_cols = {str(row[1]).lower() for row in cur.fetchall()}
-                except Exception:
-                    pass
-
-            if "mod_name" not in mod_status_cols:
-                try:
-                    conn.execute("ALTER TABLE user_moderation_status ADD COLUMN mod_name VARCHAR(255) DEFAULT NULL")
-                    conn.commit()
-                except Exception:
-                    pass
-
-            logger.info("[ControlPanel] Database migrations verified.")
-            _schema_ready = True
-        finally:
-            conn.close()
-    except Exception as exc:
-        logger.error("[ControlPanel] DB initialization failed: %s", exc, exc_info=True)
-
-
-# -----------------------------------------------------------------------------
-# Active Restriction Checker & Moderation Notices
-# -----------------------------------------------------------------------------
-
-# Moved to utils so the Discord bot can use it without Flask; re-exported for existing callers.
 from utils.island_access_block import check_user_active_restriction  # noqa: E402,F401
 
 
@@ -1404,7 +1226,6 @@ def get_live_feed():
     ``website_check`` for investigation only. Free-island flights are excluded, and pending
     re-joins of the same IGN to the same island are merged into one item.
     """
-    init_control_panel_db()
     kick_auto_check()
 
     limit = max(1, min(int(request.args.get("limit", 50) or 50), 500))
@@ -2031,7 +1852,6 @@ def claim_flight(visit_id: int):
     Mirrors the Discord logger's Investigate button: the #flight-logs alert shows
     "UNDER INVESTIGATION" so two mods don't work the same traveler.
     """
-    init_control_panel_db()
     user = _get_current_user() or {}
     mod_name = str(user.get("username") or user.get("user_id") or "Moderator")[:48]
     releasing = request.method == "DELETE"
@@ -2248,9 +2068,6 @@ KICK_AS_TIMEOUT_HOURS = 24
 @require_mod_auth
 def execute_action():
     """Execute moderation action on a flight visit with concurrency locking and idempotency."""
-    init_control_panel_db()
-    from utils import ban_identifiers
-
     # Idempotency check
     idempotency_key = request.headers.get("X-Idempotency-Key", "").strip()
     conn = connect_db()
@@ -2760,7 +2577,6 @@ def acknowledge_notice():
     warning_id = data.get("warning_id")
     now = int(time.time())
 
-    init_control_panel_db()  # warnings.web_user_id
     conn = connect_db()
     try:
         placeholders = ",".join("?" for _ in cand_ids)
@@ -3314,7 +3130,6 @@ def user_inspect():
 @require_mod_auth
 def list_active_sanctions():
     """List active bans and unexpired timeouts."""
-    init_control_panel_db()
     now = int(time.time())
     conn = connect_db()
     try:
@@ -3356,7 +3171,6 @@ def list_active_sanctions():
 @require_mod_auth
 def pardon_sanction():
     """Deactivate an active ban/timeout and mirror the pardon to Discord XLog."""
-    init_control_panel_db()
     data = request.get_json(silent=True) or {}
     sanction_id = data.get("sanction_id")
     reason = str(data.get("reason") or "").strip() or "Pardoned by moderator"

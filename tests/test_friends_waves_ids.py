@@ -21,8 +21,6 @@ def api(tmp_path, monkeypatch):
 
     from api import flask_api
     monkeypatch.setattr(flask_api, "_friends_table_ready", False)
-    monkeypatch.setattr(flask_api, "_waves_table_ready", False)
-    monkeypatch.setattr(flask_api, "_PRESENCE_COLUMNS_READY", False)
     who = {"user": ALICE}
     monkeypatch.setattr(flask_api, "_current_auth_user", lambda **_: who["user"])
     flask_api._privacy_cache.clear()
@@ -121,28 +119,18 @@ def test_wave_at_someone_gone_is_refused(api):
     assert r.status_code == 404
 
 
-def test_old_tables_are_converted(api):
+def test_old_friends_table_is_converted(api):
     for uid, name in ((BOB["user_id"], "Bob"), ("444", "twin"), ("555", "twin")):
         _sql("INSERT INTO unified_accounts (unified_user_id, primary_username, primary_provider, created_at, updated_at) "
              "VALUES (?, ?, 'discord', 0, 0)", (uid, name))
-    # An older database: friends and waves in their username-keyed layouts
+    # An older database: friends keyed by username (the old waves layout is the migration's job)
     _sql("DROP TABLE user_friends")
-    _sql("DROP TABLE user_waves")
     _sql("CREATE TABLE user_friends (user_id VARCHAR(64) NOT NULL, friend_username VARCHAR(255) NOT NULL, "
          "created_at INTEGER NOT NULL, PRIMARY KEY (user_id, friend_username))")
     for name in ("bob", "twin", "ghost"):
         _sql("INSERT INTO user_friends VALUES (?, ?, 5)", (ALICE["user_id"], name))
-    _sql("CREATE TABLE user_waves (id VARCHAR(64) PRIMARY KEY, from_username VARCHAR(255) NOT NULL, "
-         "from_display_name VARCHAR(255) NOT NULL, from_avatar_url TEXT, to_username VARCHAR(255) NOT NULL, "
-         "to_display_name VARCHAR(255), to_session_id VARCHAR(64), status VARCHAR(32), created_at INTEGER NOT NULL, "
-         "expires_at INTEGER NOT NULL)")
 
     assert api.as_user(ALICE).get("/api/user/friends").get_json()["friends"] == ["bob"]
     # "twin" is two accounts and "ghost" none: both stay behind in the legacy table
     assert _sql("SELECT friend_user_id, created_at FROM user_friends") == [(BOB["user_id"], 5)]
     assert len(_sql("SELECT * FROM user_friends_legacy")) == 3
-
-    api.beat(ALICE)
-    api.as_user(ALICE).get("/api/presence/waves", headers={"x-session-id": f"usr_{ALICE['user_id']}"})
-    cols = [r[1] for r in _sql("PRAGMA table_info(user_waves)")]
-    assert "to_user_id" in cols and "from_username" not in cols

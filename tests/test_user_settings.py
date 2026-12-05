@@ -112,6 +112,9 @@ def test_passport_frame_moves_in_and_older_settings_tables_get_the_column(settin
          "equipped_frame VARCHAR(32), updated_at BIGINT)")
     _sql("INSERT INTO user_passport_progress VALUES (?, 3, 9, 20, '2026-01-01', 1, 'leaf', 1)", (DISCORD,))
     _sql("INSERT INTO user_passport_progress VALUES (?, 1, 1, 1, '2026-01-01', 1, NULL, 1)", (WEB,))
+    # As if this database predated the migrations: the next start runs the baseline over it
+    _sql("DELETE FROM alembic_version")
+    database._schema_ready = False
 
     conn = database.connect_db()
     try:

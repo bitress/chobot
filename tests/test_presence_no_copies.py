@@ -23,11 +23,9 @@ def api(tmp_path, monkeypatch):
 
     from api import dashboard, flask_api
     from utils import user_settings
-    monkeypatch.setattr(flask_api, "_PRESENCE_COLUMNS_READY", False)
     monkeypatch.setattr(flask_api, "_friends_table_ready", False)
-    monkeypatch.setattr(flask_api, "_waves_table_ready", False)
     monkeypatch.setattr(user_settings, "_ready", False)
-    dashboard.init_dashboard_db()
+    database.ensure_schema()
     flask_api._privacy_cache.clear()
     who = {"user": ALICE}
     monkeypatch.setattr(flask_api, "_current_auth_user", lambda **_: who["user"])

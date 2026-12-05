@@ -23,9 +23,7 @@ def client(tmp_path, monkeypatch):
 
     from api import dashboard, flask_api
     from utils import unified_auth
-    monkeypatch.setattr(unified_auth, "_link_columns_ready", False)
-    monkeypatch.setattr(unified_auth, "_link_columns_retry_at", 0)
-    dashboard.init_dashboard_db()
+    database.ensure_schema()
     unified_auth.provision_or_link_unified_account(
         provider="discord", provider_user_id=UID, username="Alice", avatar="https://cdn/alice.png",
         roles=[CHOCOLATE_ROLE],

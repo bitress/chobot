@@ -555,16 +555,6 @@ def readable_command(command: str, limit: int = 90) -> str:
 
 # ─── Database helpers (synchronous; call through asyncio.to_thread) ───────────
 
-def _init_tables() -> None:
-    """Add newer columns to older databases (tables are declared in utils/db_models.py)."""
-    # Columns added after the first release; each in its own connection because it fails when present.
-    for column in ("cart TEXT", "next_sent INTEGER NOT NULL DEFAULT 0"):
-        with contextlib.suppress(Exception):
-            with connect_db() as conn:
-                conn.execute(f"ALTER TABLE order_bot_discord_orders ADD COLUMN {column}")
-                conn.commit()
-
-
 def _db_run(sql: str, params: tuple = ()) -> None:
     try:
         with connect_db() as conn:
@@ -2381,7 +2371,6 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         return view
 
     async def cog_load(self) -> None:
-        await asyncio.to_thread(_init_tables)
         # The "closed" view carries every button, so registering it covers both layouts.
         self.bot.add_view(self._panel_view(True))
         self.bot.add_view(self._panel_view(False))

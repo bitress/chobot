@@ -41,10 +41,8 @@ _LEGACY = (
 )
 
 # Columns added after the table first shipped: (name, DDL)
-_ADDED_COLUMNS = (("passport_frame", "VARCHAR(32) DEFAULT NULL"),)
 
 _ready = False
-_retry_at = 0.0  # after a failed ALTER, wait before trying again
 _ready_lock = threading.Lock()
 
 
@@ -60,27 +58,13 @@ def _rollback(conn) -> None:
 
 
 def _ensure(conn) -> None:
-    """Add newer columns and move the old tables' rows in (table declared in utils/db_models.py), once per process."""
-    global _ready, _retry_at
-    if _ready or time.time() < _retry_at:
+    """Move the old tables' rows in (table declared in utils/db_models.py), once per process."""
+    global _ready
+    if _ready:
         return
     with _ready_lock:
-        if _ready or time.time() < _retry_at:
+        if _ready:
             return
-        for name, ddl in _ADDED_COLUMNS:
-            try:
-                conn.execute(f"SELECT {name} FROM user_settings LIMIT 0").fetchall()
-            except Exception:
-                _rollback(conn)
-                try:
-                    conn.execute(f"ALTER TABLE user_settings ADD COLUMN {name} {ddl}")
-                    conn.commit()
-                except Exception as exc:
-                    # Not ready: the old tables stay where they are and this is retried next time
-                    _rollback(conn)
-                    logger.warning("Could not add user_settings.%s (retrying in 10 minutes): %s", name, exc)
-                    _retry_at = time.time() + 600
-                    return
         for table, columns, target in _LEGACY:
             _migrate(conn, table, columns, target)
         _ready = True

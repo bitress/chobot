@@ -28,16 +28,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import admin_users, control_panel
-    from utils import unified_auth
-    from utils.unified_auth import _ensure_unified_auth_tables
 
-    # The link columns are added once per process; this test's fresh database needs them again
-    monkeypatch.setattr(unified_auth, "_link_columns_ready", False)
-    monkeypatch.setattr(unified_auth, "_link_columns_retry_at", 0)
 
     now = int(time.time())
     conn = database.connect_db()
-    _ensure_unified_auth_tables(conn)
     for uid, provider, pid, roles, checked in (
         (SUB, "discord", SUB, [CHOCOLATE_ROLE], None),
         (BOOST, "discord", BOOST, [BOOSTER_ROLE], None),

@@ -352,90 +352,58 @@ def get_session_factory():
     return sessionmaker(bind=get_engine(), autoflush=False, autocommit=False, future=True)
 
 
-def _upgrade_mysql_text_columns(engine) -> None:
-    """Ensure large JSON storage columns use LONGTEXT in MySQL/MariaDB to prevent 1406 Data too long errors."""
-    alters = [
-        ("user_pocket_states", "order_items", "LONGTEXT NOT NULL"),
-        ("user_pocket_states", "drop_items", "LONGTEXT NOT NULL"),
-        ("pocket_bundles", "items_json", "LONGTEXT NOT NULL"),
-        ("shared_pockets", "items_json", "LONGTEXT NOT NULL"),
-        ("user_custom_presets", "order_items", "LONGTEXT NULL"),
-        ("user_custom_presets", "drop_items", "LONGTEXT NULL"),
-        ("community_loadouts", "order_items", "LONGTEXT NOT NULL"),
-        ("community_loadouts", "drop_items", "LONGTEXT NOT NULL"),
-        ("auth_tokens", "user_json", "LONGTEXT NOT NULL"),
-    ]
-    try:
-        raw_conn = engine.raw_connection()
+_ALEMBIC_INI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "alembic.ini")
+_SCHEMA_LOCK_NAME = "chobot_schema_upgrade"
+
+
+def upgrade_schema(engine=None) -> None:
+    """Bring the database to the newest migration (migrations/versions). Raises on failure.
+
+    On MySQL a named lock keeps two processes (the bot and the API, or two deploys) from
+    migrating at the same time; the second waits and then finds nothing left to do.
+    """
+    from alembic import command
+    from alembic.config import Config as AlembicConfig
+    from sqlalchemy import text
+
+    engine = engine or get_engine()
+    cfg = AlembicConfig(_ALEMBIC_INI)
+    with engine.connect() as conn:
+        locked = conn.dialect.name in ("mysql", "mariadb")
+        if locked and not conn.execute(text("SELECT GET_LOCK(:n, 300)"), {"n": _SCHEMA_LOCK_NAME}).scalar():
+            raise RuntimeError("Timed out waiting for another process to finish migrating the schema")
         try:
-            with raw_conn.cursor() as cur:
-                for table, col, col_def in alters:
-                    try:
-                        cur.execute(f"ALTER TABLE {table} MODIFY COLUMN {col} {col_def}")
-                    except Exception:
-                        pass
-            raw_conn.commit()
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "head")
+            conn.commit()
         finally:
-            raw_conn.close()
-    except Exception:
-        pass
-
-
-# Tables an older model created with columns the code never used, so every write to them failed.
-# (table, a column only the current layout has, why). Retired before create_all builds them again.
-_LEGACY_LAYOUTS = (
-    ("incident_workflow", "source_kind", "incident_id/island_name/reason layout; the incident center writes source_kind/source_id"),
-    ("website_login_events", "account_name", "logged_in_at/session_id layout; sign-ins are written with created_at/account_name"),
-)
-
-
-def _retire_legacy_tables(engine) -> None:
-    """Move a table with a dead layout aside: dropped when empty, renamed to <table>_legacy when not."""
-    from sqlalchemy import inspect, text
-
-    try:
-        insp = inspect(engine)
-    except Exception as exc:
-        logger.warning("Could not inspect the schema for legacy tables: %s", exc)
-        return
-    for table, marker, why in _LEGACY_LAYOUTS:
-        try:
-            if not insp.has_table(table):
-                continue
-            if marker in {c["name"] for c in insp.get_columns(table)}:
-                continue
-            with engine.begin() as conn:
-                rows = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 0
-                if rows:
-                    conn.execute(text(f"ALTER TABLE {table} RENAME TO {table}_legacy"))
-                else:
-                    conn.execute(text(f"DROP TABLE {table}"))
-            logger.info("Retired legacy %s table (%s rows kept): %s", table, rows, why)
-        except Exception as exc:
-            logger.warning("Could not migrate legacy %s table: %s", table, exc)
+            if locked:
+                conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": _SCHEMA_LOCK_NAME})
 
 
 def ensure_schema() -> None:
+    """Run pending migrations once per process, before the first query.
+
+    A failed migration is logged, not raised: the existing tables keep the app running, and the
+    migration is tried again on the next start.
+    """
     global _schema_ready
     if _schema_ready:
         return
     with _schema_lock:
         if _schema_ready:
             return
-        from utils.db_models import Base
-
-        engine = get_engine()
-        _retire_legacy_tables(engine)
-        Base.metadata.create_all(engine)
-        if get_backend() == "mysql":
-            _upgrade_mysql_text_columns(engine)
+        try:
+            upgrade_schema()
+        except Exception:
+            logger.exception("Schema migration failed; continuing with the tables as they are")
         _schema_ready = True
 
 
 def create_model_table(name: str) -> None:
     """(Re)create one table from utils/db_models.py, with its indexes, if it does not exist.
 
-    For code that moves an old-layout table aside after ensure_schema() has already run.
+    For code that moves an old-layout table aside at runtime (after migrations have run).
     Commit that rename/drop first: this uses its own connection.
     """
     from utils.db_models import Base

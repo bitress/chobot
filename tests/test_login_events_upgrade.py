@@ -36,7 +36,7 @@ def test_previous_login_table_is_upgraded_and_takes_new_sign_ins(db_path):
     con.close()
 
     from api import dashboard
-    dashboard.init_dashboard_db()
+    database.ensure_schema()
     from api.flask_api import _record_website_login
     _record_website_login({"user_id": "2", "provider": "twitch", "username": "Bitty", "account_name": "bitty",
                            "roles": ["ChoTato Club"], "created_at": "2026-12-01T00:00:00Z"})
@@ -61,8 +61,6 @@ def test_links_no_longer_store_sub_tier_but_the_payload_still_has_it(db_path):
     con.close()
 
     from utils import unified_auth
-    unified_auth._link_columns_ready = False
-    unified_auth._link_columns_retry_at = 0
     account = unified_auth.provision_or_link_unified_account(
         provider="discord", provider_user_id="555", username="Choco",
         roles=[unified_auth.TIER_NAME_TO_ROLE_ID["ChoColate"]],

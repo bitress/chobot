@@ -1,4 +1,4 @@
-"""utils/db_models.py is the only place tables are defined."""
+"""utils/db_models.py is the only place tables are defined, and migrations/ the only place they change."""
 
 import pathlib
 import re
@@ -25,6 +25,12 @@ def _app_files():
 
 def test_no_create_table_outside_the_models():
     offenders = [rel for rel, text in _app_files() if re.search(r"CREATE TABLE IF NOT EXISTS", text, re.I)]
+    assert offenders == []
+
+
+def test_no_schema_changes_outside_the_migrations():
+    offenders = [rel for rel, text in _app_files()
+                 if re.search(r"(ADD COLUMN|DROP COLUMN|MODIFY COLUMN|CREATE (UNIQUE )?INDEX)", text)]
     assert offenders == []
 
 

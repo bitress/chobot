@@ -56,7 +56,6 @@ from utils.nookipedia import NookipediaClient
 from utils.ops_status import build_health_payload, get_ad_config, get_maintenance_settings, island_notice, record_service_status, set_active_data_manager
 from api.dashboard import (
     dashboard,
-    init_dashboard_db,
     get_db,
     row_to_island_dict,
     _check_session as _check_dashboard_session,
@@ -299,7 +298,7 @@ from api.sub_islands import sub_islands_bp
 app.register_blueprint(sub_islands_bp)
 from api.provider_login import provider_login_bp
 app.register_blueprint(provider_login_bp)
-from api.control_panel import control_panel_bp, init_control_panel_db
+from api.control_panel import control_panel_bp
 app.register_blueprint(control_panel_bp)
 from api.admin_users import admin_users_bp
 app.register_blueprint(admin_users_bp)
@@ -312,8 +311,6 @@ from api.passport_stamps import passport_stamps_bp
 app.register_blueprint(passport_stamps_bp)
 from api.island_visits import island_visits_bp
 app.register_blueprint(island_visits_bp)
-init_dashboard_db()
-init_control_panel_db()
 record_service_status("flask", mode="api", status="running")
 
 # Suppress Flask/Werkzeug standard logs
@@ -2260,8 +2257,6 @@ def api_acknowledge_moderation_notice():
     warning_id = data.get("warning_id")
     now = int(time.time())
 
-    from api.control_panel import init_control_panel_db
-    init_control_panel_db()  # warnings.acknowledged_at / web_user_id
 
     conn = get_db()
     try:
@@ -5153,31 +5148,6 @@ _BOT_STATUS_PRIVATE_KEYS = ("dodo_code", "dodo", "visitors", "visitor_names", "p
 # once, which is the only way to read its status (and Dodo code) or cancel it.
 
 GUEST_NAME_MAX = 10  # ACNH's own limit for player and island names
-_guest_column_ready = False
-
-
-def _ensure_guest_order_column() -> None:
-    global _guest_column_ready
-    if _guest_column_ready:
-        return
-    from utils.database import get_backend
-    db = get_db()
-    try:
-        # PRAGMA is SQLite-only: on MySQL (production) it failed, the column was never added, and
-        # every guest order lost its token, so guests couldn't track or cancel their orders.
-        if get_backend() == "mysql":
-            cols = {str(row[0]).lower() for row in db.execute("SHOW COLUMNS FROM order_bot_queue").fetchall()}
-        else:
-            cols = {str(row[1]).lower() for row in db.execute("PRAGMA table_info(order_bot_queue)").fetchall()}
-        if "guest_token_hash" not in cols:
-            db.execute("ALTER TABLE order_bot_queue ADD COLUMN guest_token_hash VARCHAR(64) DEFAULT NULL")
-            db.commit()
-            logger.info("[OrderBot] Added order_bot_queue.guest_token_hash")
-        _guest_column_ready = True
-    except Exception as exc:
-        logger.warning("[OrderBot] Could not add guest_token_hash column: %s", exc)
-    finally:
-        db.close()
 
 
 def _guest_key() -> str:
@@ -5202,7 +5172,6 @@ def _guest_order_token_ok(order_id: str) -> bool:
     token = (request.headers.get("X-Order-Token") or request.args.get("token") or "").strip()
     if not token or not order_id:
         return False
-    _ensure_guest_order_column()
     db = get_db()
     try:
         row = db.execute("SELECT guest_token_hash FROM order_bot_queue WHERE id = ?", (order_id,)).fetchone()
@@ -5268,7 +5237,6 @@ def submit_order_to_bot():
     if not order_text and not items_list and not preset:
         return jsonify({"success": False, "error": "Provide 'order', 'items', or 'preset' in the request body."}), 400
 
-    _ensure_guest_order_column()
     guest_token: str | None = None
     if not auth_user:
         guest_ign = _clean_guest_name(data.get("guest_ign"))
@@ -7384,60 +7352,20 @@ def api_public_passport_get(username: str):
 # REAL-TIME ONLINE PRESENCE & COMMUNITY RADAR ENDPOINTS
 # ─────────────────────────────────────────────────────────────────────────────
 
-_PRESENCE_COLUMNS_READY = False
+# user_online_presence: one row per open tab, kept 90 seconds after its last heartbeat. The name,
+# avatar, role and tier columns are a snapshot of that tab's live session (refreshed from Discord),
+# not copies of stored account data. Visitors' IP addresses are not stored. Whether the member has
+# a public passport, and that passport's native fruit, are read from user_public_passports when the
+# roster is built. native_fruit here is only what a guest's browser sends (members' and hidden
+# members' browsers send their own passport's), and is_subscriber is sub_tier > 0.
 
 
-def _ensure_presence_table(conn):
-    """Ensure user_online_presence table exists with correct schema.
-
-    One row per open tab, kept 90 seconds after its last heartbeat. The name, avatar, role and
-    tier columns are a snapshot of that tab's live session (refreshed from Discord), not copies
-    of stored account data. Visitors' IP addresses are not stored. Whether the member has a public passport, and that passport's native
-    fruit, are read from user_public_passports when the roster is built. native_fruit here is only
-    what a guest's browser sends (members' and hidden members' browsers send their own passport's), and is_subscriber is sub_tier > 0.
-    """
-    global _PRESENCE_COLUMNS_READY
-    if not _PRESENCE_COLUMNS_READY:
-        # The table may predate these columns (or be created by the dashboard without them).
-        for column, ddl in (
-            ("viewing_item", "VARCHAR(160)"),
-            ("ordering_items", "TEXT"),
-            ("sub_tier", "INTEGER DEFAULT 0"),
-            ("is_booster", "INTEGER DEFAULT 0"),
-            # Which tier / staff role to draw the Discord role icon for (see /api/v1/guild/tier-icons)
-            ("tier_role_id", "VARCHAR(32)"),
-            ("staff_role_id", "VARCHAR(32)"),
-        ):
-            try:
-                conn.execute(f"ALTER TABLE user_online_presence ADD COLUMN {column} {ddl}")
-                conn.commit()
-            except Exception:
-                pass  # column already exists
-        _PRESENCE_COLUMNS_READY = True
-
-
-_waves_table_ready = False
 WAVE_TTL_SECONDS = 120
 
 
 def _wave_account_key(user_id: str) -> str:
     """Live-stream key for every tab of one account (session ids are the other keys)."""
     return f"uid:{user_id}" if user_id else ""
-
-
-def _ensure_waves_table(conn):
-    """user_waves: who waved at whom, by account id (guests: by public presence id), for 2 minutes.
-
-    Names and avatars are looked up when a wave is delivered instead of copied in. The old layout
-    addressed waves by username; its rows expire within two minutes, so it is dropped, not moved."""
-    global _waves_table_ready
-    if _waves_table_ready:
-        return
-    if _has_column(conn, "user_waves", "from_username"):
-        conn.execute("DROP TABLE user_waves")
-        conn.commit()
-        create_model_table("user_waves")
-    _waves_table_ready = True
 
 
 def _wave_payloads(conn, now: int, waves: list[dict]) -> list[dict]:
@@ -7654,7 +7582,6 @@ def _presence_sweep_once() -> None:
         return
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
         _prune_presence(conn, int(time.time()))
     finally:
         conn.close()
@@ -7807,7 +7734,6 @@ def _radar_summary(people: list[dict]) -> dict:
 def _build_radar_payload() -> dict:
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
         return _radar_summary(_presence_people(conn, int(time.time())))
     finally:
         conn.close()
@@ -7815,7 +7741,6 @@ def _build_radar_payload() -> dict:
 
 def _claim_pending_waves(conn, now: int, user_id: str, session_id: str) -> list[dict]:
     """Return waves queued for this account/session and mark them delivered."""
-    _ensure_waves_table(conn)
     rows = conn.execute("""
         SELECT * FROM user_waves
         WHERE status = 'pending'
@@ -7905,7 +7830,6 @@ def api_presence_heartbeat():
     session_id = _presence_session_for(session_id, auth_user)
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
 
         # 1. Prune expired sessions (throttled, not on every beat)
         _prune_presence(conn, now)
@@ -8349,7 +8273,6 @@ def api_presence_online():
     now = int(time.time())
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
         _prune_presence(conn, now)
 
         people = _presence_people(conn, now)
@@ -8457,7 +8380,6 @@ def api_presence_radar():
     now = int(time.time())
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
         _prune_presence(conn, now)
         radar = _radar_summary(_presence_people(conn, now))
         if not _auth_user_id(_current_auth_user()):
@@ -8504,7 +8426,6 @@ def api_presence_stream():
 
     conn = get_db()
     try:
-        _ensure_presence_table(conn)
         radar = _radar_summary(_presence_people(conn, now))
         hello = {
             "radar": radar if signed_in else redact_radar(radar),
@@ -8563,7 +8484,6 @@ def api_presence_send_wave():
 
     conn = get_db()
     try:
-        _ensure_waves_table(conn)
         to_user_id, row = _resolve_resident(conn, now, presence_id=to_presence_id)
         to_session_id = to_presence_id if row else ""
         if not row and to_username:
@@ -9513,7 +9433,6 @@ def api_user_privacy():
         if hide:
             # Take them off the roster now; their next beat comes back as an anonymous resident.
             try:
-                _ensure_presence_table(conn)
                 conn.execute("DELETE FROM user_online_presence WHERE user_id = ?", (uid,))
             except Exception as exc:
                 logger.warning("[Presence] Could not clear presence for %s: %s", uid, exc)

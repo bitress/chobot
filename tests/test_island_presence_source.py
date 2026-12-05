@@ -5,7 +5,6 @@ from flask import Flask
 
 from utils import database, sysbot_telemetry
 from utils.config import Config
-from utils.database import connect_db
 
 KILIG_LIVE = {"is_online": True, "is_refreshing_dodo": False, "is_dodo_valid": True,
               "raw_dodo": "ABCDE", "visitors_count": 3}
@@ -26,7 +25,7 @@ def client(tmp_path, monkeypatch):
     })
 
     from api import dashboard as dash
-    dash.init_dashboard_db()
+    database.ensure_schema()
     app = Flask(__name__)
     app.secret_key = "test"
     app.register_blueprint(dash.dashboard, url_prefix="/dashboard")
@@ -61,29 +60,3 @@ def test_saving_an_island_never_stores_live_fields(client):
     summary = client.get("/dashboard/api/status-summary", headers=client.auth).get_json()
     statuses = {i["id"]: i["status"] for i in summary["islands"]}
     assert statuses["kilig"] == "ONLINE" and statuses["tala"] == "REFRESHING"
-
-
-def test_init_drops_the_copied_table_and_columns(client):
-    with connect_db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS island_bot_status (island_id TEXT PRIMARY KEY, is_online INTEGER)")
-        conn.execute("ALTER TABLE islands ADD COLUMN status TEXT NOT NULL DEFAULT 'OFFLINE'")
-        conn.execute("ALTER TABLE islands ADD COLUMN dodo_code TEXT")
-        conn.commit()
-    client.dash.init_dashboard_db()
-    with connect_db() as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        columns = {r[1] for r in conn.execute("PRAGMA table_info(islands)").fetchall()}
-    assert "island_bot_status" not in tables
-    assert not columns & {"status", "visitors", "dodo_code"}
-    assert {"id", "name", "map_url"} <= columns
-
-
-def test_unused_island_metadata_is_retired(client):
-    with connect_db() as conn:
-        conn.execute("CREATE TABLE island_metadata (name TEXT PRIMARY KEY, notes TEXT)")
-        conn.execute("INSERT INTO island_metadata VALUES ('KILIG', 'keep me')")
-        conn.commit()
-    client.dash.init_dashboard_db()
-    with connect_db() as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    assert "island_metadata" not in tables and "island_metadata_legacy" in tables

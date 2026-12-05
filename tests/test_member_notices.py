@@ -106,7 +106,7 @@ def panel(db, monkeypatch):
     from api import control_panel as cp
     from utils import flight_discord, xlog_sync
 
-    cp.init_control_panel_db()
+    database.ensure_schema()
     monkeypatch.setattr(cp, "_get_current_user",
                         lambda: {"user_id": "999", "discord_id": "999", "username": "modname", "is_admin": True})
     monkeypatch.setattr(cp, "require_mod_auth", lambda f: f, raising=False)

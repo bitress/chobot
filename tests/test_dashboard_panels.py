@@ -26,7 +26,7 @@ def client(tmp_path, monkeypatch):
     from api import dashboard as dash
     from utils import dashboard_access
 
-    dash.init_dashboard_db()
+    database.ensure_schema()
     who = {"user": OWNER}
     monkeypatch.setattr(dash, "_dashboard_bearer_user", lambda: who["user"])
     monkeypatch.setattr(dashboard_access, "dashboard_access",

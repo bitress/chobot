@@ -22,15 +22,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import admin_users
-    from utils.unified_auth import _ensure_unified_auth_tables
 
     conn = database.connect_db()
-    _ensure_unified_auth_tables(conn)
-    for col in ("logger_verdict VARCHAR(48)", "logger_detail TEXT"):
-        try:
-            conn.execute(f"ALTER TABLE island_visits ADD COLUMN {col}")
-        except Exception:
-            pass  # the schema already has it
     for uid, provider, pid in ((DISCORD, "discord", DISCORD), (WEB, "patreon", "999")):
         conn.execute("INSERT INTO unified_accounts VALUES (?, 'name', NULL, NULL, ?, 1, 1)", (uid, provider))
         conn.execute(

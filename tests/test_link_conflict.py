@@ -19,11 +19,8 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "_schema_ready", False)
 
     from utils import unified_auth
-    monkeypatch.setattr(unified_auth, "_link_columns_ready", False)
-    monkeypatch.setattr(unified_auth, "_link_columns_retry_at", 0)
 
     conn = database.connect_db()
-    unified_auth._ensure_unified_auth_tables(conn)
     for uid, provider, pid in ((ALICE, "discord", ALICE), (BOB_WEB, "patreon", "p2")):
         conn.execute("INSERT INTO unified_accounts VALUES (?, 'name', NULL, NULL, ?, 1, 1)", (uid, provider))
         conn.execute(

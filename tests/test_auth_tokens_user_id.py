@@ -1,7 +1,5 @@
 """auth_tokens.user_id: sessions are tied to their account, and revoking one user is an indexed DELETE."""
 
-import json
-import time
 
 import pytest
 
@@ -23,8 +21,6 @@ def tokens(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "_schema_ready", False)
 
     from utils import auth_tokens
-    monkeypatch.setattr(auth_tokens, "_user_id_column_ready", False)
-    monkeypatch.setattr(auth_tokens, "_user_id_column_retry_at", 0)
     monkeypatch.setattr(auth_tokens, "_auth_tokens", {})
     yield auth_tokens
     database.get_engine.cache_clear()
@@ -49,24 +45,6 @@ def _link_discord(discord_id, account_id):
 def test_new_session_stores_its_account(tokens):
     tokens.make_auth_token({"user_id": DISCORD_FIRST, "username": "a"})
     assert set(_rows()) == {DISCORD_FIRST}
-
-
-def test_old_table_gets_the_column_and_existing_sessions_are_backfilled(tokens):
-    conn = database.connect_db()
-    conn.execute("DROP TABLE IF EXISTS auth_tokens")  # the current model's table: replace with the old layout
-    conn.execute("CREATE TABLE auth_tokens (token_hash VARCHAR(64) PRIMARY KEY, user_json TEXT NOT NULL, "
-                 "expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)")
-    far = int(time.time()) + 3600
-    conn.execute("INSERT INTO auth_tokens VALUES ('h1', ?, ?, 1)", (json.dumps({"user_id": OTHER}), far))
-    conn.execute("INSERT INTO auth_tokens VALUES ('h2', '{}', ?, 1)", (far,))
-    conn.commit()
-    conn.close()
-
-    tokens.make_auth_token({"user_id": DISCORD_FIRST})
-    rows = _rows()
-    assert rows[OTHER]["token_hash"] == "h1"
-    assert rows[None]["token_hash"] == "h2"   # no user_id in the payload: left empty
-    assert DISCORD_FIRST in rows
 
 
 def test_revoke_by_discord_id_reaches_an_account_that_began_elsewhere(tokens):

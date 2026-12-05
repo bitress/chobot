@@ -24,75 +24,11 @@ def _token_hash(token: str) -> str:
 
 # auth_tokens.user_id: the account a session belongs to (the payload's user_id), indexed, so
 # revoking a user's sessions is one DELETE instead of parsing every row's user_json.
-# Added to existing databases once per process; a failed ALTER (e.g. no privilege) is retried
-# at most every 10 minutes, and until then revocation scans user_json as before.
-_user_id_column_ready = False
-_user_id_column_retry_at = 0.0
-
-
-def _create_index(conn, name: str, columns: str) -> None:
-    """IF NOT EXISTS is SQLite syntax; MySQL rejects it, and rejects a plain CREATE INDEX
-    when the index is already there. Either way, one of the two leaves the index in place."""
-    for sql in (f"CREATE INDEX IF NOT EXISTS {name} ON auth_tokens ({columns})",
-                f"CREATE INDEX {name} ON auth_tokens ({columns})"):
-        try:
-            conn.execute(sql)
-            conn.commit()
-            return
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
 
 
 def _session_user_id(user_data: dict) -> str | None:
     uid = str((user_data or {}).get("user_id") or "").strip() if isinstance(user_data, dict) else ""
     return uid[:128] or None
-
-
-def _ensure_auth_token_table(conn) -> None:
-    global _user_id_column_ready, _user_id_column_retry_at
-    if _user_id_column_ready or time.time() < _user_id_column_retry_at:
-        return
-    _user_id_column_retry_at = time.time() + 600
-    try:
-        conn.execute("SELECT user_id FROM auth_tokens LIMIT 0").fetchall()
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        try:
-            conn.execute("ALTER TABLE auth_tokens ADD COLUMN user_id VARCHAR(128) DEFAULT NULL")
-            conn.commit()
-            logger.info("Added auth_tokens.user_id")
-        except Exception as exc:
-            logger.warning("Could not add auth_tokens.user_id; revocation keeps scanning: %s", exc)
-            return
-    _create_index(conn, "ix_auth_tokens_user_id", "user_id")
-    _backfill_user_ids(conn)
-    _user_id_column_ready = True
-
-
-def _backfill_user_ids(conn) -> None:
-    """Fill user_id on sessions saved before the column existed."""
-    try:
-        rows = conn.execute("SELECT token_hash, user_json FROM auth_tokens WHERE user_id IS NULL").fetchall()
-        filled = 0
-        for row in rows:
-            try:
-                uid = _session_user_id(json.loads(row["user_json"]))
-            except Exception:
-                continue
-            if uid:
-                conn.execute("UPDATE auth_tokens SET user_id = ? WHERE token_hash = ?", (uid, row["token_hash"]))
-                filled += 1
-        conn.commit()
-        if filled:
-            logger.info("Backfilled auth_tokens.user_id on %d session(s)", filled)
-    except Exception as exc:
-        logger.warning("Could not backfill auth_tokens.user_id: %s", exc)
 
 
 def _save_token(token: str, user_data: dict, expires_at: int) -> None:
@@ -101,7 +37,6 @@ def _save_token(token: str, user_data: dict, expires_at: int) -> None:
 
         conn = connect_db()
         try:
-            _ensure_auth_token_table(conn)
             conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
             values = (
                 _token_hash(token),
@@ -109,17 +44,11 @@ def _save_token(token: str, user_data: dict, expires_at: int) -> None:
                 expires_at,
                 int(time.time()),
             )
-            if _user_id_column_ready:
-                conn.execute(
-                    "INSERT INTO auth_tokens (token_hash, user_json, expires_at, created_at, user_id) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (*values, _session_user_id(user_data)),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO auth_tokens (token_hash, user_json, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                    values,
-                )
+            conn.execute(
+                "INSERT INTO auth_tokens (token_hash, user_json, expires_at, created_at, user_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (*values, _session_user_id(user_data)),
+            )
             conn.execute("DELETE FROM auth_tokens WHERE expires_at <= ?", (int(time.time()),))
             conn.commit()
         finally:
@@ -134,7 +63,6 @@ def _load_token(token: str) -> dict | None:
 
         conn = connect_db()
         try:
-            _ensure_auth_token_table(conn)
             row = conn.execute(
                 "SELECT user_json, expires_at FROM auth_tokens WHERE token_hash = ?",
                 (_token_hash(token),),
@@ -205,7 +133,6 @@ def update_auth_user(token: str, user_data: dict) -> None:
 
             conn = connect_db()
             try:
-                _ensure_auth_token_table(conn)
                 row = conn.execute(
                     "SELECT expires_at FROM auth_tokens WHERE token_hash = ?",
                     (_token_hash(token),),
@@ -273,20 +200,10 @@ def revoke_user_auth_tokens(discord_id: int | str) -> int:
 
         conn = connect_db()
         try:
-            _ensure_auth_token_table(conn)
             account_ids = _account_ids_for(conn, did)
-            if _user_id_column_ready:
-                ph = ",".join("?" * len(account_ids))
-                hashes = [r["token_hash"] for r in conn.execute(
-                    f"SELECT token_hash FROM auth_tokens WHERE user_id IN ({ph})", tuple(account_ids)).fetchall()]
-            else:
-                hashes = []
-                for row in conn.execute("SELECT token_hash, user_json FROM auth_tokens").fetchall():
-                    try:
-                        if _payload_matches_discord_id(json.loads(row["user_json"]), did):
-                            hashes.append(row["token_hash"])
-                    except Exception:
-                        continue
+            ph = ",".join("?" * len(account_ids))
+            hashes = [r["token_hash"] for r in conn.execute(
+                f"SELECT token_hash FROM auth_tokens WHERE user_id IN ({ph})", tuple(account_ids)).fetchall()]
             for h in hashes:
                 conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (h,))
             if hashes:
@@ -318,7 +235,6 @@ def revoke_auth_token(token: str) -> None:
 
         conn = connect_db()
         try:
-            _ensure_auth_token_table(conn)
             conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (_token_hash(token),))
             conn.commit()
         finally:

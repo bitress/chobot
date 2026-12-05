@@ -627,6 +627,11 @@ def main():
         logger.critical(f"[CONFIG] Configuration error: {e}")
         sys.exit(1)
 
+    # ---- Database schema: run pending migrations (migrations/versions) before any service starts
+    from utils.database import ensure_schema
+    logger.info("[DB] Applying schema migrations...")
+    ensure_schema()
+
     # ---- Init shared data manager ------------------------------------------
     logger.info("[DATA] Initializing data manager...")
     data_manager = DataManager(

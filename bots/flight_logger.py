@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ui import View, UserSelect, Select, button
 from utils.config import Config
-from utils.database import connect_async_db, get_backend
+from utils.database import connect_async_db
 from utils.helpers import clean_text
 from utils import island_access
 from utils.flight_matching import (
@@ -180,201 +180,6 @@ def resolve_authorized_ambiguous_member(ambiguous_members: list, authorized_targ
         None,
     )
 
-
-_SQLITE_AUTOINCREMENT_TABLES = {
-    "island_visits": """
-        CREATE TABLE island_visits (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ign TEXT NOT NULL,
-            origin_island TEXT NOT NULL,
-            destination TEXT NOT NULL,
-            user_id INTEGER,
-            guild_id INTEGER,
-            authorized INTEGER NOT NULL DEFAULT 0,
-            timestamp INTEGER NOT NULL,
-            island_type TEXT NOT NULL DEFAULT 'sub',
-            has_island_access INTEGER NOT NULL DEFAULT 0
-        )
-    """,
-    "warnings": """
-        CREATE TABLE warnings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            guild_id INTEGER,
-            reason TEXT,
-            mod_id INTEGER,
-            timestamp INTEGER,
-            visit_id INTEGER REFERENCES island_visits(id),
-            action_type TEXT NOT NULL DEFAULT 'WARN',
-            r1_reminder_sent INTEGER NOT NULL DEFAULT 0
-        )
-    """,
-    "dodo_reveal_messages": """
-        CREATE TABLE dodo_reveal_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            island_clean TEXT NOT NULL,
-            channel_id TEXT,
-            message_url TEXT NOT NULL,
-            username TEXT,
-            nickname TEXT,
-            created_at INTEGER NOT NULL,
-            source VARCHAR(16) DEFAULT NULL
-        )
-    """,
-    "member_identity_events": """
-        CREATE TABLE member_identity_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            guild_id INTEGER,
-            event_type TEXT NOT NULL,
-            old_display_name TEXT,
-            new_display_name TEXT,
-            created_at INTEGER NOT NULL
-        )
-    """,
-}
-
-
-async def _repair_sqlite_autoincrement_table(db, table_name: str, create_sql: str) -> None:
-    """Rebuild old SQLAlchemy-created BIGINT PK tables as SQLite INTEGER rowid tables."""
-    cur = await db.execute(f"PRAGMA table_info({table_name})")
-    rows = await cur.fetchall()
-    if not rows:
-        return
-
-    id_col = next((row for row in rows if row[1] == "id"), None)
-    if id_col and str(id_col[2]).upper() == "INTEGER" and int(id_col[5] or 0) == 1:
-        return
-
-    backup_name = f"{table_name}__bad_autoinc"
-    backup_cur = await db.execute(f"PRAGMA table_info({backup_name})")
-    if await backup_cur.fetchall():
-        await db.execute(f"DROP TABLE {backup_name}")
-
-    await db.execute(f"ALTER TABLE {table_name} RENAME TO {backup_name}")
-    await db.execute(create_sql)
-
-    old_cols_cur = await db.execute(f"PRAGMA table_info({backup_name})")
-    new_cols_cur = await db.execute(f"PRAGMA table_info({table_name})")
-    old_cols = {row[1] for row in await old_cols_cur.fetchall()}
-    new_cols = [row[1] for row in await new_cols_cur.fetchall()]
-    shared_cols = [col for col in new_cols if col in old_cols]
-    if shared_cols:
-        cols_sql = ", ".join(shared_cols)
-        await db.execute(f"INSERT INTO {table_name} ({cols_sql}) SELECT {cols_sql} FROM {backup_name}")
-
-    await db.execute(f"DROP TABLE {backup_name}")
-    logger.warning(f"[FLIGHT] Repaired SQLite autoincrement table: {table_name}")
-
-
-async def _repair_sqlite_autoincrement_tables(db) -> None:
-    if get_backend() != "sqlite":
-        return
-    for table_name, create_sql in _SQLITE_AUTOINCREMENT_TABLES.items():
-        await _repair_sqlite_autoincrement_table(db, table_name, create_sql)
-
-
-async def _ensure_mysql_autoincrement_tables(db) -> None:
-    if get_backend() != "mysql":
-        return
-    for table_name in _SQLITE_AUTOINCREMENT_TABLES:
-        try:
-            await db.execute(f"ALTER TABLE {table_name} MODIFY COLUMN id BIGINT NOT NULL AUTO_INCREMENT")
-        except Exception as exc:
-            logger.debug(f"[FLIGHT] MySQL auto-increment check skipped for {table_name}: {exc}")
-
-
-# --- DATABASE HELPERS ---
-async def init_db():
-    """Upgrade older databases: add newer columns and fix defaults (tables are declared in utils/db_models.py)."""
-    async with connect_async_db() as db:
-        await _repair_sqlite_autoincrement_tables(db)
-        # Migrate existing databases: add visit_id column if it doesn't exist
-        try:
-            await db.execute("ALTER TABLE warnings ADD COLUMN visit_id INTEGER REFERENCES island_visits(id)")
-        except Exception:
-            pass  # Column already exists
-        # Migrate existing databases: add action_type column if it doesn't exist
-        try:
-            await db.execute("ALTER TABLE warnings ADD COLUMN action_type TEXT NOT NULL DEFAULT 'WARN'")
-        except Exception:
-            pass  # Column already exists
-        # Migrate existing databases: add r1_reminder_sent column if it doesn't exist
-        try:
-            await db.execute("ALTER TABLE warnings ADD COLUMN r1_reminder_sent INTEGER NOT NULL DEFAULT 0")
-        except Exception:
-            pass  # Column already exists
-        # Migrate existing databases: add island_type column if it doesn't exist
-        try:
-            await db.execute("ALTER TABLE island_visits ADD COLUMN island_type TEXT NOT NULL DEFAULT 'sub'")
-        except Exception:
-            pass  # Column already exists
-        # Migrate existing databases: add has_island_access column if it doesn't exist
-        try:
-            await db.execute("ALTER TABLE island_visits ADD COLUMN has_island_access INTEGER NOT NULL DEFAULT 0")
-        except Exception:
-            pass  # Column already exists
-        try:
-            await db.execute(
-                "ALTER TABLE island_visits ADD COLUMN review_status "
-                "VARCHAR(32) NOT NULL DEFAULT 'pending'"
-            )
-        except Exception:
-            pass  # Column already exists
-        # Why the flight logger authorised or flagged a visit (shown on the web dashboard)
-        for col_sql in (
-            "ALTER TABLE island_visits ADD COLUMN logger_verdict VARCHAR(48) DEFAULT NULL",
-            "ALTER TABLE island_visits ADD COLUMN logger_detail TEXT DEFAULT NULL",
-            # The #flight-logs alert for this visit, so web resolutions can update it
-            "ALTER TABLE island_visits ADD COLUMN alert_channel_id VARCHAR(32) DEFAULT NULL",
-            "ALTER TABLE island_visits ADD COLUMN alert_message_id VARCHAR(32) DEFAULT NULL",
-            # Who pressed Investigate (Discord) or claimed the flight on the web, and when
-            "ALTER TABLE island_visits ADD COLUMN investigating_by VARCHAR(64) DEFAULT NULL",
-            "ALTER TABLE island_visits ADD COLUMN investigating_at INTEGER DEFAULT NULL",
-        ):
-            try:
-                await db.execute(col_sql)
-            except Exception:
-                pass  # Column already exists
-        if get_backend() == "mysql":
-            try:
-                await db.execute(
-                    "UPDATE island_visits SET review_status = "
-                    "CASE WHEN authorized = 1 THEN 'authorised' ELSE 'pending' END "
-                    "WHERE review_status IS NULL OR review_status = ''"
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[FLIGHT] Could not backfill empty island_visits.review_status values: %s",
-                    exc,
-                )
-            try:
-                await db.execute(
-                    "ALTER TABLE island_visits MODIFY COLUMN has_island_access INTEGER NOT NULL DEFAULT 0"
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[FLIGHT] Could not normalize island_visits.has_island_access default: %s",
-                    exc,
-                )
-            try:
-                await db.execute(
-                    "ALTER TABLE island_visits MODIFY COLUMN review_status "
-                    "VARCHAR(32) NOT NULL DEFAULT 'pending'"
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[FLIGHT] Could not normalize island_visits.review_status default: %s",
-                    exc,
-                )
-        # Where the reveal happened ('website' or 'discord'); NULL for rows logged before tracking
-        try:
-            await db.execute("ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL")
-        except Exception:
-            pass  # Column already exists
-        await _ensure_mysql_autoincrement_tables(db)
-        await db.commit()
 
 # Reason texts are shared with the web dashboard (utils/flight_discord.py)
 from utils.flight_discord import DEFAULT_REASON_TEXT, REASON_TEMPLATES  # noqa: E402
@@ -3298,7 +3103,6 @@ class FlightLoggerCog(commands.Cog):
             await interaction.followup.send(f"System Error: {e}", ephemeral=True)
 
     async def cog_load(self):
-        await init_db()
         self.bot.add_view(TravelerActionView(bot=self.bot))
         self.bot.add_view(VerifiedFlightFlagView(bot=self.bot))
         register_flight_event_listener(self._on_sysbot_flight_event)
@@ -6189,9 +5993,6 @@ class FreeFlightCog(commands.Cog, name="FreeFlightLogger"):
 
     def __init__(self, bot):
         self.bot = bot
-
-    async def cog_load(self):
-        await init_db()
 
     @commands.Cog.listener()
     async def on_message(self, message):

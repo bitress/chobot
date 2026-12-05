@@ -21,7 +21,7 @@ def client(tmp_path, monkeypatch):
 
     from api import dashboard as dash
 
-    dash.init_dashboard_db()
+    database.ensure_schema()
     who = {"user": OWNER}
     monkeypatch.setattr(dash, "_dashboard_bearer_user", lambda: who["user"])
     # No real git, pip or restarts in tests

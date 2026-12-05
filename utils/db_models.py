@@ -1,9 +1,9 @@
 """SQLAlchemy models for ChoBot's application database.
 
-Every table the app uses is declared here; utils/database.py ensure_schema() creates missing ones.
-
-Code must not CREATE TABLE on its own. Columns added after a table first shipped are listed here too,
-and still added to older databases by the ALTER TABLE migrations next to the code that uses them.
+Every table the app uses is declared here. Changing one needs a migration as well: edit the model,
+then run `alembic revision --autogenerate -m "..."` and check the file it writes (migrations/README.md).
+utils/database.py ensure_schema() applies pending migrations at startup. Code must not create or
+alter tables on its own (tests/test_schema_single_source.py).
 """
 
 from __future__ import annotations

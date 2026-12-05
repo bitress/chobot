@@ -20,15 +20,9 @@ logger = logging.getLogger("DropBotCog")
 # ─── Database helpers (all synchronous; call through asyncio.to_thread) ────────
 
 def _init_tables() -> None:
-    """Upgrade older tables and prune old logs (tables are declared in utils/db_models.py)."""
+    """Prune old logs and stale carts / wizard states."""
     try:
         with connect_db() as conn:
-            # Where the reveal happened ('website' or 'discord'); NULL for rows logged before tracking
-            with contextlib.suppress(Exception):
-                conn.execute("ALTER TABLE dodo_reveal_messages ADD COLUMN source VARCHAR(16) DEFAULT NULL")
-            # House (1-10) the wizard uses for the placeholder and the swap; added after the table shipped.
-            with contextlib.suppress(Exception):
-                conn.execute("ALTER TABLE sanrio_wizard_state ADD COLUMN plot INTEGER")
             # Prune old logs (>30 days) and stale wizard states (>24h)
             with contextlib.suppress(Exception):
                 conn.execute("DELETE FROM island_drops_log WHERE created_at < datetime('now', '-30 days')")
