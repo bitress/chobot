@@ -6,6 +6,7 @@ from datetime import datetime
 import pytest
 from flask import Flask
 
+from conftest import raw
 from utils import database
 from utils.config import Config
 
@@ -16,12 +17,7 @@ FULL_MOD = {"user_id": "111", "username": "mod", "is_admin": False, "dashboard_a
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import dashboard as dash
     from utils import dashboard_access
@@ -38,7 +34,6 @@ def client(tmp_path, monkeypatch):
     c = app.test_client()
     c.who, c.dash = who, dash
     yield c
-    database.get_engine.cache_clear()
 
 
 # ---------------------------------------------------------------- island health
@@ -98,7 +93,7 @@ def _seed_audit(dash, n=5):
     for i in range(n):
         db.execute(
             "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, ip_address, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (str(i % 2), f"mod_{i % 2}", "island_reset" if i % 2 else "SETTING_SAVE", f"T{i}", '{"k": "v%d"}' % i, "1.2.3.4", 1000 + i),
         )
     db.commit()
@@ -170,39 +165,33 @@ def test_drop_log_timestamps_from_either_backend():
 
 # ---------------------------------------------------------------- legacy table migration
 
+def _columns(table: str) -> list[str]:
+    return [r[0] for r in raw(f"SHOW COLUMNS FROM {table}")]
+
+
+def _has_table(table: str) -> bool:
+    return bool(raw("SHOW TABLES LIKE %s", (table,)))
+
+
 @pytest.mark.parametrize("legacy_rows", [0, 1])
-def test_legacy_incident_table_is_replaced(tmp_path, monkeypatch, legacy_rows):
-    import sqlite3
-
-    path = tmp_path / "legacy.db"
-    con = sqlite3.connect(path)
-    con.execute("CREATE TABLE incident_workflow (id INTEGER PRIMARY KEY, incident_id TEXT, island_name TEXT NOT NULL, "
-                "reason TEXT, status TEXT, assigned_to TEXT, created_at INTEGER NOT NULL, resolved_at INTEGER)")
+def test_legacy_incident_table_is_replaced(scratch_db, legacy_rows):
+    raw("CREATE TABLE incident_workflow (id BIGINT AUTO_INCREMENT PRIMARY KEY, incident_id VARCHAR(64), "
+        "island_name VARCHAR(128) NOT NULL, reason TEXT, status VARCHAR(32), assigned_to VARCHAR(64), "
+        "created_at BIGINT NOT NULL, resolved_at BIGINT)")
     if legacy_rows:
-        con.execute("INSERT INTO incident_workflow (incident_id, island_name, created_at) VALUES ('x', 'A', 1)")
-    con.commit()
-    con.close()
+        raw("INSERT INTO incident_workflow (incident_id, island_name, created_at) VALUES ('x', 'A', 1)")
 
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(path), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
-    try:
-        conn = database.connect_db()
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(incident_workflow)").fetchall()]
-        legacy = conn.execute("SELECT name FROM sqlite_master WHERE name = 'incident_workflow_legacy'").fetchall()
-        conn.close()
-    finally:
-        database.get_engine.cache_clear()
+    database.connect_db().close()   # the first connection runs the migration
+
+    cols = _columns("incident_workflow")
     assert "source_kind" in cols and "incident_id" not in cols
-    assert bool(legacy) == bool(legacy_rows)
+    assert _has_table("incident_workflow_legacy") == bool(legacy_rows)
 
 
 def test_incident_list_reflects_workflow(client):
     db = client.dash.get_db()
     db.execute("INSERT INTO island_visits (ign, origin_island, destination, user_id, authorized, timestamp, has_island_access, island_type) "
-               "VALUES ('Zed', 'Zz', 'ALPHA', '99', 0, ?, 1, 'sub')", (int(time.time()),))
+               "VALUES ('Zed', 'Zz', 'ALPHA', '99', 0, %s, 1, 'sub')", (int(time.time()),))
     db.commit()
     db.close()
     data = client.get("/dashboard/api/incidents").get_json()
@@ -217,40 +206,22 @@ def test_incident_list_reflects_workflow(client):
 
 
 @pytest.mark.parametrize("legacy_rows", [0, 1])
-def test_legacy_login_table_is_replaced(tmp_path, monkeypatch, legacy_rows):
+def test_legacy_login_table_is_replaced(scratch_db, legacy_rows):
     """The old ORM layout (logged_in_at, no account_name) is moved aside so sign-ins can be saved."""
-    import sqlite3
-
-    path = tmp_path / "legacy_login.db"
-    con = sqlite3.connect(path)
-    con.execute("CREATE TABLE website_login_events (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, roles TEXT NOT NULL, "
-                "highest_role TEXT, logged_in_at INTEGER NOT NULL, session_id TEXT)")
+    raw("CREATE TABLE website_login_events (id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id VARCHAR(64) NOT NULL, "
+        "roles TEXT NOT NULL, highest_role VARCHAR(64), logged_in_at BIGINT NOT NULL, session_id VARCHAR(128))")
     if legacy_rows:
-        con.execute("INSERT INTO website_login_events (user_id, roles, logged_in_at) VALUES ('1', '[]', 5)")
-    con.commit()
-    con.close()
+        raw("INSERT INTO website_login_events (user_id, roles, logged_in_at) VALUES ('1', '[]', 5)")
 
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(path), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
-    try:
-        from api.flask_api import _record_website_login
+    from api.flask_api import _record_website_login
 
-        conn = database.connect_db()
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(website_login_events)").fetchall()]
-        legacy = conn.execute("SELECT name FROM sqlite_master WHERE name = 'website_login_events_legacy'").fetchall()
-        conn.close()
-        assert "account_name" in cols and "logged_in_at" not in cols
-        assert bool(legacy) == bool(legacy_rows)
+    database.connect_db().close()   # the first connection runs the migration
+    cols = _columns("website_login_events")
+    assert "account_name" in cols and "logged_in_at" not in cols
+    assert _has_table("website_login_events_legacy") == bool(legacy_rows)
 
-        # The real writer now succeeds against the new table
-        _record_website_login({"user_id": "42", "provider": "patreon", "account_name": "x", "roles": [],
-                               "created_at": "2026-12-01T00:00:00Z"})
-        conn = database.connect_db()
-        saved = conn.execute("SELECT user_id, provider, account_name, created_at FROM website_login_events").fetchall()
-        conn.close()
-        assert [tuple(r) for r in saved] == [("42", "patreon", "x", "2026-12-01T00:00:00Z")]
-    finally:
-        database.get_engine.cache_clear()
+    # The real writer now succeeds against the new table
+    _record_website_login({"user_id": "42", "provider": "patreon", "account_name": "x", "roles": [],
+                           "created_at": "2026-12-01T00:00:00Z"})
+    saved = raw("SELECT user_id, provider, account_name, created_at FROM website_login_events")
+    assert [tuple(r) for r in saved] == [("42", "patreon", "x", "2026-12-01T00:00:00Z")]

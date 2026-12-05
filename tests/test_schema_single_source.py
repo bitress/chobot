@@ -11,8 +11,7 @@ from utils.db_models import Base
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP_DIRS = ("api", "bots", "utils")
-# The one-off SQLite -> MySQL copy tool builds tables from whatever the source database holds
-ALLOWED = {"utils/db_migration.py"}
+ALLOWED: set[str] = set()
 
 
 def _app_files():

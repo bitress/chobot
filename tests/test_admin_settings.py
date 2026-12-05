@@ -16,24 +16,12 @@ BASE = "/api/control-panel/settings"
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
-    conn = connect_db()
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS dashboard_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "actor_user_id TEXT, actor_name TEXT, action TEXT NOT NULL, target TEXT, details TEXT NOT NULL, "
-        "ip_address TEXT, created_at INTEGER NOT NULL)"
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?)", ("ad_provider", "adsense"))
-    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?)", ("maintenance_mode", "false"))
-    conn.commit()
-    conn.close()
+    from utils import settings_store
+    with connect_db() as conn:
+        settings_store.put(conn, "ad_provider", "adsense")
+        settings_store.put(conn, "maintenance_mode", "false")
 
     from api import admin_settings as mod
 
@@ -46,7 +34,6 @@ def client(tmp_path, monkeypatch):
     c.who = who
     c.mod = mod
     yield c
-    database.get_engine.cache_clear()
 
 
 def _audit_rows():
@@ -61,8 +48,8 @@ def _audit_rows():
 def _value(key):
     conn = connect_db()
     try:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row[0] if row else None
+        from utils import settings_store
+        return settings_store.get(conn, key)
     finally:
         conn.close()
 

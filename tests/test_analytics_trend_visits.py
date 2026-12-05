@@ -11,11 +11,6 @@ from utils.config import Config
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import dashboard as dash
 
@@ -24,7 +19,6 @@ def client(tmp_path, monkeypatch):
     app.secret_key = "test"
     app.register_blueprint(dash.dashboard, url_prefix="/dashboard")
     yield app.test_client(), dash
-    database.get_engine.cache_clear()
 
 
 def _today(dash):
@@ -47,7 +41,7 @@ def test_trend_includes_daily_visits(client):
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS site_visit_daily (day VARCHAR(10) PRIMARY KEY, visits INTEGER NOT NULL DEFAULT 0)")
         for offset, n in ((0, 40), (2, 15), (10, 999)):  # the 10-days-ago row is outside a 7-day range
-            conn.execute("INSERT INTO site_visit_daily (day, visits) VALUES (?, ?)", ((today - timedelta(days=offset)).isoformat(), n))
+            conn.execute("INSERT INTO site_visit_daily (day, visits) VALUES (%s, %s)", ((today - timedelta(days=offset)).isoformat(), n))
         conn.commit()
     finally:
         conn.close()

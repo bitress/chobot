@@ -11,12 +11,7 @@ from utils.config import Config
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import announcements as ann
 
@@ -30,7 +25,6 @@ def client(tmp_path, monkeypatch):
     c = app.test_client()
     c.who = who
     yield c
-    database.get_engine.cache_clear()
 
 
 def entry(**over):
@@ -118,7 +112,7 @@ def test_writes_are_audited(client):
     conn = database.connect_db()
     try:
         rows = conn.execute(
-            "SELECT action, target, details FROM dashboard_audit_events WHERE target = ? ORDER BY id",
+            "SELECT action, target, details FROM dashboard_audit_events WHERE target = %s ORDER BY id",
             ("announcement:trip_planner_v1",),
         ).fetchall()
     finally:

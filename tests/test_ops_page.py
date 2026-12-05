@@ -12,12 +12,7 @@ OTHER_ADMIN = {"user_id": "660198924946243609", "username": "other", "is_admin":
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import dashboard as dash
 
@@ -38,7 +33,6 @@ def client(tmp_path, monkeypatch):
     c = app.test_client()
     c.who, c.calls = who, calls
     yield c
-    database.get_engine.cache_clear()
 
 
 OWNER_ONLY = [
@@ -50,8 +44,6 @@ OWNER_ONLY = [
     ("get", "/dashboard/api/backups/x.db"),
     ("post", "/dashboard/api/database/maintenance"),
     ("post", "/dashboard/api/maintenance-mode"),
-    ("get", "/dashboard/api/mariadb-migration/status"),
-    ("post", "/dashboard/api/mariadb-migration"),
     ("post", "/dashboard/api/update"),
 ]
 

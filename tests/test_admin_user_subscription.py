@@ -20,12 +20,7 @@ BOOSTER_ROLE = "760256226448638006"
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import admin_users, control_panel
 
@@ -39,10 +34,10 @@ def env(tmp_path, monkeypatch):
         (WEB, "patreon", "p1", ["ChoSoup"], now - 600),
         (STALE, "twitch", "t1", ["ChoTato Club"], now - 7 * 86400),
     ):
-        conn.execute("INSERT INTO unified_accounts VALUES (?, 'name', NULL, NULL, ?, 1, 1)", (uid, provider))
+        conn.execute("INSERT INTO unified_accounts VALUES (%s, 'name', NULL, NULL, %s, 1, 1)", (uid, provider))
         conn.execute(
             "INSERT INTO user_provider_links (provider, provider_user_id, unified_user_id, roles_json, tier_checked_at, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, 1)",
+            "created_at, updated_at) VALUES (%s, %s, %s, %s, %s, 1, 1)",
             (provider, pid, uid, json.dumps(roles), checked))
     conn.commit()
     conn.close()
@@ -53,7 +48,6 @@ def env(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(admin_users.admin_users_bp)
     yield app.test_client(), now
-    database.get_engine.cache_clear()
 
 
 def test_list_shows_tier_and_filters_subscribers(env):

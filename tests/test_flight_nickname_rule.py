@@ -17,21 +17,15 @@ GUILD_ID = 42
 
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
     conn = connect_db()
     yield conn
     conn.close()
-    database.get_engine.cache_clear()
 
 
 def _visit(conn, ign, *, review_status, ts, user_id=MEMBER_ID, authorized=1, destination="Likha"):
     cur = conn.execute(
         "INSERT INTO island_visits (ign, origin_island, destination, user_id, guild_id, authorized, "
-        "timestamp, island_type, has_island_access, review_status) VALUES (?, ?, ?, ?, ?, ?, ?, 'sub', 1, ?)",
+        "timestamp, island_type, has_island_access, review_status) VALUES (%s, %s, %s, %s, %s, %s, %s, 'sub', 1, %s)",
         (ign, "Alpyra", destination, int(user_id), GUILD_ID, authorized, ts, review_status),
     )
     conn.commit()
@@ -127,7 +121,7 @@ def test_web_prior_ignores_flags_and_never_skips_the_checks(web):
     verdict, _detail, user_id = cp._match_flight_like_logger(db_conn, flight)
     assert verdict == "unknown_traveler" and user_id is None, "a flagged visit must not link the member"
 
-    db_conn.execute("UPDATE island_visits SET review_status = 'authorised' WHERE id = ?", (flagged,))
+    db_conn.execute("UPDATE island_visits SET review_status = 'authorised' WHERE id = %s", (flagged,))
     db_conn.commit()
     verdict, detail, user_id = cp._match_flight_like_logger(db_conn, flight)
     # Admitted earlier: linked, but as a fallback match the caller still checks the nickname

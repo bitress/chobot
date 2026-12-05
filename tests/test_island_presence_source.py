@@ -12,12 +12,7 @@ KILIG_LIVE = {"is_online": True, "is_refreshing_dodo": False, "is_dodo_valid": T
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
     monkeypatch.setattr(sysbot_telemetry, "_TELEMETRY_CACHE", {
         "kilig": dict(KILIG_LIVE),
         "tala": {"is_online": True, "is_refreshing_dodo": True},
@@ -33,7 +28,6 @@ def client(tmp_path, monkeypatch):
     c.dash = dash
     c.auth = {"Authorization": "Bearer s3cret"}
     yield c
-    database.get_engine.cache_clear()
 
 
 def test_live_fields_from_telemetry(client):

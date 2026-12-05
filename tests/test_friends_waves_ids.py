@@ -13,11 +13,6 @@ BOB2 = {"user_id": "333333333333333333", "username": "bob", "nickname": "Other B
 
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import flask_api
     monkeypatch.setattr(flask_api, "_friends_table_ready", False)
@@ -43,7 +38,6 @@ def api(tmp_path, monkeypatch):
 
     c.as_user, c.beat, c.roster_id, c.mod = as_user, beat, roster_id, flask_api
     yield c
-    database.get_engine.cache_clear()
 
 
 def _sql(sql, params=()):
@@ -119,16 +113,16 @@ def test_wave_at_someone_gone_is_refused(api):
     assert r.status_code == 404
 
 
-def test_old_friends_table_is_converted(api):
+def test_old_friends_table_is_converted(scratch_db, api):
     for uid, name in ((BOB["user_id"], "Bob"), ("444", "twin"), ("555", "twin")):
         _sql("INSERT INTO unified_accounts (unified_user_id, primary_username, primary_provider, created_at, updated_at) "
-             "VALUES (?, ?, 'discord', 0, 0)", (uid, name))
+             "VALUES (%s, %s, 'discord', 0, 0)", (uid, name))
     # An older database: friends keyed by username (the old waves layout is the migration's job)
     _sql("DROP TABLE user_friends")
     _sql("CREATE TABLE user_friends (user_id VARCHAR(64) NOT NULL, friend_username VARCHAR(255) NOT NULL, "
          "created_at INTEGER NOT NULL, PRIMARY KEY (user_id, friend_username))")
     for name in ("bob", "twin", "ghost"):
-        _sql("INSERT INTO user_friends VALUES (?, ?, 5)", (ALICE["user_id"], name))
+        _sql("INSERT INTO user_friends VALUES (%s, %s, 5)", (ALICE["user_id"], name))
 
     assert api.as_user(ALICE).get("/api/user/friends").get_json()["friends"] == ["bob"]
     # "twin" is two accounts and "ghost" none: both stay behind in the legacy table

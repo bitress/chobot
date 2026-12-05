@@ -14,16 +14,10 @@ OTHER = "333333333333333333"
 
 @pytest.fixture()
 def tokens(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from utils import auth_tokens
     monkeypatch.setattr(auth_tokens, "_auth_tokens", {})
     yield auth_tokens
-    database.get_engine.cache_clear()
 
 
 def _rows():
@@ -37,7 +31,7 @@ def _rows():
 def _link_discord(discord_id, account_id):
     conn = database.connect_db()
     conn.execute("INSERT INTO user_provider_links (provider, provider_user_id, unified_user_id, created_at, updated_at) "
-                 "VALUES ('discord', ?, ?, 0, 0)", (discord_id, account_id))
+                 "VALUES ('discord', %s, %s, 0, 0)", (discord_id, account_id))
     conn.commit()
     conn.close()
 

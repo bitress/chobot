@@ -14,26 +14,21 @@ WEB = "cp_usr_abc"
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import admin_users
 
     conn = database.connect_db()
     for uid, provider, pid in ((DISCORD, "discord", DISCORD), (WEB, "patreon", "999")):
-        conn.execute("INSERT INTO unified_accounts VALUES (?, 'name', NULL, NULL, ?, 1, 1)", (uid, provider))
+        conn.execute("INSERT INTO unified_accounts VALUES (%s, 'name', NULL, NULL, %s, 1, 1)", (uid, provider))
         conn.execute(
             "INSERT INTO user_provider_links (provider, provider_user_id, unified_user_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, 1, 1)", (provider, pid, uid))
+            "VALUES (%s, %s, %s, 1, 1)", (provider, pid, uid))
 
     def visit(ign, dest, ts, user_id=None, status="authorised", detail=None):
         cur = conn.execute(
             "INSERT INTO island_visits (ign, origin_island, destination, user_id, authorized, timestamp, island_type, "
-            "has_island_access, review_status, logger_detail) VALUES (?, 'Home', ?, ?, 1, ?, 'sub', 1, ?, ?)",
+            "has_island_access, review_status, logger_detail) VALUES (%s, 'Home', %s, %s, 1, %s, 'sub', 1, %s, %s)",
             (ign, dest, user_id, ts, status, json.dumps(detail) if detail else None))
         return cur.lastrowid
 
@@ -41,7 +36,7 @@ def client(tmp_path, monkeypatch):
     visit("Bit", "MANGO", 200, user_id=int(DISCORD), status="actioned")
     visit("Bit", "KIWI", 300, user_id=None)  # same IGN, someone else: must not count
     visit("Webby", "PEACH", 400, detail={"member": {"id": WEB, "name": "Webby"}})
-    conn.execute("INSERT INTO warnings (user_id, reason, timestamp, visit_id, action_type) VALUES (?, 'x', 1, ?, 'WARN')",
+    conn.execute("INSERT INTO warnings (user_id, reason, timestamp, visit_id, action_type) VALUES (%s, 'x', 1, %s, 'WARN')",
                  (int(DISCORD), ids[0]))
     conn.commit()
     conn.close()
@@ -54,7 +49,6 @@ def client(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(admin_users.admin_users_bp)
     yield app.test_client(), ids
-    database.get_engine.cache_clear()
 
 
 def test_discord_account_history_and_summary(client):
@@ -103,14 +97,14 @@ def test_moderation_states_warnings_and_reveals(client):
     now = int(__import__("time").time())
     conn = _db()
     ins = ("INSERT INTO user_moderation_status (user_id, discord_id, action_type, reason, mod_id, created_at, expires_at, "
-           "is_active, reverted_at, reverted_by) VALUES (?, ?, ?, ?, 'm', ?, ?, ?, ?, ?)")
+           "is_active, reverted_at, reverted_by) VALUES (%s, %s, %s, %s, 'm', %s, %s, %s, %s, %s)")
     conn.execute(ins, (DISCORD, DISCORD, "timeout", "spam", now - 50, now + 3600, 1, None, None))
     conn.execute(ins, (DISCORD, DISCORD, "timeout", "old", now - 9000, now - 10, 1, None, None))
     conn.execute(ins, (DISCORD, DISCORD, "ban", "oops", now - 99999, None, 0, now - 5000, "mod_b"))
-    conn.execute("INSERT INTO warnings (web_user_id, reason, timestamp, action_type) VALUES (?, 'web warn', 5, 'WARN')", (WEB,))
+    conn.execute("INSERT INTO warnings (web_user_id, reason, timestamp, action_type) VALUES (%s, 'web warn', 5, 'WARN')", (WEB,))
     # KIWI reveal at 100: they land at 100 (ids[0]); an unlinked "Bit" lands at 300, inside the 40-min window
-    conn.execute("INSERT INTO dodo_reveal_messages (user_id, island_clean, message_url, created_at, source) VALUES (?, 'kiwi', 'u', 100, 'website')", (DISCORD,))
-    conn.execute("INSERT INTO dodo_reveal_messages (user_id, island_clean, message_url, created_at, source) VALUES (?, 'peach', 'u', 390, 'discord')", (DISCORD,))
+    conn.execute("INSERT INTO dodo_reveal_messages (user_id, island_clean, message_url, created_at, source) VALUES (%s, 'kiwi', 'u', 100, 'website')", (DISCORD,))
+    conn.execute("INSERT INTO dodo_reveal_messages (user_id, island_clean, message_url, created_at, source) VALUES (%s, 'peach', 'u', 390, 'discord')", (DISCORD,))
     conn.commit()
     conn.close()
 
@@ -138,7 +132,7 @@ def test_sign_ins_hide_ip_unless_owner(client, monkeypatch):
         ("twitch", "bitty", "Mozilla/5.0 (Windows NT 10.0) Firefox/121"),
     )):
         conn.execute("INSERT INTO website_login_events (user_id, provider, roles, is_admin, is_mod, ip_address, "
-                     "user_agent, account_name, created_at) VALUES (?, ?, '[]', 0, 0, ?, ?, ?, ?)",
+                     "user_agent, account_name, created_at) VALUES (%s, %s, '[]', 0, 0, %s, %s, %s, %s)",
                      (DISCORD, provider, f"10.0.0.{i}", ua, account, f"1970-01-01T00:16:4{i}Z"))
     conn.commit()
     conn.close()

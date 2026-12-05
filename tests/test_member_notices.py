@@ -13,12 +13,7 @@ ACCOUNT_ID = "cp_usr_abc"
 
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
     monkeypatch.setattr(Config, "DASHBOARD_SECRET", "s3cret", raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
     conn = connect_db()
     conn.execute(
         "CREATE TABLE IF NOT EXISTS user_in_app_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, "
@@ -31,7 +26,6 @@ def db(tmp_path, monkeypatch):
     accounts = {}
     monkeypatch.setattr(website_identity, "load_website_account", lambda uid: accounts.get(str(uid)))
     yield accounts
-    database.get_engine.cache_clear()
 
 
 def _rows():
@@ -113,7 +107,7 @@ def panel(db, monkeypatch):
     monkeypatch.setattr(cp, "_sync_action_to_discord", lambda **_: None)
     monkeypatch.setattr(xlog_sync, "post_xlog_event_async", lambda *a, **k: None)
     monkeypatch.setattr(flight_discord, "warn_count", lambda *a, **k: 1, raising=False)
-    # Removing Island Access opens a second connection, which waits on SQLite's write lock
+    # Removing Island Access opens a second connection: not under test here
     from utils import discord_membership
     monkeypatch.setattr(discord_membership, "revoke_sub_rules_acceptance", lambda *a, **k: True)
     monkeypatch.setattr(discord_membership, "snapshot_sub_rules_acceptance", lambda *a, **k: None, raising=False)
@@ -125,16 +119,6 @@ def panel(db, monkeypatch):
 def test_website_warn_reaches_a_discord_members_bell(panel):
     client, cp = panel
     conn = connect_db()
-    # Columns the flight logger adds at runtime
-    for table, cols in {
-        "island_visits": ("alert_channel_id", "alert_message_id", "handled_by", "handled_at", "investigating_by",
-                          "investigating_at", "logger_detail", "user_id", "review_status"),
-        "warnings": ("mod_name", "web_user_id", "acknowledged_at", "action_type", "visit_id"),
-    }.items():
-        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        for col in cols:
-            if col not in have:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
     cur = conn.execute(
         "INSERT INTO island_visits (ign, destination, origin_island, review_status, timestamp, "
         "authorized, island_type, has_island_access) VALUES ('Tom', 'Kilala', 'Nook', 'pending', 0, 0, 'sub', 0)"

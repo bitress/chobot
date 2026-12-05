@@ -14,17 +14,10 @@ from utils.database import connect_db
 
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
+    from utils import settings_store
     with connect_db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("INSERT INTO settings (key, value) VALUES ('autoreply_enabled', '1')")
-        conn.commit()
+        settings_store.put(conn, "autoreply_enabled", "1")
     yield
-    database.get_engine.cache_clear()
 
 
 def test_config_roundtrip_and_update(db):

@@ -1,6 +1,5 @@
 """Passports show the account's avatar, tier and default character live instead of copies saved with them."""
 
-import sqlite3
 
 import pytest
 
@@ -15,11 +14,6 @@ CHOCOLATE_ROLE = "1039516557405081601"
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import dashboard, flask_api
     from utils import unified_auth
@@ -33,7 +27,6 @@ def client(tmp_path, monkeypatch):
     c = flask_api.app.test_client()
     c.who = who
     yield c
-    database.get_engine.cache_clear()
 
 
 def _sql(sql, params=()):
@@ -48,7 +41,7 @@ def _sql(sql, params=()):
 
 def _character(cid, ign, island, default, updated="2026-01-01"):
     _sql("INSERT INTO user_saved_characters (user_id, id, ign, island_name, is_default, created_at, updated_at) "
-         "VALUES (?, ?, ?, ?, ?, ?, ?)", (UID, cid, ign, island, default, updated, updated))
+         "VALUES (%s, %s, %s, %s, %s, %s, %s)", (UID, cid, ign, island, default, updated, updated))
 
 
 def _save(client, **extra):
@@ -83,13 +76,10 @@ def test_hidden_character_is_hidden_from_others_only(client):
     assert other["avatarUrl"] == "https://cdn/alice.png"
 
 
-def test_old_table_with_copy_columns_still_saves(client, tmp_path):
-    con = sqlite3.connect(tmp_path / "t.db")
+def test_old_table_with_copy_columns_still_saves(scratch_db, client):
     for col, ddl in (("primary_ign", "VARCHAR(64)"), ("primary_island", "VARCHAR(64)"),
                      ("avatar_url", "TEXT"), ("sub_tier", "INTEGER DEFAULT 0")):
-        con.execute(f"ALTER TABLE user_public_passports ADD COLUMN {col} {ddl}")
-    con.commit()
-    con.close()
+        _sql(f"ALTER TABLE user_public_passports ADD COLUMN {col} {ddl}")
     saved = _save(client, primaryIgn="Stale")
     assert saved["primaryIgn"] == ""   # no saved character: nothing to show, the sent value isn't kept
     assert _sql("SELECT primary_ign, avatar_url FROM user_public_passports") == [(None, None)]

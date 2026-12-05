@@ -11,11 +11,6 @@ from utils.config import Config
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import control_panel
     from api import dashboard as dash
@@ -28,7 +23,6 @@ def client(tmp_path, monkeypatch):
     app.register_blueprint(dash.dashboard, url_prefix="/dashboard")
 
     yield app.test_client()
-    database.get_engine.cache_clear()
 
 
 def _visit(user_id, ign, destination, days_ago, hours=0):
@@ -37,7 +31,7 @@ def _visit(user_id, ign, destination, days_ago, hours=0):
     try:
         conn.execute(
             "INSERT INTO island_visits (ign, origin_island, destination, user_id, authorized, timestamp, island_type, has_island_access) "
-            "VALUES (?, ?, ?, ?, 0, ?, 'free', 0)",
+            "VALUES (%s, %s, %s, %s, 0, %s, 'free', 0)",
             (ign, "Home", destination, user_id, ts),
         )
         conn.commit()

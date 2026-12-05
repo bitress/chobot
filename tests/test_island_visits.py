@@ -16,11 +16,6 @@ OTHER = "811111111111111111"
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import flask_api, island_visits
     from utils import unified_auth as ua
@@ -38,7 +33,7 @@ def env(tmp_path, monkeypatch):
         cur = conn.execute(
             "INSERT INTO island_visits (ign, origin_island, destination, user_id, authorized, timestamp, island_type, "
             "has_island_access, review_status, logger_detail, logger_verdict) "
-            "VALUES (?, 'Home', ?, ?, 1, ?, ?, 1, 'actioned', ?, 'unknown')",
+            "VALUES (%s, 'Home', %s, %s, 1, %s, %s, 1, 'actioned', %s, 'unknown')",
             (ign, dest, user_id, ts, kind, json.dumps(detail) if detail else None))
         return cur.lastrowid
 
@@ -59,7 +54,6 @@ def env(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(island_visits.island_visits_bp)
     yield app.test_client(), state, now
-    database.get_engine.cache_clear()
 
 
 def test_requires_sign_in(env):

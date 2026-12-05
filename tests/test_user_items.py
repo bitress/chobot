@@ -11,17 +11,11 @@ USER = {"user_id": "111111111111111111", "username": "alice"}
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
     from api import flask_api
     from utils import user_items
     monkeypatch.setattr(user_items, "_ready", False)
     monkeypatch.setattr(flask_api, "_current_auth_user", lambda **_: USER)
     yield flask_api.app.test_client()
-    database.get_engine.cache_clear()
 
 
 def _sql(sql, params=()):
@@ -34,19 +28,19 @@ def _sql(sql, params=()):
         conn.close()
 
 
-def test_old_tables_move_in_with_their_order(client):
+def test_old_tables_move_in_with_their_order(scratch_db, client):
     uid = USER["user_id"]
     for table in ("user_collection_items", "user_wishlist_items"):
-        _sql(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id VARCHAR(64) NOT NULL, "
+        _sql(f"CREATE TABLE {table} (id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id VARCHAR(64) NOT NULL, "
              f"item_id VARCHAR(128) NOT NULL, created_at VARCHAR(64) NOT NULL)")
     for item in ("shell", "acorn", "maple"):
-        _sql("INSERT INTO user_collection_items (user_id, item_id, created_at) VALUES (?, ?, '2026-01-01')", (uid, item))
-    _sql("INSERT INTO user_wishlist_items (user_id, item_id, created_at) VALUES (?, 'shell', '2026-01-02')", (uid,))
+        _sql("INSERT INTO user_collection_items (user_id, item_id, created_at) VALUES (%s, %s, '2026-01-01')", (uid, item))
+    _sql("INSERT INTO user_wishlist_items (user_id, item_id, created_at) VALUES (%s, 'shell', '2026-01-02')", (uid,))
 
     assert client.get("/api/user/collection").get_json()["collection"] == ["shell", "acorn", "maple"]
     assert client.get("/api/user/wishlist").get_json()["wishlist"] == ["shell"]
 
-    tables = {r[0] for r in _sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    tables = {r[0] for r in _sql("SHOW TABLES")}
     assert {"user_collection_items_legacy", "user_wishlist_items_legacy"} <= tables
     assert not {"user_collection_items", "user_wishlist_items"} & tables
 

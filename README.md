@@ -103,7 +103,6 @@ Chobot is a unified system to help manage Animal Crossing communities. It watche
         python main.py flight-logger     # Discord (Flight Logger only)
         python main.py twitch            # Twitch bot (full)
         python main.py twitch-find       # Twitch (find commands only)
-        python main.py migrate-mariadb   # One-time SQLite -> MariaDB migration
         ```
     * Graceful coordinated shutdown on SIGINT/SIGTERM.
 
@@ -182,34 +181,18 @@ MARIADB_PORT=3306
 MARIADB_USER=
 MARIADB_PASSWORD=
 MARIADB_DATABASE=chobot
-# true = TRUNCATE target tables before import; false = append rows
-MARIADB_TRUNCATE_BEFORE_IMPORT=true
 ```
 
-### Migrating SQLite data to MariaDB
+### Running the tests
 
-1. Set the `MYSQL_*` values in your `.env` file. Existing `MARIADB_*` values still work.
-2. Run:
-    ```bash
-    python main.py migrate-mariadb
-    ```
-3. Check logs for per-table row counts and final success summary.
-
-This migrates persistent user tables from `chobot.db` into MariaDB. By default it truncates target tables first (`MARIADB_TRUNCATE_BEFORE_IMPORT=true`). If truncation is disabled, duplicate primary-key rows already present in MariaDB are ignored instead of failing the import. Short-lived command claim locks are skipped because they only prevent duplicate Discord message handling for a few minutes.
-
-The same copy-only migration is also available through the authenticated dashboard API:
+The tests run on MariaDB, using the server in `.env` (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`) and a
+separate database, `chobot_test` (set `CHOBOT_TEST_DB` to use another; its name must end in `_test`). The
+suite drops and rebuilds that database with the migrations on every run, so the user needs permission to
+create databases. It never touches `DB_NAME`.
 
 ```bash
-curl -H "Authorization: Bearer $DASHBOARD_SECRET" \
-  https://your-domain/dashboard/api/mariadb-migration/status
-
-curl -X POST -H "Authorization: Bearer $DASHBOARD_SECRET" \
-  -H "Content-Type: application/json" \
-  -d '{"dry_run": false, "truncate_before_import": true}' \
-  https://your-domain/dashboard/api/mariadb-migration
+python -m pytest
 ```
-
-After migration, set `DB_BACKEND=mysql` and restart ChoBot to run the Flask API and bots from MySQL/MariaDB. Leave `DB_BACKEND=sqlite` to keep the current SQLite flow.
 
 ### Setting up Discord OAuth login for the Dashboard
 

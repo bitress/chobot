@@ -12,11 +12,6 @@ USER = {"user_id": "123456789012345678", "discord_id": "123456789012345678", "us
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DB_BACKEND", "sqlite", raising=False)
-    monkeypatch.setattr(Config, "DATABASE_URL", "", raising=False)
-    monkeypatch.setattr(Config, "SQLITE_DB_PATH", str(tmp_path / "t.db"), raising=False)
-    database.get_engine.cache_clear()
-    monkeypatch.setattr(database, "_schema_ready", False)
 
     from api import flask_api
     who = {"user": USER}
@@ -26,7 +21,6 @@ def client(tmp_path, monkeypatch):
     c.who = who
     yield c
     flask_api._privacy_cache.clear()
-    database.get_engine.cache_clear()
 
 
 def _presence_rows():
