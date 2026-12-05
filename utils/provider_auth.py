@@ -26,6 +26,8 @@ import requests
 
 from utils.config import Config
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import ProviderToken
 
 logger = logging.getLogger("ProviderAuth")
 
@@ -450,16 +452,9 @@ def save_refresh_token(provider: str, provider_user_id: str, token: Optional[str
         return False
     enc = f.encrypt(token.encode("utf-8")).decode("ascii")
     with connect_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO provider_tokens (provider, provider_user_id, token_enc, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(provider, provider_user_id) DO UPDATE SET
-                token_enc = excluded.token_enc,
-                updated_at = excluded.updated_at
-            """,
-            (provider, str(provider_user_id), enc, int(time.time())),
-        )
+        conn.run(upsert(ProviderToken, {"provider": provider, "provider_user_id": str(provider_user_id),
+                                        "token_enc": enc, "updated_at": int(time.time())},
+                        key=["provider", "provider_user_id"]))
         conn.commit()
     return True
 

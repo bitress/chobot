@@ -491,9 +491,6 @@ def _adapt_sql(sql: str, params: Iterable[Any], dialect: str):
     adapted = sql
     adapted = _adapt_mysql_ddl(adapted)
     adapted = _adapt_mysql_datetime_functions(adapted)
-    adapted = _adapt_mysql_upsert(adapted)
-    adapted = adapted.replace("INSERT OR IGNORE INTO", "INSERT IGNORE INTO")
-    adapted = adapted.replace("INSERT OR REPLACE INTO", "REPLACE INTO")
     adapted = re.sub(r"\browid\b", "id", adapted, flags=re.I)
     adapted = re.sub(r'"([A-Za-z_][A-Za-z0-9_]*)"', r"`\1`", adapted)
     adapted = _quote_settings_key(adapted)
@@ -606,28 +603,12 @@ def _adapt_mysql_datetime_functions(sql: str) -> str:
     return sql
 
 
-def _adapt_mysql_upsert(sql: str) -> str:
-    marker = re.search(r"\s+ON\s+CONFLICT\s*\(([^)]+)\)\s+DO\s+UPDATE\s+SET\s+", sql, re.I)
-    if not marker:
-        return sql
-
-    before = sql[: marker.start()]
-    assignments = sql[marker.end():]
-    assignments = re.sub(
-        r"\bexcluded\.(`?)([A-Za-z_][A-Za-z0-9_]*)\1",
-        lambda match: f"VALUES({match.group(1)}{match.group(2)}{match.group(1)})",
-        assignments,
-    )
-    return f"{before} ON DUPLICATE KEY UPDATE {assignments}"
-
-
 def _quote_settings_key(sql: str) -> str:
     if not re.search(r"\b(settings|control_panel_idempotency)\b", sql, re.I):
         return sql
-    # `key` is reserved in MySQL. Only rewrite it after these keywords so PRIMARY KEY and
-    # ON DUPLICATE KEY UPDATE (already produced by _adapt_mysql_upsert) are left alone.
+    # `key` is reserved in MySQL. Only rewrite it after these keywords so PRIMARY KEY is left
+    # alone. Upserts are built by utils.db_core, which quotes it itself.
     sql = re.sub(r"\b(SELECT|WHERE|AND|OR|ORDER\s+BY)\s+key\b", r"\1 `key`", sql, flags=re.I)
     sql = re.sub(r"\bWHERE\s+key\s*=", "WHERE `key` =", sql, flags=re.I)
-    sql = re.sub(r"\bON\s+CONFLICT\s*\(\s*`?key`?\s*\)", "ON CONFLICT(`key`)", sql, flags=re.I)
     sql = re.sub(r"\(\s*key\s*,", "(`key`,", sql, flags=re.I)
     return sql

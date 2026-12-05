@@ -38,7 +38,16 @@ from werkzeug.serving import ThreadedWSGIServer
 from utils import island_residents
 from utils.config import Config
 from utils import island_access
+from sqlalchemy import case, func
+
 from utils.database import connect_db, create_model_table
+from utils.db_core import insert_ignore, upsert
+from utils.db_models import (
+    CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
+    PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
+    UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
+    UserTracker,
+)
 from utils.discord_http import request as discord_request
 from utils.helpers import format_locations_text, parse_locations_json, normalize_text, clean_text
 from utils.presence_hub import hub as presence_hub, format_sse, redact_radar
@@ -2369,10 +2378,10 @@ def api_subscriptions():
         if kind not in allowed or not target:
             return jsonify({"ok": False, "error": f"kind must be one of {sorted(allowed)} and target is required"}), 400
         if request.method == "POST":
-            db.execute(
-                "INSERT OR IGNORE INTO island_subscriptions (user_id, island_clean, kind, has_island_access) VALUES (?, ?, ?, ?)",
-                (user_id, target, kind, 1 if bool(user.get("is_mod") or user.get("is_admin")) else 0),
-            )
+            db.run(insert_ignore(IslandSubscription, {
+                "user_id": user_id, "island_clean": target, "kind": kind,
+                "has_island_access": 1 if bool(user.get("is_mod") or user.get("is_admin")) else 0,
+            }))
         else:
             db.execute(
                 "DELETE FROM island_subscriptions WHERE user_id = ? AND island_clean = ? AND kind = ?",
@@ -4426,16 +4435,10 @@ def _record_bundle_orders(bundle_ids, orderer: str) -> None:
         for bundle_id in ids:
             if not conn.execute("SELECT 1 FROM pocket_bundles WHERE id = ?", (bundle_id,)).fetchone():
                 continue
-            if conn.execute(
-                "SELECT 1 FROM pocket_bundle_orders WHERE bundle_id = ? AND orderer = ? AND day = ?",
-                (bundle_id, orderer, day),
-            ).fetchone():
-                continue
-            conn.execute(
-                "REPLACE INTO pocket_bundle_orders (bundle_id, orderer, day) VALUES (?, ?, ?)",
-                (bundle_id, orderer, day),
-            )
-            conn.execute("UPDATE pocket_bundles SET orders = orders + 1 WHERE id = ?", (bundle_id,))
+            # Counted once per orderer per day: the insert adds nothing when already counted
+            if conn.run(insert_ignore(PocketBundleOrder, {
+                    "bundle_id": bundle_id, "orderer": orderer, "day": day})).rowcount:
+                conn.execute("UPDATE pocket_bundles SET orders = orders + 1 WHERE id = ?", (bundle_id,))
         conn.commit()
     except Exception as exc:  # stats must never fail an order
         logger.warning("[Bundles] Could not record pack orders %s: %s", ids, exc)
@@ -4478,17 +4481,11 @@ def view_pocket_bundle(bundle_id: str):
         exists = conn.execute("SELECT 1 FROM pocket_bundles WHERE id = ?", (target_id,)).fetchone()
         if not exists:
             return jsonify({"success": False, "error": "Bundle not found"}), 404
-        seen = conn.execute(
-            "SELECT 1 FROM pocket_bundle_views WHERE bundle_id = ? AND viewer = ? AND day = ?",
-            (target_id, viewer, day),
-        ).fetchone()
+        seen = not conn.run(insert_ignore(PocketBundleView, {
+            "bundle_id": target_id, "viewer": viewer, "day": day})).rowcount
         if not seen:
-            conn.execute(
-                "REPLACE INTO pocket_bundle_views (bundle_id, viewer, day) VALUES (?, ?, ?)",
-                (target_id, viewer, day),
-            )
             conn.execute("UPDATE pocket_bundles SET views = views + 1 WHERE id = ?", (target_id,))
-            conn.commit()
+        conn.commit()
         return jsonify({"success": True, "counted": not seen})
     except Exception as exc:
         logger.warning("Error counting view for bundle %s: %s", bundle_id, exc)
@@ -5353,29 +5350,22 @@ def submit_order_to_bot():
             command_str = order_text or (json.dumps(items_list) if items_list else preset)
             db = get_db()
             try:
-                db.execute(
-                    """REPLACE INTO order_bot_queue
-                           (id, user_id, username, command, order_type, status,
-                            queue_position, estimated_minutes, dodo_code, island_name,
-                            message, created_at, updated_at, guest_token_hash)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        order_id,
-                        user_id or "anonymous",
-                        username,
-                        command_str,
-                        "order",
-                        result.get("status") or "queued",
-                        int(result.get("queue_position") or 1),
-                        int(result.get("estimated_minutes") or 2),
-                        result.get("dodo_code"),
-                        result.get("island_name") or "Sinta",
-                        result.get("message") or "Order placed",
-                        now_ts,
-                        now_ts,
-                        _hash_order_token(guest_token) if guest_token else None,
-                    ),
-                )
+                db.run(upsert(OrderBotQueue, {
+                    "id": order_id,
+                    "user_id": user_id or "anonymous",
+                    "username": username,
+                    "command": command_str,
+                    "order_type": "order",
+                    "status": result.get("status") or "queued",
+                    "queue_position": int(result.get("queue_position") or 1),
+                    "estimated_minutes": int(result.get("estimated_minutes") or 2),
+                    "dodo_code": result.get("dodo_code"),
+                    "island_name": result.get("island_name") or "Sinta",
+                    "message": result.get("message") or "Order placed",
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                    "guest_token_hash": _hash_order_token(guest_token) if guest_token else None,
+                }, key=["id"]))
                 db.commit()
                 if guest_token:
                     result["guest_token"] = guest_token
@@ -6014,17 +6004,11 @@ def view_loadout(loadout_id: str):
         ).fetchone()
         if not exists:
             return jsonify({"success": False, "error": "Loadout not found"}), 404
-        seen = conn.execute(
-            "SELECT 1 FROM community_loadout_views WHERE loadout_id = ? AND viewer = ? AND day = ?",
-            (target_id, viewer, day),
-        ).fetchone()
+        seen = not conn.run(insert_ignore(CommunityLoadoutView, {
+            "loadout_id": target_id, "viewer": viewer, "day": day})).rowcount
         if not seen:
-            conn.execute(
-                "REPLACE INTO community_loadout_views (loadout_id, viewer, day) VALUES (?, ?, ?)",
-                (target_id, viewer, day),
-            )
             conn.execute("UPDATE community_loadouts SET views = views + 1 WHERE id = ?", (target_id,))
-            conn.commit()
+        conn.commit()
         return jsonify({"success": True, "counted": not seen})
     except Exception as exc:
         logger.warning("Error counting view for loadout %s: %s", loadout_id, exc)
@@ -6304,10 +6288,9 @@ def upvote_loadout(loadout_id: str):
             is_upvoted = False
         else:
             # Insert upvote in database
-            conn.execute(
-                "REPLACE INTO community_loadout_upvotes (loadout_id, user_id, created_at) VALUES (?, ?, ?)",
-                (target_id, user_id, now_iso)
-            )
+            conn.run(upsert(CommunityLoadoutUpvote,
+                            {"loadout_id": target_id, "user_id": user_id, "created_at": now_iso},
+                            key=["loadout_id", "user_id"]))
             is_upvoted = True
 
         # Sync count in community_loadouts table if it exists
@@ -6423,14 +6406,12 @@ def save_user_preset():
 
     conn = get_db()
     try:
-        conn.execute("""
-            REPLACE INTO user_custom_presets
-            (id, user_id, title, description, category, tags, order_items, drop_items, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            preset_id, user_id, title, description, category, tags,
-            order_items, drop_items, data.get("createdAt") or now_iso, now_iso
-        ))
+        # The id comes from the client: a preset id another user holds is not overwritten
+        conn.run(upsert(UserCustomPreset, {
+            "id": preset_id, "user_id": user_id, "title": title, "description": description,
+            "category": category, "tags": tags, "order_items": order_items, "drop_items": drop_items,
+            "created_at": data.get("createdAt") or now_iso, "updated_at": now_iso,
+        }, key=["id"], owned_by="user_id"))
         conn.commit()
 
         return jsonify({
@@ -6520,13 +6501,11 @@ def api_user_favorite_islands():
             fav_list = data.get("favorites") or data.get("favorite_islands") or data
             if isinstance(fav_list, list):
                 conn.execute("DELETE FROM user_favorite_islands WHERE user_id = ?", (user_id,))
-                for i_id in fav_list:
-                    clean_id = str(i_id).strip().lower()[:64]
-                    if clean_id:
-                        conn.execute("""
-                            REPLACE INTO user_favorite_islands (user_id, island_id, created_at)
-                            VALUES (?, ?, ?)
-                        """, (user_id, clean_id, now_iso))
+                clean_ids = {str(i_id).strip().lower()[:64] for i_id in fav_list} - {""}
+                if clean_ids:
+                    conn.run(insert_ignore(UserFavoriteIsland, [
+                        {"user_id": user_id, "island_id": i_id, "created_at": now_iso} for i_id in sorted(clean_ids)
+                    ]))
                 conn.commit()
                 return jsonify({"ok": True, "success": True, "count": len(fav_list)})
 
@@ -6541,10 +6520,8 @@ def api_user_favorite_islands():
         is_fav = bool(is_fav)
 
         if is_fav:
-            conn.execute("""
-                REPLACE INTO user_favorite_islands (user_id, island_id, created_at)
-                VALUES (?, ?, ?)
-            """, (user_id, island_id, now_iso))
+            conn.run(upsert(UserFavoriteIsland, {"user_id": user_id, "island_id": island_id, "created_at": now_iso},
+                            key=["user_id", "island_id"]))
         else:
             conn.execute(
                 "DELETE FROM user_favorite_islands WHERE user_id = ? AND island_id = ?",
@@ -6638,11 +6615,10 @@ def api_user_characters():
             is_def = 1 if bool(item.get("isDefault") or item.get("is_default") or (idx == 0 and len(char_list) == 1)) else 0
             created_at = str(item.get("createdAt") or item.get("created_at") or now_iso)
 
-            conn.execute("""
-                INSERT OR REPLACE INTO user_saved_characters
-                (user_id, id, ign, island_name, title, icon, is_default, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (primary_uid, c_id, ign, island, title, icon, is_def, created_at, now_iso))
+            conn.run(upsert(UserSavedCharacter, {
+                "user_id": primary_uid, "id": c_id, "ign": ign, "island_name": island, "title": title,
+                "icon": icon, "is_default": is_def, "created_at": created_at, "updated_at": now_iso,
+            }, key=["user_id", "id"]))
 
         conn.commit()
 
@@ -6934,10 +6910,8 @@ def api_user_features_seen():
 
             now_iso = datetime.now(timezone.utc).isoformat()
             for uid in set(cand_ids):
-                conn.execute(
-                    "INSERT OR REPLACE INTO user_features_seen (user_id, feature_id, seen_at) VALUES (?, ?, ?)",
-                    (uid, feature_id, now_iso),
-                )
+                conn.run(upsert(UserFeatureSeen, {"user_id": uid, "feature_id": feature_id, "seen_at": now_iso},
+                                key=["user_id", "feature_id"]))
             conn.commit()
             return jsonify({"ok": True, "feature_id": feature_id, "seen_at": now_iso})
 
@@ -7242,19 +7216,15 @@ def api_user_passport():
         # Avatar, tier and character are not saved: they are read from the account when shown
         now_iso = datetime.utcnow().isoformat()
 
-        conn.execute("""
-            INSERT OR REPLACE INTO user_public_passports (
-                user_id, username, is_public, show_character_and_island, pronouns,
-                birth_day, birth_month, native_fruit, favourite_colour, favourite_song,
-                country, language, personality, hobbies, favourite_shows_films,
-                about_you, favourite_villagers, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, uname, is_pub, show_char, pronouns,
-            b_day, b_month, fruit, colour, song,
-            country, lang, personality, hobbies, shows,
-            about, villagers, now_iso
-        ))
+        conn.run(upsert(UserPublicPassport, {
+            "user_id": user_id, "username": uname, "is_public": is_pub,
+            "show_character_and_island": show_char, "pronouns": pronouns,
+            "birth_day": b_day, "birth_month": b_month, "native_fruit": fruit,
+            "favourite_colour": colour, "favourite_song": song, "country": country,
+            "language": lang, "personality": personality, "hobbies": hobbies,
+            "favourite_shows_films": shows, "about_you": about,
+            "favourite_villagers": villagers, "updated_at": now_iso,
+        }, key=["user_id"]))
         conn.commit()
 
         return jsonify({
@@ -7921,49 +7891,33 @@ def api_presence_heartbeat():
             ordering_json = previous["ordering_items"] or ""
 
         # UPSERT active session
-        conn.execute("""
-            INSERT INTO user_online_presence (
-                session_id, user_id, username, display_name, avatar_url, role, status,
-                current_activity, `current_path`, current_island, ign, island_name,
-                native_fruit, is_guest,
-                viewing_item, ordering_items, sub_tier, is_booster, tier_role_id, staff_role_id,
-                last_heartbeat, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET
-                user_id = excluded.user_id,
-                username = excluded.username,
-                display_name = excluded.display_name,
-                avatar_url = COALESCE(NULLIF(excluded.avatar_url, ''), user_online_presence.avatar_url),
-                role = excluded.role,
-                status = excluded.status,
-                current_activity = excluded.current_activity,
-                `current_path` = excluded.`current_path`,
-                current_island = excluded.current_island,
-                ign = COALESCE(NULLIF(excluded.ign, ''), user_online_presence.ign),
-                island_name = COALESCE(NULLIF(excluded.island_name, ''), user_online_presence.island_name),
-                native_fruit = excluded.native_fruit,
-                is_guest = excluded.is_guest,
-                viewing_item = excluded.viewing_item,
-                ordering_items = excluded.ordering_items,
-                sub_tier = excluded.sub_tier,
-                is_booster = excluded.is_booster,
-                tier_role_id = excluded.tier_role_id,
-                staff_role_id = excluded.staff_role_id,
-                -- Restart the clock on going idle or coming back, so "since" means this stretch.
-                created_at = CASE
-                    WHEN (user_online_presence.status = 'idle') != (excluded.status = 'idle')
-                    THEN excluded.created_at
-                    ELSE user_online_presence.created_at
-                END,
-                last_heartbeat = excluded.last_heartbeat
-        """, (
-            session_id, user_id, username, display_name, avatar_url, role, status,
-            activity, current_path, current_island, ign, island_name,
-            native_fruit, is_guest,
-            viewing_item, ordering_json, sub_tier, is_booster,
-            tier_role_id or None, staff_role_id or None,
-            now, now
-        ))
+        P = UserOnlinePresence.__table__
+
+        def _presence_update(new):
+            keep_if_blank = lambda col: func.coalesce(func.nullif(new[col], ""), P.c[col])
+            return {
+                # First: MySQL applies these in order, and this reads the row's old status.
+                # Restart the clock on going idle or coming back, so "since" means this stretch.
+                "created_at": case(((P.c.status == "idle") != (new["status"] == "idle"), new["created_at"]),
+                                   else_=P.c.created_at),
+                **{c: new[c] for c in ("user_id", "username", "display_name", "role", "status",
+                                       "current_activity", "current_path", "current_island", "native_fruit",
+                                       "is_guest", "viewing_item", "ordering_items", "sub_tier", "is_booster",
+                                       "tier_role_id", "staff_role_id", "last_heartbeat")},
+                "avatar_url": keep_if_blank("avatar_url"),
+                "ign": keep_if_blank("ign"),
+                "island_name": keep_if_blank("island_name"),
+            }
+
+        conn.run(upsert(P, {
+            "session_id": session_id, "user_id": user_id, "username": username,
+            "display_name": display_name, "avatar_url": avatar_url, "role": role, "status": status,
+            "current_activity": activity, "current_path": current_path, "current_island": current_island,
+            "ign": ign, "island_name": island_name, "native_fruit": native_fruit, "is_guest": is_guest,
+            "viewing_item": viewing_item, "ordering_items": ordering_json, "sub_tier": sub_tier,
+            "is_booster": is_booster, "tier_role_id": tier_role_id or None,
+            "staff_role_id": staff_role_id or None, "last_heartbeat": now, "created_at": now,
+        }, key=["session_id"], update=_presence_update))
         conn.commit()
 
         # A new session is a visit; a status/island change reshapes the radar.
@@ -8178,10 +8132,9 @@ def _ensure_friends_table(conn):
             friend_id, _ = _resolve_resident(conn, now, username=str(row.get("friend_username") or ""))
             if owner and friend_id and friend_id != owner:
                 resolved.append((owner, friend_id, int(row.get("created_at") or now)))
-        for values in resolved:
-            conn.execute(
-                "INSERT OR IGNORE INTO user_friends (user_id, friend_user_id, created_at) VALUES (?, ?, ?)", values,
-            )
+        for owner, friend_id, created_at in resolved:
+            conn.run(insert_ignore(UserFriend, {"user_id": owner, "friend_user_id": friend_id,
+                                                "created_at": created_at}))
         conn.commit()
         moved = len(resolved)
         logger.info("[Friends] Moved %d of %d friend(s) to account ids; the rest stay in user_friends_legacy",
@@ -9198,10 +9151,10 @@ def api_user_pockets():
         villager_str = str(villager).strip()[:255] if villager else None
         now_iso = datetime.utcnow().isoformat()
 
-        conn.execute("""
-            INSERT OR REPLACE INTO user_pocket_states (user_id, order_items, drop_items, villager, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_id, order_items_json, drop_items_json, villager_str, now_iso))
+        conn.run(upsert(UserPocketState, {
+            "user_id": user_id, "order_items": order_items_json, "drop_items": drop_items_json,
+            "villager": villager_str, "updated_at": now_iso,
+        }, key=["user_id"]))
         conn.commit()
 
         return jsonify({
@@ -9259,13 +9212,12 @@ def api_user_critters():
                     "DELETE FROM user_caught_critters WHERE user_id = ? AND hemisphere = ?",
                     (user_id, hemi)
                 )
-                for itm in items:
-                    clean_name = str(itm).strip()[:128]
-                    if clean_name:
-                        conn.execute("""
-                            INSERT OR IGNORE INTO user_caught_critters (user_id, critter_name, hemisphere, caught_at)
-                            VALUES (?, ?, ?, ?)
-                        """, (user_id, clean_name, hemi, now_iso))
+                names = {str(itm).strip()[:128] for itm in items} - {""}
+                if names:
+                    conn.run(insert_ignore(UserCaughtCritter, [
+                        {"user_id": user_id, "critter_name": n, "hemisphere": hemi, "caught_at": now_iso}
+                        for n in sorted(names)
+                    ]))
                 conn.commit()
                 return jsonify({"ok": True, "success": True, "hemisphere": hemi, "count": len(items)})
 
@@ -9280,10 +9232,8 @@ def api_user_critters():
         is_caught = bool(is_caught)
 
         if is_caught:
-            conn.execute("""
-                INSERT OR IGNORE INTO user_caught_critters (user_id, critter_name, hemisphere, caught_at)
-                VALUES (?, ?, ?, ?)
-            """, (user_id, name, hemi, now_iso))
+            conn.run(insert_ignore(UserCaughtCritter, {
+                "user_id": user_id, "critter_name": name, "hemisphere": hemi, "caught_at": now_iso}))
         else:
             conn.execute(
                 "DELETE FROM user_caught_critters WHERE user_id = ? AND critter_name = ? AND hemisphere = ?",
@@ -9357,13 +9307,8 @@ def api_user_tracker(tracker):
             # A newer copy already exists (another device); tell the client to adopt it.
             return jsonify({"ok": True, "success": True, "applied": False, "updated_at": current_ts})
 
-        conn.execute("""
-            INSERT INTO user_trackers (user_id, tracker, data, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, tracker) DO UPDATE SET
-                data = excluded.data,
-                updated_at = excluded.updated_at
-        """, (user_id, tracker, raw, incoming_ts))
+        conn.run(upsert(UserTracker, {"user_id": user_id, "tracker": tracker, "data": raw,
+                                      "updated_at": incoming_ts}, key=["user_id", "tracker"]))
         conn.commit()
         return jsonify({"ok": True, "success": True, "applied": True, "updated_at": incoming_ts})
     except Exception as exc:
@@ -9516,10 +9461,11 @@ def api_user_notifications():
         ts = int(data.get("timestamp") or (time.time() * 1000))
         is_read = 1 if bool(data.get("read") or data.get("is_read")) else 0
 
-        conn.execute("""
-            INSERT OR REPLACE INTO user_in_app_notifications (id, user_id, title, body, type, is_read, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (notif_id, user_id, title, body, ntype, is_read, ts))
+        # The id may come from the client: another user's notification with that id is left alone
+        conn.run(upsert(UserInAppNotification, {
+            "id": notif_id, "user_id": user_id, "title": title, "body": body, "type": ntype,
+            "is_read": is_read, "timestamp": ts,
+        }, key=["id"], owned_by="user_id"))
         conn.commit()
 
         return jsonify({

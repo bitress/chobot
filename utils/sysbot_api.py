@@ -19,6 +19,8 @@ import urllib3.exceptions
 
 from utils.config import Config
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import OrderBotQueue
 from utils.cache import bundles_cache, bot_status_cache
 
 logger = logging.getLogger("SysBotAPI")
@@ -531,30 +533,21 @@ class SysBotClient:
 
             try:
                 with connect_db() as conn:
-                    conn.execute(
-                        """
-                        REPLACE INTO order_bot_queue
-                            (id, user_id, username, command, order_type, status,
-                             queue_position, estimated_minutes, dodo_code, island_name,
-                             message, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            assigned_id,
-                            str(user_id or "anonymous"),
-                            username,
-                            cmd_str,
-                            "order",
-                            result.get("status", "queued"),
-                            int(result.get("queue_position") or 1),
-                            int(result.get("estimated_minutes") or 2),
-                            result.get("dodo_code"),
-                            result.get("island_name") or getattr(Config, "ORDER_BOT_ISLAND", "Sinta"),
-                            result.get("message") or "Order placed via Order Panel",
-                            now_ts,
-                            now_ts,
-                        ),
-                    )
+                    conn.run(upsert(OrderBotQueue, {
+                        "id": assigned_id,
+                        "user_id": str(user_id or "anonymous"),
+                        "username": username,
+                        "command": cmd_str,
+                        "order_type": "order",
+                        "status": result.get("status", "queued"),
+                        "queue_position": int(result.get("queue_position") or 1),
+                        "estimated_minutes": int(result.get("estimated_minutes") or 2),
+                        "dodo_code": result.get("dodo_code"),
+                        "island_name": result.get("island_name") or getattr(Config, "ORDER_BOT_ISLAND", "Sinta"),
+                        "message": result.get("message") or "Order placed via Order Panel",
+                        "created_at": now_ts,
+                        "updated_at": now_ts,
+                    }, key=["id"]))
                     conn.commit()
             except Exception as exc:
                 logger.warning(f"[SysBotAPI] Failed to save order {assigned_id} to DB: {exc}")

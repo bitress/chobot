@@ -7,9 +7,16 @@ import contextlib
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from sqlalchemy import delete
+
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import (
+    DropbotCart, IslandDropbotPanel, IslandDropsLog, SanrioWizardState, VillagerInjectionsLog,
+)
 
 from .constants import CART_TTL_SECONDS
 from .state import _PANEL_CHANNELS_CACHE
@@ -25,10 +32,13 @@ def _init_tables() -> None:
         with connect_db() as conn:
             # Prune old logs (>30 days) and stale wizard states (>24h)
             with contextlib.suppress(Exception):
-                conn.execute("DELETE FROM island_drops_log WHERE created_at < datetime('now', '-30 days')")
-                conn.execute("DELETE FROM villager_injections_log WHERE created_at < datetime('now', '-30 days')")
-                conn.execute("DELETE FROM sanrio_wizard_state WHERE updated_at < (strftime('%s', 'now') - 86400)")
-                conn.execute("DELETE FROM dropbot_carts WHERE updated_at < (strftime('%s', 'now') - 86400)")
+                # Cutoffs computed here: datetime('now', ...) and strftime('%s', 'now') are SQLite-only
+                month_ago = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
+                day_ago = int(time.time()) - 86400
+                conn.run(delete(IslandDropsLog).where(IslandDropsLog.created_at < month_ago))
+                conn.run(delete(VillagerInjectionsLog).where(VillagerInjectionsLog.created_at < month_ago))
+                conn.run(delete(SanrioWizardState).where(SanrioWizardState.updated_at < day_ago))
+                conn.run(delete(DropbotCart).where(DropbotCart.updated_at < day_ago))
             conn.commit()
     except Exception as exc:
         logger.error("[DropBot] Failed to init tables: %s", exc)
@@ -37,17 +47,10 @@ def _init_tables() -> None:
 def _upsert_panel(channel_id: int, island_name: str, message_id: int) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO island_dropbot_panels (channel_id, island_name, message_id, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(channel_id) DO UPDATE SET
-                    island_name=excluded.island_name,
-                    message_id=excluded.message_id,
-                    updated_at=excluded.updated_at
-                """,
-                (str(channel_id), island_name, str(message_id), datetime.now(timezone.utc).isoformat()),
-            )
+            conn.run(upsert(IslandDropbotPanel, {
+                "channel_id": str(channel_id), "island_name": island_name, "message_id": str(message_id),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }, key=["channel_id"]))
             conn.commit()
     except Exception as exc:
         logger.error("[DropBot] Failed to upsert panel: %s", exc)
@@ -267,20 +270,11 @@ def _save_sanrio_wizard_state(
 ) -> None:
     try:
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO sanrio_wizard_state
-                    (user_id, island_name, target_villager, placeholder_villager, step1_done, plot, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, island_name) DO UPDATE SET
-                    target_villager=excluded.target_villager,
-                    placeholder_villager=excluded.placeholder_villager,
-                    step1_done=excluded.step1_done,
-                    plot=excluded.plot,
-                    updated_at=excluded.updated_at
-                """,
-                (str(user_id), island, target, placeholder, 1 if step1_done else 0, plot, int(time.time())),
-            )
+            conn.run(upsert(SanrioWizardState, {
+                "user_id": str(user_id), "island_name": island, "target_villager": target,
+                "placeholder_villager": placeholder, "step1_done": 1 if step1_done else 0, "plot": plot,
+                "updated_at": int(time.time()),
+            }, key=["user_id", "island_name"]))
             conn.commit()
     except Exception as exc:
         logger.warning("[DropBot] Could not save sanrio wizard state: %s", exc)
@@ -360,15 +354,10 @@ def _save_cart_rows(user_id: int, island: str, rows: list[dict[str, Any]]) -> No
     try:
         with connect_db() as conn:
             if rows:
-                conn.execute(
-                    """
-                    INSERT INTO dropbot_carts (user_id, island_name, payload, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(user_id, island_name) DO UPDATE SET
-                        payload=excluded.payload, updated_at=excluded.updated_at
-                    """,
-                    (str(user_id), island, json.dumps(rows), int(time.time())),
-                )
+                conn.run(upsert(DropbotCart, {
+                    "user_id": str(user_id), "island_name": island, "payload": json.dumps(rows),
+                    "updated_at": int(time.time()),
+                }, key=["user_id", "island_name"]))
             else:
                 conn.execute(
                     "DELETE FROM dropbot_carts WHERE user_id = ? AND island_name = ?", (str(user_id), island)

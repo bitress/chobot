@@ -167,8 +167,5 @@ def test_mysql_quotes_reserved_key_column():
     assert sql == "SELECT `key`, value FROM settings WHERE `key` IN (%s, %s)"
     sql, _ = _adapt_sql('SELECT "key", value FROM settings ORDER BY "key"', (), "mysql")
     assert sql == "SELECT `key`, value FROM settings ORDER BY `key`"
-    sql, _ = _adapt_sql(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (), "mysql")
-    assert sql == "INSERT INTO settings (`key`, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value=VALUES(value)"
     sql, _ = _adapt_sql("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", (), "mysql")
     assert "PRIMARY KEY" in sql and "`key`" in sql

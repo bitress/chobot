@@ -34,7 +34,11 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from utils.config import Config
+from sqlalchemy import func
+
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import IslandControlPanel, IslandEchoSetting
 from utils.sysbot_api import _INVALID_DODO_CODES, get_island_sysbot_client
 
 try:
@@ -187,23 +191,21 @@ def _get_echo_settings(island_name: str) -> dict[str, bool] | None:
     return None
 
 
+def _echo_settings_upsert(islands, dodo: bool, arrivals: bool, updates: bool, now_iso: str):
+    names = sorted({isl.strip().lower() for isl in islands})
+    return upsert(IslandEchoSetting, [
+        {"island_name": name, "echo_dodo": int(dodo), "echo_arrivals": int(arrivals),
+         "echo_updates": int(updates), "updated_at": now_iso}
+        for name in names
+    ], key=["island_name"])
+
+
 def _save_echo_settings(island_name: str, dodo: bool, arrivals: bool, updates: bool) -> None:
     """Persist echo broadcast settings for an island in the backend database."""
     try:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO island_echo_settings (island_name, echo_dodo, echo_arrivals, echo_updates, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(island_name) DO UPDATE SET
-                    echo_dodo = excluded.echo_dodo,
-                    echo_arrivals = excluded.echo_arrivals,
-                    echo_updates = excluded.echo_updates,
-                    updated_at = excluded.updated_at
-                """,
-                (island_name.strip().lower(), int(dodo), int(arrivals), int(updates), now_iso),
-            )
+            conn.run(_echo_settings_upsert([island_name], dodo, arrivals, updates, now_iso))
             conn.commit()
     except Exception as exc:
         logger.error("[ControlPanel] Failed to save echo settings for %s: %s", island_name, exc)
@@ -216,19 +218,8 @@ def _save_echo_settings_all(dodo: bool, arrivals: bool, updates: bool) -> None:
         all_islands = sorted(set(sub_list + free_list), key=lambda s: s.lower())
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with connect_db() as conn:
-            for isl in all_islands:
-                conn.execute(
-                    """
-                    INSERT INTO island_echo_settings (island_name, echo_dodo, echo_arrivals, echo_updates, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(island_name) DO UPDATE SET
-                        echo_dodo = excluded.echo_dodo,
-                        echo_arrivals = excluded.echo_arrivals,
-                        echo_updates = excluded.echo_updates,
-                        updated_at = excluded.updated_at
-                    """,
-                    (isl.strip().lower(), int(dodo), int(arrivals), int(updates), now_iso),
-                )
+            if all_islands:
+                conn.run(_echo_settings_upsert(all_islands, dodo, arrivals, updates, now_iso))
             conn.commit()
         logger.info("[ControlPanel] Persisted echo settings for %d islands to backend database.", len(all_islands))
     except Exception as exc:
@@ -266,17 +257,15 @@ def _upsert_control_panel(channel_id: int, island_name: str, message_id: int | N
     try:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with connect_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO island_control_panels (channel_id, island_name, message_id, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(channel_id) DO UPDATE SET
-                    island_name=excluded.island_name,
-                    message_id=COALESCE(excluded.message_id, island_control_panels.message_id),
-                    updated_at=excluded.updated_at
-                """,
-                (str(channel_id), island_name, str(message_id) if message_id else None, now_iso),
-            )
+            P = IslandControlPanel.__table__
+            conn.run(upsert(P, {
+                "channel_id": str(channel_id), "island_name": island_name,
+                "message_id": str(message_id) if message_id else None, "updated_at": now_iso,
+            }, key=["channel_id"], update=lambda new: {
+                "island_name": new["island_name"],
+                "message_id": func.coalesce(new["message_id"], P.c.message_id),  # None keeps the old message
+                "updated_at": new["updated_at"],
+            }))
             conn.commit()
     except Exception as exc:
         logger.error("[ControlPanel] Failed to upsert control panel: %s", exc)

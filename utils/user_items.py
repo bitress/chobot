@@ -12,7 +12,8 @@ import threading
 import time
 from typing import Iterable
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import column, delete, func, literal, select
+from sqlalchemy import table as sa_table
 
 from utils.db_core import insert_ignore
 from utils.db_models import UserItem
@@ -59,10 +60,11 @@ def _migrate(conn, table: str, kind: str) -> None:
         return
     try:
         # Rows already copied (another process got here first) are skipped by the unique index
-        conn.execute(
-            f"INSERT OR IGNORE INTO user_items (user_id, list_name, item_id, created_at) "
-            f"SELECT user_id, '{kind}', item_id, created_at FROM {table} ORDER BY id",
-        )
+        old = sa_table(table, column("id"), column("user_id"), column("item_id"), column("created_at"))
+        conn.run(insert_ignore(
+            UserItem, columns=["user_id", "list_name", "item_id", "created_at"],
+            select=select(old.c.user_id, literal(kind), old.c.item_id, old.c.created_at).order_by(old.c.id),
+        ))
         conn.commit()
     except Exception as exc:
         _rollback(conn)

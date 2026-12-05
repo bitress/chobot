@@ -27,6 +27,8 @@ from rapidfuzz import fuzz as rf_fuzz
 from utils.config import Config
 from utils.database import connect_db, connect_async_db, ensure_schema
 from utils import settings_store
+from utils.db_core import insert_ignore
+from utils.db_models import CommandClaim
 from utils.helpers import normalize_text, get_best_suggestions, clean_text
 from utils.island_access import configured_subscription_role_ids, is_mod, resolved_island_required_roles
 from utils.nookipedia import NookipediaClient
@@ -186,6 +188,11 @@ _SEEN_MESSAGE_IDS = set()
 _last_claim_cleanup = 0.0
 
 
+def _claim(message_id: int, now: float):
+    """Insert this message's claim; rowcount is 0 when another process claimed it first."""
+    return insert_ignore(CommandClaim, {"message_id": message_id, "claimed_at": now})
+
+
 async def _async_try_claim_command(message_id: int) -> bool:
     """Attempt to claim a message ID for command processing asynchronously.
 
@@ -208,10 +215,7 @@ async def _async_try_claim_command(message_id: int) -> bool:
                     (now - COMMAND_CLAIM_EXPIRY_SECONDS,),
                 )
                 _last_claim_cleanup = now
-            cursor = await conn.execute(
-                "INSERT OR IGNORE INTO command_claims (message_id, claimed_at) VALUES (?, ?)",
-                (message_id, now),
-            )
+            cursor = await conn.run(_claim(message_id, now))
             return cursor.rowcount > 0
     except Exception as exc:
         logger.error(f"[DISCORD] command_claims check failed for {message_id}: {exc}")
@@ -236,10 +240,7 @@ def _try_claim_command(message_id: int) -> bool:
                     (now - COMMAND_CLAIM_EXPIRY_SECONDS,),
                 )
                 _last_claim_cleanup = now
-            cursor = conn.execute(
-                "INSERT OR IGNORE INTO command_claims (message_id, claimed_at) VALUES (?, ?)",
-                (message_id, now),
-            )
+            cursor = conn.run(_claim(message_id, now))
             return cursor.rowcount > 0
     except Exception as exc:
         logger.error(f"[DISCORD] command_claims check failed for {message_id}: {exc}")

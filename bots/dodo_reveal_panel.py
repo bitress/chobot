@@ -656,15 +656,12 @@ def load_panels() -> dict[int, int]:
 
 def save_panel(channel_id: int, message_id: int) -> None:
     from utils.database import connect_db
+    from utils.db_core import upsert
+    from utils.db_models import DodoRevealPanel
 
     with connect_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO dodo_reveal_panels (channel_id, message_id, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET message_id=excluded.message_id, updated_at=excluded.updated_at
-            """,
-            (str(channel_id), str(message_id), int(time.time())),
-        )
+        conn.run(upsert(DodoRevealPanel, {"channel_id": str(channel_id), "message_id": str(message_id),
+                                          "updated_at": int(time.time())}, key=["channel_id"]))
         conn.commit()
 
 

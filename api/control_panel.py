@@ -25,6 +25,8 @@ from thefuzz import fuzz
 from utils.auth_tokens import get_auth_user
 from utils.config import Config
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import ControlPanelIdempotency
 from utils.helpers import clean_text
 from utils.website_identity import (
     SAVED_CHARACTERS_SQL,
@@ -2466,10 +2468,9 @@ def execute_action():
 
         # Cache idempotency
         if idempotency_key:
-            conn.execute(
-                "INSERT OR REPLACE INTO control_panel_idempotency (`key`, response_json, created_at) VALUES (?, ?, ?)",
-                (idempotency_key, json.dumps(response_payload), now),
-            )
+            conn.run(upsert(ControlPanelIdempotency, {
+                "key": idempotency_key, "response_json": json.dumps(response_payload), "created_at": now,
+            }, key=["key"]))
             conn.commit()
 
         return jsonify(response_payload)

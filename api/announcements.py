@@ -32,6 +32,8 @@ from utils.config import Config
 from utils.dashboard_access import FULL, dashboard_access
 from utils.database import connect_db
 from utils import settings_store
+from utils.db_core import insert_ignore
+from utils.db_models import FeatureAnnouncement
 
 logger = logging.getLogger("Announcements")
 
@@ -267,13 +269,11 @@ def _ensure_seeded(conn) -> None:
     now = int(time.time())
     for entry in SEED:
         clean = clean_announcement(entry)
-        conn.execute(
-            "INSERT OR IGNORE INTO feature_announcements "
-            "(id, status, priority, added_at, content, created_at, updated_at, updated_by, updated_by_name) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (clean["id"], clean["status"], clean["priority"], clean["added_at"],
-             json.dumps(clean["content"], ensure_ascii=False), now, now, "system", "Imported"),
-        )
+        conn.run(insert_ignore(FeatureAnnouncement, {
+            "id": clean["id"], "status": clean["status"], "priority": clean["priority"],
+            "added_at": clean["added_at"], "content": json.dumps(clean["content"], ensure_ascii=False),
+            "created_at": now, "updated_at": now, "updated_by": "system", "updated_by_name": "Imported",
+        }))
     settings_store.put(conn, SEEDED_KEY, str(now))
     conn.commit()
 

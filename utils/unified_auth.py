@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional
 
 from utils.config import Config
 from utils.database import connect_db
+from utils.db_core import upsert
+from utils.db_models import UserProviderLink
 
 logger = logging.getLogger("UnifiedAuth")
 
@@ -411,40 +413,24 @@ def provision_or_link_unified_account(
         roles_json = json.dumps(expand_roles(roles), separators=(",", ":"))
         raw_json = json.dumps(raw_profile, separators=(",", ":"))
 
-        conn.execute(
-            """
-            INSERT INTO user_provider_links
-            (provider, provider_user_id, unified_user_id, email, username, avatar, roles_json, raw_profile_json,
-             tier_checked_at, external_ref, linked_discord_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, provider_user_id) DO UPDATE SET
-                unified_user_id = excluded.unified_user_id,
-                email           = excluded.email,
-                username        = excluded.username,
-                avatar          = excluded.avatar,
-                roles_json      = excluded.roles_json,
-                raw_profile_json = excluded.raw_profile_json,
-                tier_checked_at = excluded.tier_checked_at,
-                external_ref    = excluded.external_ref,
-                linked_discord_id = excluded.linked_discord_id,
-                updated_at      = excluded.updated_at
-            """,
-            (
-                provider,
-                provider_user_id,
-                unified_uid,
-                clean_email,
-                username,
-                avatar,
-                roles_json,
-                raw_json,
-                int(tier_checked_at) if tier_checked_at else None,
-                external_ref or None,
-                str(discord_id_hint) if discord_id_hint else None,
-                now,
-                now,
-            ),
-        )
+        conn.run(upsert(UserProviderLink, {
+            "provider": provider,
+            "provider_user_id": provider_user_id,
+            "unified_user_id": unified_uid,
+            "email": clean_email,
+            "username": username,
+            "avatar": avatar,
+            "roles_json": roles_json,
+            "raw_profile_json": raw_json,
+            "tier_checked_at": int(tier_checked_at) if tier_checked_at else None,
+            "external_ref": external_ref or None,
+            "linked_discord_id": str(discord_id_hint) if discord_id_hint else None,
+            "created_at": now,
+            "updated_at": now,
+        }, key=["provider", "provider_user_id"], update=[
+            "unified_user_id", "email", "username", "avatar", "roles_json", "raw_profile_json",
+            "tier_checked_at", "external_ref", "linked_discord_id", "updated_at",
+        ]))
 
         conn.commit()
 

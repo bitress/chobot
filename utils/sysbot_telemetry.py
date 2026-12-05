@@ -22,6 +22,10 @@ from typing import Any, Dict, List, Optional
 
 from utils.config import Config
 from utils.database import connect_db
+from sqlalchemy import String, literal
+
+from utils.db_core import insert_ignore
+from utils.db_models import IslandEventLog
 from utils.sysbot_api import get_island_sysbot_client
 
 logger = logging.getLogger("SysBotTelemetry")
@@ -587,11 +591,12 @@ def poll_single_island(island_name: str) -> Dict[str, Any]:
         try:
             with connect_db() as conn:
                 if new_events_to_insert:
-                    conn.executemany("""
-                        INSERT OR IGNORE INTO island_events_log
-                        (event_id, island_name, event_type, message, player, origin_island, dodo_code, network_id, timestamp)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, new_events_to_insert)
+                    cols = ("event_id", "island_name", "event_type", "message", "player", "origin_island",
+                            "dodo_code", "network_id", "timestamp")
+                    rows = [dict(zip(cols, e)) for e in new_events_to_insert]
+                    for row in rows:  # SysBot's ISO text, stored as given (the DateTime type wants datetimes)
+                        row["timestamp"] = literal(row["timestamp"], String())
+                    conn.run(insert_ignore(IslandEventLog, rows))
 
                 if visits_to_insert:
                     # Skip sub arrivals the flight logger already recorded (it can win the race)

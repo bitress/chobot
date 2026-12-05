@@ -32,6 +32,9 @@ from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 
+from utils.db_core import insert_ignore
+from utils.db_models import UserAchievement, UserCheckin
+
 logger = logging.getLogger("PassportStamps")
 
 MAX_GRACE_TICKETS = 1
@@ -258,19 +261,15 @@ def check_in(conn, user_id: str, day: date) -> CheckinResult:
         return CheckinResult(streak, checked_in=False)
 
     now = int(time.time())
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO user_checkins (user_id, day, is_grace, created_at) VALUES (?, ?, 0, ?)",
-        (user_id, day.isoformat(), now),
-    )
+    cur = conn.run(insert_ignore(UserCheckin, {"user_id": user_id, "day": day.isoformat(),
+                                               "is_grace": 0, "created_at": now}))
     if not cur.rowcount:
         return CheckinResult(streak, checked_in=False)
 
     result = apply_checkin(streak, day)
     if result.grace_day:
-        conn.execute(
-            "INSERT OR IGNORE INTO user_checkins (user_id, day, is_grace, created_at) VALUES (?, ?, 1, ?)",
-            (user_id, result.grace_day.isoformat(), now),
-        )
+        conn.run(insert_ignore(UserCheckin, {"user_id": user_id, "day": result.grace_day.isoformat(),
+                                             "is_grace": 1, "created_at": now}))
     return result
 
 
@@ -425,10 +424,8 @@ def award_stamps(conn, user_id: str, metrics: dict[str, int], earned: dict[str, 
             continue
         when = milestone_time(conn, stamp, user_id, order_user_ids or [])
         earned_at = min(when, now) if when else now
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO user_achievements (user_id, achievement_id, earned_at) VALUES (?, ?, ?)",
-            (user_id, stamp.id, earned_at),
-        )
+        cur = conn.run(insert_ignore(UserAchievement, {"user_id": user_id, "achievement_id": stamp.id,
+                                                       "earned_at": earned_at}))
         if cur.rowcount:
             earned[stamp.id] = earned_at
             new.append(stamp)

@@ -33,6 +33,8 @@ from flask import (
 from utils.config import Config
 from utils.auth_tokens import get_auth_user, revoke_auth_token, update_auth_user
 from utils.database import connect_db, get_backend
+from utils.db_core import insert_ignore, upsert
+from utils.db_models import IncidentWorkflow, Island, SearchAlias
 from utils.discord_http import request as discord_request
 from utils.discord_membership import (
     DiscordMembershipUnavailable,
@@ -92,6 +94,9 @@ _DB_PATH = os.path.join(
 
 ALLOWED_CATEGORIES = ("public", "member", "order")
 ALLOWED_THEMES     = ("pink", "teal", "purple", "gold")
+# What an island edit overwrites; required_roles is left to the bot's role sync
+_ISLAND_EDIT_COLUMNS = ["name", "display_name", "is_visible", "type", "items", "theme", "cat",
+                        "description", "seasonal", "updated_at"]
 
 # Display status keys (derived from live SysBot telemetry)
 STATUS_ONLINE     = "ONLINE"
@@ -1684,26 +1689,17 @@ def island_detail(name):
                 # We do NOT include `required_roles` in the DO UPDATE SET clause
                 # so that we do not overwrite the background sync performed by the bot.
                 # It is included in INSERT so that new records get the default '[]'.
-                db2.execute(
-                    """INSERT INTO islands
-                           (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                            map_url, updated_at, required_roles)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(id) DO UPDATE SET
-                           name=excluded.name, type=excluded.type, items=excluded.items,
-                           theme=excluded.theme, cat=excluded.cat,
-                           description=excluded.description, seasonal=excluded.seasonal,
-                           updated_at=excluded.updated_at""",
-                    (
-                        island_id, upper, meta.get("display_name") if meta else None,
-                        int(bool(meta.get("is_visible", True) if meta else True)),
-                        isl_type, json.dumps(items_list),
-                        isl_theme, isl_cat, isl_desc, isl_seasonal,
-                        meta["map_url"] if meta else None,
-                        datetime.now(timezone.utc).isoformat(),
-                        json.dumps(isl_required_roles),
-                    ),
-                )
+                db2.run(upsert(Island, {
+                    "id": island_id, "name": upper,
+                    "display_name": meta.get("display_name") if meta else None,
+                    "is_visible": int(bool(meta.get("is_visible", True) if meta else True)),
+                    "type": isl_type, "items": json.dumps(items_list),
+                    "theme": isl_theme, "cat": isl_cat, "description": isl_desc, "seasonal": isl_seasonal,
+                    "map_url": meta["map_url"] if meta else None,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "required_roles": json.dumps(isl_required_roles),
+                }, key=["id"], update=["name", "type", "items", "theme", "cat", "description",
+                                       "seasonal", "updated_at"]))
                 db2.commit()
             finally:
                 db2.close()
@@ -2904,20 +2900,12 @@ def api_incidents():
         if request.method == "POST":
             if not title:
                 title = f"{source_kind.replace('_', ' ').title()} {source_id}"
-            db.execute(
-                """INSERT INTO incident_workflow
-                   (source_kind, source_id, title, status, severity, assigned_to, note, actor_user_id, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(source_kind, source_id) DO UPDATE SET
-                       title=excluded.title,
-                       status=excluded.status,
-                       severity=excluded.severity,
-                       assigned_to=excluded.assigned_to,
-                       note=excluded.note,
-                       actor_user_id=excluded.actor_user_id,
-                       updated_at=excluded.updated_at""",
-                (source_kind, source_id, title, status_value, severity, assigned_to, note, actor_user_id, now, now),
-            )
+            db.run(upsert(IncidentWorkflow, {
+                "source_kind": source_kind, "source_id": source_id, "title": title, "status": status_value,
+                "severity": severity, "assigned_to": assigned_to, "note": note,
+                "actor_user_id": actor_user_id, "created_at": now, "updated_at": now,
+            }, key=["source_kind", "source_id"], update=["title", "status", "severity", "assigned_to", "note",
+                                                         "actor_user_id", "updated_at"]))
         else:
             row = db.execute(
                 "SELECT * FROM incident_workflow WHERE source_kind = ? AND source_id = ?",
@@ -2997,11 +2985,9 @@ def api_search_aliases():
         if not alias or not target:
             return jsonify({"ok": False, "error": "alias and target are required"}), 400
         now = int(time.time())
-        db.execute(
-            "INSERT INTO search_aliases (alias, target, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(alias, kind) DO UPDATE SET target=excluded.target, created_by=excluded.created_by, created_at=excluded.created_at",
-            (alias, target, kind, session.get("discord_user_id") or "", now),
-        )
+        db.run(upsert(SearchAlias, {"alias": alias, "target": target, "kind": kind,
+                                    "created_by": session.get("discord_user_id") or "", "created_at": now},
+                      key=["alias", "kind"]))
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -3934,20 +3920,12 @@ def api_island_create():
 
     db = get_db()
     try:
-        db.execute(
-            """INSERT INTO islands
-                   (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                    map_url, updated_at, required_roles)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'[]')
-               ON CONFLICT(id) DO UPDATE SET
-                   name=excluded.name, display_name=excluded.display_name,
-                   is_visible=excluded.is_visible, type=excluded.type, items=excluded.items,
-                   theme=excluded.theme, cat=excluded.cat, description=excluded.description,
-                   seasonal=excluded.seasonal, updated_at=excluded.updated_at""",
-            (island_id, name, display_name, int(is_visible), isl_type, json.dumps(items),
-             theme, cat, desc, seasonal, map_url,
-             datetime.now(timezone.utc).isoformat()),
-        )
+        db.run(upsert(Island, {
+            "id": island_id, "name": name, "display_name": display_name, "is_visible": int(is_visible),
+            "type": isl_type, "items": json.dumps(items), "theme": theme, "cat": cat,
+            "description": desc, "seasonal": seasonal, "map_url": map_url,
+            "updated_at": datetime.now(timezone.utc).isoformat(), "required_roles": "[]",
+        }, key=["id"], update=_ISLAND_EDIT_COLUMNS))
         db.commit()
     finally:
         db.close()
@@ -4024,31 +4002,21 @@ def api_island_update(name):
         is_visible = _json_bool(data, "is_visible", _json_bool(data, "isVisible", existing.get("is_visible", True)))
 
         try:
-            db.execute(
-                """INSERT INTO islands
-                       (id, name, display_name, is_visible, type, items, theme, cat, description, seasonal,
-                        map_url, updated_at, required_roles)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'[]')
-                   ON CONFLICT(id) DO UPDATE SET
-                       name=excluded.name, display_name=excluded.display_name,
-                       is_visible=excluded.is_visible, type=excluded.type, items=excluded.items,
-                       theme=excluded.theme, cat=excluded.cat, description=excluded.description,
-                       seasonal=excluded.seasonal, updated_at=excluded.updated_at""",
-                (
-                    island_id,
-                    data.get("name", existing.get("name", island_id)).upper(),
-                    display_name,
-                    1 if is_visible else 0, # Safer bool to int cast
-                    data.get("type", existing.get("type", "")),
-                    json.dumps(items_in),
-                    theme, 
-                    cat,
-                    data.get("description", existing.get("description", "")),
-                    data.get("seasonal",    existing.get("seasonal", "")),
-                    existing.get("map_url"),
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
+            db.run(upsert(Island, {
+                "id": island_id,
+                "name": data.get("name", existing.get("name", island_id)).upper(),
+                "display_name": display_name,
+                "is_visible": 1 if is_visible else 0,
+                "type": data.get("type", existing.get("type", "")),
+                "items": json.dumps(items_in),
+                "theme": theme,
+                "cat": cat,
+                "description": data.get("description", existing.get("description", "")),
+                "seasonal": data.get("seasonal", existing.get("seasonal", "")),
+                "map_url": existing.get("map_url"),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "required_roles": "[]",
+            }, key=["id"], update=_ISLAND_EDIT_COLUMNS))
             db.commit()
         except Exception as e:
             # If it still 500s, this will expose exactly why in your server logs
@@ -4187,12 +4155,11 @@ def api_sync_maps():
                 )
                 if db.execute("SELECT changes()").fetchone()[0] == 0:
                     # Island row doesn't exist yet — create a minimal one
-                    db.execute(
-                        "INSERT OR IGNORE INTO islands (id, name, map_url, updated_at, type, items, theme, cat, "
-                        "description, seasonal, required_roles) "
-                        "VALUES (?, ?, ?, ?, '', '[]', 'teal', 'public', '', '', '[]')",
-                        (island_id, island_id.upper(), map_url, now),
-                    )
+                    db.run(insert_ignore(Island, {
+                        "id": island_id, "name": island_id.upper(), "map_url": map_url, "updated_at": now,
+                        "type": "", "items": "[]", "theme": "teal", "cat": "public",
+                        "description": "", "seasonal": "", "required_roles": "[]",
+                    }))
                 synced += 1
             except Exception as exc:
                 errors.append(f"{island_id}: {exc}")
