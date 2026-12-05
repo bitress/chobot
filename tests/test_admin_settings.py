@@ -7,7 +7,7 @@ from flask import Flask
 
 from utils import database
 from utils.config import Config
-from utils.database import _adapt_sql, connect_db
+from utils.database import connect_db
 from utils.dashboard_access import can_manage_settings
 
 OWNER = "712983261684432897"
@@ -163,9 +163,10 @@ def test_delete_needs_confirm(client):
 # --- MySQL dialect ------------------------------------------------------------
 
 def test_mysql_quotes_reserved_key_column():
-    sql, _ = _adapt_sql("SELECT key, value FROM settings WHERE key IN (?, ?)", (), "mysql")
-    assert sql == "SELECT `key`, value FROM settings WHERE `key` IN (%s, %s)"
-    sql, _ = _adapt_sql('SELECT "key", value FROM settings ORDER BY "key"', (), "mysql")
-    assert sql == "SELECT `key`, value FROM settings ORDER BY `key`"
-    sql, _ = _adapt_sql("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", (), "mysql")
-    assert "PRIMARY KEY" in sql and "`key`" in sql
+    from sqlalchemy import select
+    from sqlalchemy.dialects import mysql
+    from utils.db_models import Setting
+
+    sql = str(select(Setting.key, Setting.value).where(Setting.key.in_(["a", "b"]))
+              .order_by(Setting.key).compile(dialect=mysql.dialect()))
+    assert "`key`" in sql and " key " not in sql.replace("`key`", "")

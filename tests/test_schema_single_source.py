@@ -60,6 +60,14 @@ def test_schema_builds_on_sqlite_and_compiles_for_mysql():
             str(CreateIndex(index).compile(dialect=mysql.dialect()))
 
 
+def test_queries_are_sqlalchemy_core():
+    """App code runs SQLAlchemy Core (conn.run), compiled for the configured database. Raw SQL
+    (conn.execute) is untranslated, so SQLite SQL there would only break on MariaDB."""
+    raw = re.compile(r"\.execute(?:many)?\(")
+    offenders = [rel for rel, text in _app_files() if rel != "utils/database.py" and raw.search(text)]
+    assert offenders == []
+
+
 def test_no_hand_written_upserts():
     """Upsert syntax differs between SQLite and MySQL and the raw-SQL translator no longer rewrites
     it: utils.db_core.upsert() / insert_ignore() build the right one for each database."""

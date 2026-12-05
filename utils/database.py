@@ -1,8 +1,8 @@
-"""SQLAlchemy-backed database compatibility helpers.
+"""Database connections: SQLAlchemy engine, pooled connections and schema migrations.
 
-The app historically used sqlite3/aiosqlite directly.  This module keeps the
-small DB-API surface the rest of the code expects while allowing the backend to
-be selected with configuration.
+Production runs MariaDB (DB_BACKEND=mysql); the test suite uses temporary SQLite files.
+Queries are SQLAlchemy Core statements (tables in utils/db_models.py) run with
+connect_db().run(...), so the same code compiles for either database.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import asyncio
 import functools
 import logging
 import os
-import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -120,18 +119,18 @@ class CoreCursor:
 
 
 class Connection:
-    """One pooled connection for hand-written SQL (execute) and SQLAlchemy Core (run).
+    """One pooled connection. Queries are SQLAlchemy Core statements, run with run(), which
+    compiles them for the configured database (MariaDB in production).
 
-    Both go through the same DBAPI connection, so they share one transaction: a function moved
-    to Core can still be called with a connection the caller opened. execute() rewrites SQLite
-    SQL for MySQL (_adapt_sql); run() needs no rewriting, SQLAlchemy compiles for the database.
+    execute() passes raw SQL straight to the database driver in its own dialect and paramstyle,
+    untranslated: for tests and one-off scripts only (tests/test_schema_single_source.py keeps it
+    out of the app). Both share one transaction.
     """
 
     def __init__(self, sa_conn, dialect: str):
         self._sa = sa_conn
         self._conn = sa_conn.connection  # the pooled DBAPI connection under it
         self._dialect = dialect
-        self._last_rowcount = 0
 
     def __enter__(self):
         return self
@@ -147,34 +146,10 @@ class Connection:
         return False
 
     def execute(self, sql: str, params: Iterable[Any] | None = None):
-        if self._dialect == "mysql" and _is_select_changes(sql):
-            return StaticCursor([(self._last_rowcount,)], ["changes()"])
-
-        sql, params = _adapt_sql(sql, params or (), self._dialect)
-        
-        retries = 3
-        while True:
-            try:
-                cur = self._conn.cursor()
-                cur.execute(sql, tuple(params or ()))
-                self._last_rowcount = cur.rowcount
-                return Cursor(cur)
-            except Exception as e:
-                err_str = str(e).lower()
-                if self._dialect == "mysql" and re.search(r"CREATE\s+INDEX", sql, re.I):
-                    if "duplicate key name" in err_str or "1061" in err_str:
-                        return StaticCursor([], [])
-                if "database is locked" in err_str or "operationalerror" in err_str:
-                    try:
-                        self._conn.rollback()
-                    except Exception:
-                        pass
-                    retries -= 1
-                    if retries > 0:
-                        import time
-                        time.sleep(0.15)
-                        continue
-                raise
+        """Raw SQL for tests and scripts, sent as written (no translation between databases)."""
+        cur = self._conn.cursor()
+        cur.execute(sql, tuple(params or ()))
+        return Cursor(cur)
 
     def run(self, statement, params: dict | list[dict] | None = None):
         """Execute a SQLAlchemy Core statement (select/insert/update/delete, or upsert())."""
@@ -182,7 +157,6 @@ class Connection:
         while True:
             try:
                 result = self._sa.execute(statement, params) if params is not None else self._sa.execute(statement)
-                self._last_rowcount = result.rowcount
                 return CoreCursor(result)
             except Exception as e:
                 if "database is locked" in str(e).lower() and retries > 1:
@@ -193,18 +167,8 @@ class Connection:
                     continue
                 raise
 
-    def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]):
-        rows = list(seq_of_params)
-        if not rows:
-            return StaticCursor([], [])
-
-        last_cur = None
-        for p in rows:
-            last_cur = self.execute(sql, p)
-        return last_cur
-
     def commit(self):
-        # SQLAlchemy only commits a transaction it began (run()); execute() writes go straight
+        # SQLAlchemy only commits a transaction it began (run()); raw execute() writes go straight
         # to the DBAPI connection, so commit that too (a no-op when nothing is pending).
         if self._sa.in_transaction():
             self._sa.commit()
@@ -219,24 +183,6 @@ class Connection:
         # Returning the connection to the pool already rolls back (reset_on_return="rollback"),
         # so an explicit rollback here was a second round-trip on every request.
         self._sa.close()
-
-
-class StaticCursor:
-    def __init__(self, rows: list[tuple], columns: list[str]):
-        self._rows = rows
-        self._columns = columns
-        self.rowcount = len(rows)
-        self.lastrowid = None
-
-    def fetchone(self):
-        if not self._rows:
-            return None
-        return Row(self._rows.pop(0), self._columns)
-
-    def fetchall(self):
-        rows = self._rows
-        self._rows = []
-        return [Row(row, self._columns) for row in rows]
 
 
 # Async DB work runs on its own threads, not asyncio's default executor (only cpu+4
@@ -308,10 +254,6 @@ class AsyncConnection:
         finally:
             await self.close()
         return False
-
-    async def execute(self, sql: str, params: Iterable[Any] | None = None):
-        cursor = await _run_db("work", self._get_connection().execute, sql, params)
-        return AsyncCursor(cursor)
 
     async def run(self, statement, params: dict | list[dict] | None = None):
         cursor = await _run_db("work", self._get_connection().run, statement, params)
@@ -478,137 +420,3 @@ def connect_db(*_, **__) -> Connection:
 
 def connect_async_db(*_, **__) -> AsyncConnection:
     return AsyncConnection()
-
-
-def _is_select_changes(sql: str) -> bool:
-    return re.sub(r"\s+", " ", sql.strip()).lower() == "select changes()"
-
-
-def _adapt_sql(sql: str, params: Iterable[Any], dialect: str):
-    if dialect != "mysql":
-        return sql, params
-
-    adapted = sql
-    adapted = _adapt_mysql_ddl(adapted)
-    adapted = _adapt_mysql_datetime_functions(adapted)
-    adapted = re.sub(r"\browid\b", "id", adapted, flags=re.I)
-    adapted = re.sub(r'"([A-Za-z_][A-Za-z0-9_]*)"', r"`\1`", adapted)
-    adapted = _quote_settings_key(adapted)
-    # Escape existing % characters so PyMySQL doesn't misinterpret them
-    adapted = adapted.replace("%", "%%")
-    adapted = _replace_qmarks(adapted)
-    return adapted, params
-
-
-def _replace_qmarks(sql: str) -> str:
-    out = []
-    in_single = False
-    in_double = False
-    for ch in sql:
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        if ch == "?" and not in_single and not in_double:
-            out.append("%s")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _adapt_mysql_ddl(sql: str) -> str:
-    if not re.search(r"CREATE\s+TABLE", sql, re.I):
-        if re.search(r"CREATE\s+INDEX", sql, re.I):
-            sql = re.sub(r"\s+COLLATE\s+NOCASE ", "", sql, flags=re.I)
-            sql = re.sub(r"\bIF\s+NOT\s+EXISTS\s+", "", sql, flags=re.I)
-            # Prevent MySQL Error 1071 (max key length 3072 bytes) on unconstrained TEXT columns
-            sql = re.sub(r"\bdestination(?!\s*\(\d+\))\b", "destination(128)", sql, flags=re.I)
-        return sql
-
-    replacements = [
-        (r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "BIGINT PRIMARY KEY AUTO_INCREMENT"),
-        (r"\bINTEGER\s+PRIMARY\s+KEY\b", "BIGINT PRIMARY KEY"),
-        (r"\buser_id\s+TEXT\s+PRIMARY\s+KEY\b", "user_id VARCHAR(64) PRIMARY KEY"),
-        (r"\buser_id\s+TEXT\s+NOT\s+NULL\b", "user_id VARCHAR(64) NOT NULL"),
-        (r"\buser_id\s+TEXT\b", "user_id VARCHAR(64)"),
-        (r"\bid\s+TEXT\s+PRIMARY\s+KEY\b", "id VARCHAR(255) PRIMARY KEY"),
-        (r"\bid\s+TEXT\s+NOT\s+NULL\b", "id VARCHAR(255) NOT NULL"),
-        (r"\busername\s+TEXT\s+NOT\s+NULL\b", "username VARCHAR(255) NOT NULL"),
-        (r"\busername\s+TEXT\b", "username VARCHAR(255)"),
-        (r"\bisland_id\s+TEXT\s+NOT\s+NULL\b", "island_id VARCHAR(64) NOT NULL"),
-        (r"\bisland_name\s+TEXT\s+NOT\s+NULL\b", "island_name VARCHAR(128) NOT NULL"),
-        (r"\bisland_name\s+TEXT\b", "island_name VARCHAR(128)"),
-        (r"\bevent_type\s+TEXT\s+NOT\s+NULL\b", "event_type VARCHAR(64) NOT NULL"),
-        (r"\bvillager_name\s+TEXT\s+NOT\s+NULL\b", "villager_name VARCHAR(128) NOT NULL"),
-        (r"\bdestination\s+TEXT\s+NOT\s+NULL\b", "destination VARCHAR(255) NOT NULL"),
-        (r"\borigin_island\s+TEXT\s+NOT\s+NULL\b", "origin_island VARCHAR(255) NOT NULL"),
-        (r"\bign\s+TEXT\s+NOT\s+NULL\b", "ign VARCHAR(255) NOT NULL"),
-        (r"\bname\s+TEXT\s+PRIMARY\s+KEY\b", "name VARCHAR(255) PRIMARY KEY"),
-        (r"\bkey\s+TEXT\s+PRIMARY\s+KEY\b", "`key` VARCHAR(255) PRIMARY KEY"),
-        (r"\bisland_id\s+TEXT\s+PRIMARY\s+KEY\b", "island_id VARCHAR(255) PRIMARY KEY"),
-        (r"\bisland_clean\s+TEXT\s+NOT\s+NULL\b", "island_clean VARCHAR(255) NOT NULL"),
-        (r"\bkind\s+TEXT\s+NOT\s+NULL\b", "kind VARCHAR(64) NOT NULL"),
-        (r"\bchannel_id\s+TEXT\s+PRIMARY\s+KEY\b", "channel_id VARCHAR(64) PRIMARY KEY"),
-        (r"\bchannel_id\s+TEXT\b", "channel_id VARCHAR(64)"),
-        (r"\bfeature_id\s+TEXT\s+NOT\s+NULL\b", "feature_id VARCHAR(128) NOT NULL"),
-        (r"\bfeature_id\s+TEXT\b", "feature_id VARCHAR(128)"),
-        (r"\bisland_name\s+TEXT\s+PRIMARY\s+KEY\b", "island_name VARCHAR(128) PRIMARY KEY"),
-    ]
-    for pattern, replacement in replacements:
-        sql = re.sub(pattern, replacement, sql, flags=re.I)
-    if re.search(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+warnings\b", sql, re.I) and not re.search(r"\bid\b", sql, re.I):
-        sql = re.sub(r"\(\s*", "(\n                id BIGINT PRIMARY KEY AUTO_INCREMENT,\n                ", sql, count=1)
-    return sql
-
-
-def _adapt_mysql_datetime_functions(sql: str) -> str:
-    sql = re.sub(
-        r"strftime\('%s','now','\+8 hours','start of day','-8 hours'\)",
-        "UNIX_TIMESTAMP(DATE_SUB(DATE(UTC_TIMESTAMP() + INTERVAL 8 HOUR), INTERVAL 8 HOUR))",
-        sql,
-        flags=re.I,
-    )
-    sql = re.sub(
-        r"strftime\('%s','now','-(\d+) days'\)",
-        r"UNIX_TIMESTAMP(DATE_SUB(UTC_TIMESTAMP(), INTERVAL \1 DAY))",
-        sql,
-        flags=re.I,
-    )
-    sql = re.sub(
-        r"DATE\(timestamp,\s*'unixepoch',\s*'\+8 hours'\)",
-        # A string like SQLite's: a MySQL DATE comes back as datetime.date, which
-        # jsonify renders as "Thu, 26 Nov 2026 00:00:00 GMT" (an invalid date to JS).
-        "DATE_FORMAT(FROM_UNIXTIME(timestamp) + INTERVAL 8 HOUR, '%Y-%m-%d')",
-        sql,
-        flags=re.I,
-    )
-    sql = re.sub(
-        r"datetime\(timestamp,\s*'unixepoch',\s*'\+8 hours'\)",
-        "DATE_FORMAT(FROM_UNIXTIME(timestamp) + INTERVAL 8 HOUR, '%Y-%m-%d %H:%i:%s')",
-        sql,
-        flags=re.I,
-    )
-    sql = re.sub(
-        r"CAST\(strftime\('%H',\s*timestamp,\s*'unixepoch',\s*'\+8 hours'\)\s+AS\s+INTEGER\)",
-        "CAST(DATE_FORMAT(FROM_UNIXTIME(timestamp) + INTERVAL 8 HOUR, '%H') AS UNSIGNED)",
-        sql,
-        flags=re.I,
-    )
-    sql = re.sub(
-        r"CAST\(strftime\('%w',\s*timestamp,\s*'unixepoch',\s*'\+8 hours'\)\s+AS\s+INTEGER\)",
-        "(DAYOFWEEK(FROM_UNIXTIME(timestamp) + INTERVAL 8 HOUR) - 1)",
-        sql,
-        flags=re.I,
-    )
-    return sql
-
-
-def _quote_settings_key(sql: str) -> str:
-    if not re.search(r"\b(settings|control_panel_idempotency)\b", sql, re.I):
-        return sql
-    # `key` is reserved in MySQL. Only rewrite it after these keywords so PRIMARY KEY is left
-    # alone. Upserts are built by utils.db_core, which quotes it itself.
-    sql = re.sub(r"\b(SELECT|WHERE|AND|OR|ORDER\s+BY)\s+key\b", r"\1 `key`", sql, flags=re.I)
-    sql = re.sub(r"\bWHERE\s+key\s*=", "WHERE `key` =", sql, flags=re.I)
-    sql = re.sub(r"\(\s*key\s*,", "(`key`,", sql, flags=re.I)
-    return sql
