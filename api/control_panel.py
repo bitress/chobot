@@ -29,7 +29,7 @@ from utils.db_core import upsert
 from utils.db_models import ControlPanelIdempotency
 from utils.helpers import clean_text
 from utils.website_identity import (
-    SAVED_CHARACTERS_SQL,
+    SAVED_CHARACTERS_QUERY,
     account_label,
     account_tiers,
     saved_character_owners,
@@ -920,7 +920,7 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
 
     # 2. Website saved characters: IGN + island, then IGN only
     if not found:
-        owners = saved_character_owners(conn.execute(SAVED_CHARACTERS_SQL).fetchall(), ign, origin)
+        owners = saved_character_owners(conn.run(SAVED_CHARACTERS_QUERY).fetchall(), ign, origin)
         if owners:
             found, found_via = [{"id": owners[0], "name": f"{ign} from {origin}"}], "saved_character"
 

@@ -18,7 +18,27 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ui import View, UserSelect, Select, button
 from utils.config import Config
+from sqlalchemy import and_, case, delete, func, insert, literal, or_, select, update
+
 from utils.database import connect_async_db
+from utils.db_models import (
+    DashboardAuditEvent, DodoRevealMessage, Island, IslandVisit, MemberIdentityEvent, UserModerationStatus, UserProviderLink,
+    UserSavedCharacter, Warning, WebsiteLoginEvent,
+)
+
+V = IslandVisit.__table__
+RV = DodoRevealMessage.__table__
+PL = UserProviderLink.__table__
+SC = UserSavedCharacter.__table__
+W = Warning.__table__
+MS = UserModerationStatus.__table__
+WEBSITE_PROVIDERS = ("patreon", "twitch")
+
+
+def _recent_reveals(island_clean: str, since: int, *columns):
+    """The latest 40 Dodo reveals for an island since `since`."""
+    return (select(*columns).where(RV.c.island_clean == island_clean, RV.c.created_at >= since)
+            .order_by(RV.c.created_at.desc()).limit(40))
 from utils.helpers import clean_text
 from utils import island_access
 from utils.flight_matching import (
@@ -41,7 +61,7 @@ from utils.sysbot_telemetry import (
     unregister_flight_event_listener,
 )
 from utils.website_identity import (
-    SAVED_CHARACTERS_SQL,
+    SAVED_CHARACTERS_QUERY,
     account_label,
     saved_character_owners,
     website_traveler_account,
@@ -619,16 +639,14 @@ def _website_candidates_for_visit(visit_id: int, query: str | None = None) -> li
         return out
     try:
         with connect_db() as conn:
-            visit = conn.execute(
-                "SELECT ign, destination, timestamp FROM island_visits WHERE id = ?", (visit_id,),
-            ).fetchone()
+            visit = conn.run(select(V.c.ign, V.c.destination, V.c.timestamp).where(V.c.id == visit_id)).fetchone()
             if not visit:
                 return out
             ign, destination, ts = visit[0], visit[1], int(visit[2] or 0)
-            reveals = conn.execute(
-                "SELECT user_id, created_at FROM dodo_reveal_messages WHERE island_clean = ? "
-                "AND created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 50",
-                (clean_text(destination), ts - 7200, ts + 120),
+            reveals = conn.run(
+                select(RV.c.user_id, RV.c.created_at)
+                .where(RV.c.island_clean == clean_text(destination), RV.c.created_at.between(ts - 7200, ts + 120))
+                .order_by(RV.c.created_at.desc()).limit(50)
             ).fetchall()
     except Exception as exc:
         logger.debug(f"[FLIGHT] Website candidates for visit #{visit_id} failed: {exc}")
@@ -658,10 +676,8 @@ def _fetch_investigation(visit_id: int, mod_id: str, mod_name: str) -> dict:
                  "ign_history": None, "user_id": "", "error": None}
     try:
         with connect_db() as conn:
-            row = conn.execute(
-                "SELECT ign, origin_island, destination, timestamp, logger_detail FROM island_visits WHERE id = ?",
-                (visit_id,),
-            ).fetchone()
+            row = conn.run(select(V.c.ign, V.c.origin_island, V.c.destination, V.c.timestamp, V.c.logger_detail)
+                           .where(V.c.id == visit_id)).fetchone()
     except Exception as exc:
         out["error"] = f"Couldn't read flight #{visit_id}: {exc}"
         return out
@@ -898,14 +914,15 @@ def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str
     from utils.database import connect_db
 
     q = (query or "").strip().lower()
-    like = f"%{q}%"
     try:
         with connect_db() as conn:
-            rows = conn.execute(
-                "SELECT unified_user_id, username, provider FROM user_provider_links "
-                "WHERE provider IN ('patreon', 'twitch') AND (LOWER(username) LIKE ? OR LOWER(unified_user_id) LIKE ? "
-                "OR provider_user_id = ?) ORDER BY username LIMIT ?",
-                (like, like, q, limit),
+            rows = conn.run(
+                select(PL.c.unified_user_id, PL.c.username, PL.c.provider)
+                .where(PL.c.provider.in_(WEBSITE_PROVIDERS),
+                       or_(func.lower(PL.c.username).contains(q, autoescape=True),
+                           func.lower(PL.c.unified_user_id).contains(q, autoescape=True),
+                           PL.c.provider_user_id == q))
+                .order_by(PL.c.username).limit(limit)
             ).fetchall()
     except Exception as exc:
         logger.debug(f"[FLIGHT] Website account search failed: {exc}")
@@ -916,7 +933,7 @@ def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str
         out.append((label[:100], str(uid)[:100]))
     # Also the in-game names / islands on their passports: mods usually know the IGN, not the login
     seen = {uid for _label, uid in out}
-    for uid, ign, island in _website_character_rows(f"%{q}%", limit) if q else []:
+    for uid, ign, island in _website_character_rows(q, limit) if q else []:
         if len(out) >= limit or uid in seen:
             continue
         seen.add(uid)
@@ -924,26 +941,22 @@ def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str
     return out
 
 
-# Saved characters on accounts with a Patreon / Twitch login (the accounts the website acts on)
-_WEBSITE_CHARACTERS_SQL = (
-    "SELECT user_id, ign, island_name FROM user_saved_characters WHERE "
-    "(user_id IN (SELECT unified_user_id FROM user_provider_links WHERE provider IN ('patreon', 'twitch')) "
-    "OR user_id IN (SELECT provider_user_id FROM user_provider_links WHERE provider IN ('patreon', 'twitch')))"
-)
-
-
-def _website_character_rows(like: str | None = None, limit: int = 2000) -> list[tuple[str, str, str]]:
-    """(account id, ign, island) of saved characters on Patreon / Twitch accounts, optionally
-    where the IGN or island matches a LIKE pattern. Blocking."""
+def _website_character_rows(term: str | None = None, limit: int = 2000) -> list[tuple[str, str, str]]:
+    """(account id, ign, island) of saved characters on accounts with a Patreon / Twitch login
+    (the accounts the website acts on), optionally where the IGN or island contains `term`. Blocking."""
     from utils.database import connect_db
 
-    sql, params = _WEBSITE_CHARACTERS_SQL, []
-    if like:
-        sql += " AND (LOWER(ign) LIKE ? OR LOWER(island_name) LIKE ?)"
-        params += [like, like]
+    website = PL.c.provider.in_(WEBSITE_PROVIDERS)
+    stmt = select(SC.c.user_id, SC.c.ign, SC.c.island_name).where(or_(
+        SC.c.user_id.in_(select(PL.c.unified_user_id).where(website)),
+        SC.c.user_id.in_(select(PL.c.provider_user_id).where(website)),
+    ))
+    if term:
+        stmt = stmt.where(or_(func.lower(SC.c.ign).contains(term, autoescape=True),
+                              func.lower(SC.c.island_name).contains(term, autoescape=True)))
     try:
         with connect_db() as conn:
-            rows = conn.execute(f"{sql} LIMIT ?", (*params, limit)).fetchall()
+            rows = conn.run(stmt.limit(limit)).fetchall()
     except Exception as exc:
         logger.debug(f"[FLIGHT] Website character lookup failed: {exc}")
         return []
@@ -961,20 +974,17 @@ def _website_suggestions(visit_id: int, exclude: set[str] | None = None, limit: 
 
     try:
         with connect_db() as conn:
-            visit = conn.execute(
-                "SELECT ign, origin_island, destination, timestamp FROM island_visits WHERE id = ?", (visit_id,),
-            ).fetchone()
+            visit = conn.run(select(V.c.ign, V.c.origin_island, V.c.destination, V.c.timestamp)
+                             .where(V.c.id == visit_id)).fetchone()
             if not visit:
                 return []
             ign, origin, destination, ts = visit[0] or "", visit[1] or "", visit[2] or "", int(visit[3] or 0)
-            other_reveals = conn.execute(
-                "SELECT user_id, island_clean, created_at FROM dodo_reveal_messages "
-                "WHERE created_at BETWEEN ? AND ? ORDER BY created_at DESC LIMIT 100",
-                (ts - 7200, ts + 120),
+            other_reveals = conn.run(
+                select(RV.c.user_id, RV.c.island_clean, RV.c.created_at)
+                .where(RV.c.created_at.between(ts - 7200, ts + 120)).order_by(RV.c.created_at.desc()).limit(100)
             ).fetchall()
-            logins = conn.execute(
-                "SELECT unified_user_id, username FROM user_provider_links WHERE provider IN ('patreon', 'twitch')"
-            ).fetchall()
+            logins = conn.run(select(PL.c.unified_user_id, PL.c.username)
+                              .where(PL.c.provider.in_(WEBSITE_PROVIDERS))).fetchall()
     except Exception as exc:
         logger.debug(f"[FLIGHT] Website suggestions for visit #{visit_id} failed: {exc}")
         return []
@@ -1381,16 +1391,11 @@ class AdmitConfirmView(discord.ui.View):
             if visit_id is not None:
                 async with connect_async_db() as db:
                     # Mark the visit as authorized now that a mod has manually admitted the traveler
-                    await db.execute(
-                        "UPDATE island_visits SET authorized = 1 WHERE id = ?",
-                        (visit_id,),
-                    )
+                    await db.run(update(V).where(V.c.id == visit_id).values(authorized=1))
                     # Link the selected Discord member to the visit record if provided
                     if self.selected_member:
-                        await db.execute(
-                            "UPDATE island_visits SET user_id = ? WHERE id = ? AND user_id IS NULL",
-                            (self.selected_member.id, visit_id),
-                        )
+                        await db.run(update(V).where(V.c.id == visit_id, V.c.user_id.is_(None))
+                                     .values(user_id=self.selected_member.id))
             target_id = self.selected_member.id if self.selected_member else None
             await cog.add_warning(target_id, interaction.guild.id, None, interaction.user.id, visit_id, action_type='ADMIT')
         # Update the confirmation message to show success
@@ -1670,7 +1675,7 @@ class TravelerActionView(discord.ui.View):
             return
         try:
             async with connect_async_db() as db:
-                cur = await db.execute("SELECT logger_detail FROM island_visits WHERE id = ?", (visit_id,))
+                cur = await db.run(select(V.c.logger_detail).where(V.c.id == visit_id))
                 row = await cur.fetchone()
             member = (json.loads(row[0]) if row and row[0] else {}).get("member") or {}
         except Exception:
@@ -1707,7 +1712,7 @@ class TravelerActionView(discord.ui.View):
             return False
         try:
             async with connect_async_db() as db:
-                cur = await db.execute("SELECT logger_detail FROM island_visits WHERE id = ?", (visit_id,))
+                cur = await db.run(select(V.c.logger_detail).where(V.c.id == visit_id))
                 row = await cur.fetchone()
             member = (json.loads(row[0]) if row and row[0] else {}).get("member") or {}
         except Exception as exc:
@@ -2038,7 +2043,7 @@ class VerifiedFlightFlagView(discord.ui.View):
             # Fallback: resolve via island_visits record, if present.
             try:
                 async with connect_async_db() as db:
-                    cur = await db.execute("SELECT user_id FROM island_visits WHERE id = ? LIMIT 1", (visit_id,))
+                    cur = await db.run(select(V.c.user_id).where(V.c.id == visit_id).limit(1))
                     row = await cur.fetchone()
                 if row and row[0]:
                     traveler_member = await self._resolve_member(guild, int(row[0]))
@@ -2304,7 +2309,7 @@ class FlightLoggerCog(commands.Cog):
         roles: set[int] = set()
         try:
             async with connect_async_db() as db:
-                cur = await db.execute("SELECT required_roles FROM islands")
+                cur = await db.run(select(Island.required_roles))
                 rows = await cur.fetchall()
             for (required_roles_raw,) in rows:
                 try:
@@ -2344,15 +2349,7 @@ class FlightLoggerCog(commands.Cog):
         cutoff = int(discord.utils.utcnow().timestamp()) - max_age_seconds
         try:
             async with connect_async_db() as db:
-                cur = await db.execute(
-                    """
-                    SELECT message_url, username, nickname FROM dodo_reveal_messages
-                    WHERE island_clean = ? AND created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT 40
-                    """,
-                    (dest_clean, cutoff),
-                )
+                cur = await db.run(_recent_reveals(dest_clean, cutoff, RV.c.message_url, RV.c.username, RV.c.nickname))
                 rows = await cur.fetchall()
         except Exception as exc:
             logger.warning(f"[FLIGHT] dodo_reveal_messages lookup failed: {exc}")
@@ -2380,15 +2377,8 @@ class FlightLoggerCog(commands.Cog):
         cutoff = int(discord.utils.utcnow().timestamp()) - max_age_seconds
         try:
             async with connect_async_db() as db:
-                cur = await db.execute(
-                    """
-                    SELECT user_id, message_url, username, nickname FROM dodo_reveal_messages
-                    WHERE island_clean = ? AND created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT 40
-                    """,
-                    (dest_clean, cutoff),
-                )
+                cur = await db.run(_recent_reveals(dest_clean, cutoff, RV.c.user_id, RV.c.message_url,
+                                                   RV.c.username, RV.c.nickname))
                 rows = await cur.fetchall()
         except Exception as exc:
             logger.warning(f"[FLIGHT] dodo_reveal_messages member lookup failed: {exc}")
@@ -2442,7 +2432,7 @@ class FlightLoggerCog(commands.Cog):
         """Website accounts with a saved character matching the flight (IGN + island first)."""
         try:
             async with connect_async_db() as db:
-                cur = await db.execute(SAVED_CHARACTERS_SQL)
+                cur = await db.run(SAVED_CHARACTERS_QUERY)
                 rows = await cur.fetchall()
         except Exception as exc:
             logger.warning(f"[FLIGHT] user_saved_characters lookup failed: {exc}")
@@ -2460,11 +2450,8 @@ class FlightLoggerCog(commands.Cog):
         cutoff = int(discord.utils.utcnow().timestamp()) - 7200
         try:
             async with connect_async_db() as db:
-                cur = await db.execute(
-                    "SELECT user_id, message_url, username, nickname FROM dodo_reveal_messages "
-                    "WHERE island_clean = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 40",
-                    (dest_clean, cutoff),
-                )
+                cur = await db.run(_recent_reveals(dest_clean, cutoff, RV.c.user_id, RV.c.message_url,
+                                                   RV.c.username, RV.c.nickname))
                 rows = await cur.fetchall()
         except Exception as exc:
             logger.warning(f"[FLIGHT] dodo_reveal_messages website lookup failed: {exc}")
@@ -2519,37 +2506,26 @@ class FlightLoggerCog(commands.Cog):
         now_ts = int(discord.utils.utcnow().timestamp())
         mod_name = self._mod_display_name(mod_id)
         async with connect_async_db() as db:
-            try:
-                cursor = await db.execute(
-                    "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type, mod_name) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, guild_id, reason, mod_id, now_ts, visit_id, action_type, mod_name)
-                )
-            except Exception as exc:
-                # warnings.mod_name is added by the API's migration; without it, store the row anyway
-                logger.debug(f"[FLIGHT] warnings.mod_name unavailable ({exc}); saving without it")
-                cursor = await db.execute(
-                    "INSERT INTO warnings (user_id, guild_id, reason, mod_id, timestamp, visit_id, action_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, guild_id, reason, mod_id, now_ts, visit_id, action_type)
-                )
+            cursor = await db.run(insert(W).values(
+                user_id=user_id, guild_id=guild_id, reason=reason, mod_id=mod_id, timestamp=now_ts,
+                visit_id=visit_id, action_type=action_type, mod_name=mod_name,
+            ))
             warning_id = cursor.lastrowid
 
         # Sync Discord-issued bans into the shared sanctions table so the web XLog shows them.
         if action_type == 'BAN' and user_id:
             try:
                 async with connect_async_db() as db:
-                    existing = await db.execute(
-                        "SELECT 1 FROM user_moderation_status WHERE user_id = ? AND action_type = 'BAN' AND is_active = 1",
-                        (str(user_id),)
+                    existing = await db.run(
+                        select(literal(1)).where(MS.c.user_id == str(user_id), MS.c.action_type == "BAN",
+                                                 MS.c.is_active == 1)
                     )
                     if not await existing.fetchone():
-                        await db.execute(
-                            "INSERT INTO user_moderation_status "
-                            "(user_id, discord_id, action_type, reason, mod_id, mod_name, created_at, expires_at, is_active) "
-                            "VALUES (?, ?, 'BAN', ?, ?, ?, ?, NULL, 1)",
-                            (str(user_id), str(user_id), reason or "Banned via Discord", str(mod_id), f"Discord:{mod_id}",
-                             int(discord.utils.utcnow().timestamp()))
-                        )
+                        await db.run(insert(MS).values(
+                            user_id=str(user_id), discord_id=str(user_id), action_type="BAN",
+                            reason=reason or "Banned via Discord", mod_id=str(mod_id), mod_name=f"Discord:{mod_id}",
+                            created_at=int(discord.utils.utcnow().timestamp()), expires_at=None, is_active=1,
+                        ))
             except Exception as exc:
                 logger.debug(f"[FLIGHT] Could not sync BAN to user_moderation_status for {user_id}: {exc}")
 
@@ -2591,20 +2567,19 @@ class FlightLoggerCog(commands.Cog):
         }
         try:
             async with connect_async_db() as db:
-                await db.execute(
-                    "INSERT INTO dashboard_audit_events (actor_user_id, actor_name, action, target, details, created_at) "
-                    "VALUES (?, ?, 'DISCORD_PUNISHMENT', ?, ?, ?)",
-                    (str(mod_id), f"Discord:{mod_id}", f"visit:{visit_id}", json.dumps(details), created_at),
-                )
+                await db.run(insert(DashboardAuditEvent).values(
+                    actor_user_id=str(mod_id), actor_name=f"Discord:{mod_id}", action="DISCORD_PUNISHMENT",
+                    target=f"visit:{visit_id}", details=json.dumps(details), created_at=created_at,
+                ))
         except Exception as exc:
             logger.warning(f"[FLIGHT] Could not record punishment for undo (visit #{visit_id}): {exc}")
 
     async def get_warn_count(self, user_id: int, guild_id: int, days: int = WARN_EXPIRY_DAYS):
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(days=days)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM warnings WHERE user_id = ? AND guild_id = ? AND timestamp > ? AND action_type = 'WARN'",
-                (user_id, guild_id, cutoff)
+            cursor = await db.run(
+                select(func.count()).where(W.c.user_id == user_id, W.c.guild_id == guild_id, W.c.timestamp > cutoff,
+                                           W.c.action_type == "WARN")
             )
             row = await cursor.fetchone()
             return row[0] if row else 0
@@ -2612,38 +2587,34 @@ class FlightLoggerCog(commands.Cog):
     async def remove_latest_warning(self, user_id: int, guild_id: int):
         """Remove the most recent warning for a user and return its details."""
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "SELECT rowid, reason, mod_id, timestamp FROM warnings WHERE user_id = ? AND guild_id = ? ORDER BY timestamp DESC LIMIT 1",
-                (user_id, guild_id)
+            cursor = await db.run(
+                select(W.c.id, W.c.reason, W.c.mod_id, W.c.timestamp)
+                .where(W.c.user_id == user_id, W.c.guild_id == guild_id).order_by(W.c.timestamp.desc()).limit(1)
             )
             row = await cursor.fetchone()
             if row:
-                rowid, reason, mod_id, timestamp = row
-                await db.execute("DELETE FROM warnings WHERE rowid = ?", (rowid,))
+                warning_id, reason, mod_id, timestamp = row
+                await db.run(delete(W).where(W.c.id == warning_id))
                 return {"reason": reason, "mod_id": mod_id, "timestamp": timestamp}
         return None
 
     async def remove_all_warnings(self, user_id: int, guild_id: int):
         """Remove all warnings for a user and return the count removed."""
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "DELETE FROM warnings WHERE user_id = ? AND guild_id = ?",
-                (user_id, guild_id)
-            )
+            cursor = await db.run(delete(W).where(W.c.user_id == user_id, W.c.guild_id == guild_id))
             return cursor.rowcount
 
     async def get_warnings(self, user_id: int, guild_id: int, days: int = 30):
         """Get all warnings for a user within the specified number of days, including any linked island visit."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(days=days)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                """SELECT w.reason, w.mod_id, w.timestamp, w.visit_id,
-                          iv.ign, iv.origin_island, iv.destination, iv.timestamp
-                   FROM warnings w
-                   LEFT JOIN island_visits iv ON w.visit_id = iv.id
-                   WHERE w.user_id = ? AND w.guild_id = ? AND w.timestamp > ? AND w.action_type = 'WARN'
-                   ORDER BY w.timestamp DESC""",
-                (user_id, guild_id, cutoff)
+            cursor = await db.run(
+                select(W.c.reason, W.c.mod_id, W.c.timestamp, W.c.visit_id,
+                       V.c.ign, V.c.origin_island, V.c.destination, V.c.timestamp.label("visit_timestamp"))
+                .select_from(W.outerjoin(V, W.c.visit_id == V.c.id))
+                .where(W.c.user_id == user_id, W.c.guild_id == guild_id, W.c.timestamp > cutoff,
+                       W.c.action_type == "WARN")
+                .order_by(W.c.timestamp.desc())
             )
             rows = await cursor.fetchall()
             return [
@@ -2658,9 +2629,8 @@ class FlightLoggerCog(commands.Cog):
         """Find the most recent island_visits.id for the given IGN within the last N hours."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(hours=hours)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "SELECT id FROM island_visits WHERE ign = ? AND timestamp > ? ORDER BY timestamp DESC LIMIT 1",
-                (ign, cutoff)
+            cursor = await db.run(
+                select(V.c.id).where(V.c.ign == ign, V.c.timestamp > cutoff).order_by(V.c.timestamp.desc()).limit(1)
             )
             row = await cursor.fetchone()
             return row[0] if row else None
@@ -2697,9 +2667,9 @@ class FlightLoggerCog(commands.Cog):
         """Find the most recent island_visits.id for the given Discord user within the last N hours."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(hours=hours)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "SELECT id FROM island_visits WHERE user_id = ? AND guild_id = ? AND timestamp > ? ORDER BY timestamp DESC LIMIT 1",
-                (user_id, guild_id, cutoff)
+            cursor = await db.run(
+                select(V.c.id).where(V.c.user_id == user_id, V.c.guild_id == guild_id, V.c.timestamp > cutoff)
+                .order_by(V.c.timestamp.desc()).limit(1)
             )
             row = await cursor.fetchone()
             return row[0] if row else None
@@ -2710,19 +2680,13 @@ class FlightLoggerCog(commands.Cog):
         Only visits that were actually cleared count (review_status 'authorised'): a matched
         flight that was then flagged keeps authorized = 1, but must not clear later flights."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(hours=hours)).timestamp())
-        guild_clause = "AND guild_id = ?" if guild_id is not None else ""
-        params = [ign, cutoff]
+        stmt = (select(V.c.id, V.c.user_id, V.c.guild_id, V.c.destination, V.c.timestamp)
+                .where(V.c.ign == ign, V.c.timestamp > cutoff, V.c.authorized == 1, V.c.user_id.is_not(None),
+                       V.c.review_status == "authorised"))
         if guild_id is not None:
-            params.append(guild_id)
+            stmt = stmt.where(V.c.guild_id == guild_id)
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                f"""SELECT id, user_id, guild_id, destination, timestamp
-                   FROM island_visits
-                   WHERE ign = ? AND timestamp > ? AND authorized = 1 AND user_id IS NOT NULL
-                     AND review_status = 'authorised' {guild_clause}
-                   ORDER BY timestamp DESC LIMIT 1""",
-                params,
-            )
+            cursor = await db.run(stmt.order_by(V.c.timestamp.desc()).limit(1))
             row = await cursor.fetchone()
             if not row:
                 return None
@@ -2774,14 +2738,10 @@ class FlightLoggerCog(commands.Cog):
         guild_id = member.guild.id if getattr(member, "guild", None) else None
         ts = created_at or int(discord.utils.utcnow().timestamp())
         async with connect_async_db() as db:
-            await db.execute(
-                """
-                INSERT INTO member_identity_events
-                    (user_id, guild_id, event_type, old_display_name, new_display_name, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (member.id, guild_id, event_type, old_display_name, new_display_name, ts),
-            )
+            await db.run(insert(MemberIdentityEvent).values(
+                user_id=member.id, guild_id=guild_id, event_type=event_type, old_display_name=old_display_name,
+                new_display_name=new_display_name, created_at=ts,
+            ))
 
     async def get_recent_identity_events(
         self,
@@ -2792,28 +2752,12 @@ class FlightLoggerCog(commands.Cog):
         """Return recent nickname/join events for a member, newest first."""
         cutoff = int(discord.utils.utcnow().timestamp()) - window_seconds
         async with connect_async_db() as db:
-            if guild_id is None:
-                cursor = await db.execute(
-                    """
-                    SELECT event_type, old_display_name, new_display_name, created_at
-                    FROM member_identity_events
-                    WHERE user_id = ? AND created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT 10
-                    """,
-                    (user_id, cutoff),
-                )
-            else:
-                cursor = await db.execute(
-                    """
-                    SELECT event_type, old_display_name, new_display_name, created_at
-                    FROM member_identity_events
-                    WHERE user_id = ? AND guild_id = ? AND created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT 10
-                    """,
-                    (user_id, guild_id, cutoff),
-                )
+            E = MemberIdentityEvent
+            stmt = (select(E.event_type, E.old_display_name, E.new_display_name, E.created_at)
+                    .where(E.user_id == user_id, E.created_at >= cutoff))
+            if guild_id is not None:
+                stmt = stmt.where(E.guild_id == guild_id)
+            cursor = await db.run(stmt.order_by(E.created_at.desc()).limit(10))
             rows = await cursor.fetchall()
             return [
                 {
@@ -2829,12 +2773,10 @@ class FlightLoggerCog(commands.Cog):
         """Get all island visits for a user within the specified number of days."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(days=days)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                """SELECT id, ign, origin_island, destination, authorized, timestamp
-                   FROM island_visits
-                   WHERE user_id = ? AND guild_id = ? AND timestamp > ?
-                   ORDER BY timestamp DESC""",
-                (user_id, guild_id, cutoff)
+            cursor = await db.run(
+                select(V.c.id, V.c.ign, V.c.origin_island, V.c.destination, V.c.authorized, V.c.timestamp)
+                .where(V.c.user_id == user_id, V.c.guild_id == guild_id, V.c.timestamp > cutoff)
+                .order_by(V.c.timestamp.desc())
             )
             rows = await cursor.fetchall()
             return [
@@ -2868,24 +2810,25 @@ class FlightLoggerCog(commands.Cog):
     async def _write_visit(self, db, ign, origin_island, destination, user_id, guild_id, authorized, timestamp, island_type, has_access, review_status) -> int | None:
         """Take over SysBot telemetry's 'unchecked' row for this arrival, or insert a new visit."""
         if island_type == 'sub':
-            cursor = await db.execute(
-                "SELECT id FROM island_visits WHERE review_status = 'unchecked' AND user_id IS NULL "
-                "AND LOWER(ign) = LOWER(?) AND LOWER(destination) = LOWER(?) AND timestamp BETWEEN ? AND ? "
-                "ORDER BY ABS(timestamp - ?) LIMIT 1",
-                (ign, destination, timestamp - TELEMETRY_CLAIM_SECONDS, timestamp + TELEMETRY_CLAIM_SECONDS, timestamp),
+            cursor = await db.run(
+                select(V.c.id)
+                .where(V.c.review_status == "unchecked", V.c.user_id.is_(None),
+                       func.lower(V.c.ign) == func.lower(ign), func.lower(V.c.destination) == func.lower(destination),
+                       V.c.timestamp.between(timestamp - TELEMETRY_CLAIM_SECONDS, timestamp + TELEMETRY_CLAIM_SECONDS))
+                .order_by(func.abs(V.c.timestamp - timestamp)).limit(1)
             )
             row = await cursor.fetchone()
             if row:
-                await db.execute(
-                    "UPDATE island_visits SET origin_island = ?, user_id = ?, guild_id = ?, authorized = ?, "
-                    "has_island_access = ?, review_status = ? WHERE id = ?",
-                    (origin_island, user_id, guild_id, authorized, has_access, review_status, row[0]),
-                )
+                await db.run(update(V).where(V.c.id == row[0]).values(
+                    origin_island=origin_island, user_id=user_id, guild_id=guild_id, authorized=authorized,
+                    has_island_access=has_access, review_status=review_status,
+                ))
                 return row[0]
-        cursor = await db.execute(
-            "INSERT INTO island_visits (ign, origin_island, destination, user_id, guild_id, authorized, timestamp, island_type, has_island_access, review_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (ign, origin_island, destination, user_id, guild_id, authorized, timestamp, island_type, has_access, review_status),
-        )
+        cursor = await db.run(insert(V).values(
+            ign=ign, origin_island=origin_island, destination=destination, user_id=user_id, guild_id=guild_id,
+            authorized=authorized, timestamp=timestamp, island_type=island_type, has_island_access=has_access,
+            review_status=review_status,
+        ))
         return cursor.lastrowid
 
     async def set_visit_alert(self, visit_id: int | None, message) -> None:
@@ -2894,10 +2837,8 @@ class FlightLoggerCog(commands.Cog):
             return
         try:
             async with connect_async_db() as db:
-                await db.execute(
-                    "UPDATE island_visits SET alert_channel_id = ?, alert_message_id = ? WHERE id = ?",
-                    (str(message.channel.id), str(message.id), visit_id),
-                )
+                await db.run(update(V).where(V.c.id == visit_id).values(
+                    alert_channel_id=str(message.channel.id), alert_message_id=str(message.id)))
         except Exception as exc:
             logger.warning(f"[FLIGHT] Could not store alert message for visit #{visit_id}: {exc}")
 
@@ -2905,13 +2846,11 @@ class FlightLoggerCog(commands.Cog):
         """Store why the logger authorised or flagged a visit; flagged visits go back to review."""
         if not visit_id:
             return
-        sets = ["logger_verdict = ?", "logger_detail = ?"]
-        params: list = [verdict, json.dumps(detail) if detail else None]
+        values = {"logger_verdict": verdict, "logger_detail": json.dumps(detail) if detail else None}
         if review_status:
-            sets.append("review_status = ?")
-            params.append(review_status)
+            values["review_status"] = review_status
         async with connect_async_db() as db:
-            await db.execute(f"UPDATE island_visits SET {', '.join(sets)} WHERE id = ?", (*params, visit_id))
+            await db.run(update(V).where(V.c.id == visit_id).values(**values))
 
     async def merge_visit_detail(self, visit_id: int | None, **extra) -> None:
         """Add keys to a visit's stored logger_detail without touching its verdict."""
@@ -2919,7 +2858,7 @@ class FlightLoggerCog(commands.Cog):
             return
         try:
             async with connect_async_db() as db:
-                cur = await db.execute("SELECT logger_detail FROM island_visits WHERE id = ?", (visit_id,))
+                cur = await db.run(select(V.c.logger_detail).where(V.c.id == visit_id))
                 row = await cur.fetchone()
                 if not row:
                     return
@@ -2928,7 +2867,7 @@ class FlightLoggerCog(commands.Cog):
                 except (TypeError, ValueError):
                     detail = {}
                 detail.update(extra)
-                await db.execute("UPDATE island_visits SET logger_detail = ? WHERE id = ?", (json.dumps(detail), visit_id))
+                await db.run(update(V).where(V.c.id == visit_id).values(logger_detail=json.dumps(detail)))
         except Exception as exc:
             logger.warning(f"[FLIGHT] Could not update detail for visit #{visit_id}: {exc}")
 
@@ -2949,37 +2888,34 @@ class FlightLoggerCog(commands.Cog):
         if not visit_id:
             return
         async with connect_async_db() as db:
-            await db.execute(
-                "UPDATE island_visits SET investigating_by = ?, investigating_at = ? WHERE id = ?",
-                (mod_name, int(time.time()) if mod_name else None, visit_id),
-            )
+            await db.run(update(V).where(V.c.id == visit_id).values(
+                investigating_by=mod_name, investigating_at=int(time.time()) if mod_name else None))
 
     async def mark_visit_reviewed(self, visit_id: int, review_status: str, mod) -> None:
         """Record a Discord alert resolution, including re-joins merged into that alert."""
         mod_name = getattr(mod, "display_name", None) or str(mod)
         now = int(time.time())
         async with connect_async_db() as db:
-            cursor = await db.execute("SELECT ign, destination, timestamp FROM island_visits WHERE id = ?", (visit_id,))
+            cursor = await db.run(select(V.c.ign, V.c.destination, V.c.timestamp).where(V.c.id == visit_id))
             row = await cursor.fetchone()
             if not row:
                 return
             ign, destination, ts = row[0], row[1], row[2]
-            await db.execute(
-                "UPDATE island_visits SET review_status = ?, handled_by = ?, handled_at = ?, "
-                "investigating_by = NULL, investigating_at = NULL "
-                "WHERE id = ? OR (review_status = 'pending' AND LOWER(ign) = LOWER(?) "
-                "AND LOWER(destination) = LOWER(?) AND timestamp BETWEEN ? AND ?)",
-                (review_status, f"{mod_name} (Discord)", now, visit_id, ign, destination,
-                 int(ts or now) - MAX_ALERT_MERGE_SECONDS, now),
+            await db.run(
+                update(V)
+                .where(or_(V.c.id == visit_id,
+                           and_(V.c.review_status == "pending", func.lower(V.c.ign) == func.lower(ign),
+                                func.lower(V.c.destination) == func.lower(destination),
+                                V.c.timestamp.between(int(ts or now) - MAX_ALERT_MERGE_SECONDS, now))))
+                .values(review_status=review_status, handled_by=f"{mod_name} (Discord)", handled_at=now,
+                        investigating_by=None, investigating_at=None)
             )
 
     async def cleanup_expired_warnings(self):
         """Delete warnings older than WARN_EXPIRY_DAYS from the database."""
         cutoff = int((discord.utils.utcnow() - datetime.timedelta(days=WARN_EXPIRY_DAYS)).timestamp())
         async with connect_async_db() as db:
-            cursor = await db.execute(
-                "DELETE FROM warnings WHERE timestamp < ?", (cutoff,)
-            )
+            cursor = await db.run(delete(W).where(W.c.timestamp < cutoff))
             count = cursor.rowcount
             if count > 0:
                 logger.info(f"[FLIGHT] Expired {count} warning(s) older than {WARN_EXPIRY_DAYS} days.")
@@ -3066,10 +3002,7 @@ class FlightLoggerCog(commands.Cog):
             if visit_id is not None:
                 # Identify the visitor in the island_visits record now that we know who they are
                 async with connect_async_db() as db:
-                    await db.execute(
-                        "UPDATE island_visits SET user_id = ? WHERE id = ? AND user_id IS NULL",
-                        (target.id, visit_id)
-                    )
+                    await db.run(update(V).where(V.c.id == visit_id, V.c.user_id.is_(None)).values(user_id=target.id))
             await self.add_warning(target.id, guild.id, reason_text, mod.id, visit_id, action_type=action_type, case_id=case_id)
             # Use small delay to ensure DB consistency (though commit is awaited)
             new_count = await self.get_warn_count(target.id, guild.id, days=WARN_EXPIRY_DAYS)
@@ -3777,14 +3710,11 @@ class FlightLoggerCog(commands.Cog):
             cutoff_min = int((discord.utils.utcnow() - datetime.timedelta(hours=48)).timestamp())
 
             async with connect_async_db() as db:
-                cursor = await db.execute(
-                    """SELECT id, user_id, guild_id, timestamp, visit_id, reason 
-                       FROM warnings 
-                       WHERE action_type = 'WARN' 
-                         AND (reason LIKE '%Sub Top Rule%' OR reason LIKE '%Sub Rule #1%')
-                         AND r1_reminder_sent = 0
-                         AND timestamp >= ? AND timestamp <= ?""",
-                    (cutoff_min, cutoff_max)
+                cursor = await db.run(
+                    select(W.c.id, W.c.user_id, W.c.guild_id, W.c.timestamp, W.c.visit_id, W.c.reason)
+                    .where(W.c.action_type == "WARN",
+                           or_(W.c.reason.contains("Sub Top Rule"), W.c.reason.contains("Sub Rule #1")),
+                           W.c.r1_reminder_sent == 0, W.c.timestamp.between(cutoff_min, cutoff_max))
                 )
                 rows = await cursor.fetchall()
                 for row in rows:
@@ -3801,7 +3731,7 @@ class FlightLoggerCog(commands.Cog):
                             member = None
                     if not member:
                         # Can't find member, mark as sent anyway
-                        await db.execute("UPDATE warnings SET r1_reminder_sent = 1 WHERE id = ?", (warning_id,))
+                        await db.run(update(W).where(W.c.id == warning_id).values(r1_reminder_sent=1))
                         continue
 
                     x_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
@@ -3833,7 +3763,7 @@ class FlightLoggerCog(commands.Cog):
 
                         await x_channel.send(embed=embed, view=view)
 
-                    await db.execute("UPDATE warnings SET r1_reminder_sent = 1 WHERE id = ?", (warning_id,))
+                    await db.run(update(W).where(W.c.id == warning_id).values(r1_reminder_sent=1))
         except Exception as exc:
             logger.error(f"[FLIGHT] Error in check_r1_reminders_task: {exc}", exc_info=True)
 
@@ -3901,13 +3831,11 @@ class FlightLoggerCog(commands.Cog):
         if db_updates:
             try:
                 async with connect_async_db() as db:
-                    cur = await db.execute("SELECT name FROM islands")
+                    cur = await db.run(select(Island.name))
                     known = {str(row[0] or "").strip().upper() for row in await cur.fetchall()}
                     for roles_json, chan_id, isl_name in db_updates:
-                        await db.execute(
-                            "UPDATE islands SET required_roles = ?, channel_id = ? WHERE UPPER(name) = ?",
-                            (roles_json, chan_id, isl_name)
-                        )
+                        await db.run(update(Island).where(func.upper(Island.name) == isl_name)
+                                     .values(required_roles=roles_json, channel_id=chan_id))
                     await db.commit()
                 # The UPDATE matches by name, so a channel whose island row is missing or named
                 # differently never syncs and the website keeps checking stale roles for it.
@@ -5237,7 +5165,7 @@ class FlightLoggerCog(commands.Cog):
         self._pending_alerts.pop(alert_key, None)
         try:
             async with connect_async_db() as db:
-                await db.execute("DELETE FROM island_visits WHERE id = ?", (visit_id,))
+                await db.run(delete(V).where(V.c.id == visit_id))
             logger.info(f"[FLIGHT-TEST] Cleaned up test visit #{visit_id}")
         except Exception as exc:
             logger.warning(f"[FLIGHT-TEST] Could not delete test visit #{visit_id}: {exc}")
@@ -5311,11 +5239,12 @@ class FlightLoggerCog(commands.Cog):
         row = None
         try:
             async with connect_async_db() as db:
-                cursor = await db.execute(
-                    "SELECT id, logger_verdict, logger_detail, user_id, alert_channel_id, alert_message_id "
-                    "FROM island_visits WHERE LOWER(ign) = LOWER(?) AND LOWER(destination) = LOWER(?) "
-                    "AND timestamp >= ? ORDER BY id DESC LIMIT 1",
-                    (test_ign, dest, started),
+                cursor = await db.run(
+                    select(V.c.id, V.c.logger_verdict, V.c.logger_detail, V.c.user_id, V.c.alert_channel_id,
+                           V.c.alert_message_id)
+                    .where(func.lower(V.c.ign) == func.lower(test_ign), func.lower(V.c.destination) == func.lower(dest),
+                           V.c.timestamp >= started)
+                    .order_by(V.c.id.desc()).limit(1)
                 )
                 row = await cursor.fetchone()
         except Exception as exc:
@@ -5741,79 +5670,70 @@ class FlightLoggerCog(commands.Cog):
             await ctx.interaction.response.defer(ephemeral=True)
         
         user_id = str(user.id)
-        guild_id = str(ctx.guild.id)
-        
+        uid, gid = int(user.id), int(ctx.guild.id)
+        visit_of = and_(V.c.user_id == uid, V.c.guild_id == gid)
+        action_of = and_(W.c.user_id == uid, W.c.guild_id == gid)
+        E = MemberIdentityEvent
+
+        def count_if(cond):
+            return func.sum(case((cond, 1), else_=0))
+
         async with connect_async_db() as db:
-            params = [user_id, guild_id]
-            guild_clause = " AND guild_id = ?"
-            
-            visit_summary_cur = await db.execute(
-                "SELECT COUNT(*) AS total_visits, "
-                "SUM(CASE WHEN authorized = 1 THEN 1 ELSE 0 END) AS authorized_visits, "
-                "SUM(CASE WHEN authorized = 0 THEN 1 ELSE 0 END) AS unauthorized_visits, "
-                "MAX(timestamp) AS last_visit_at "
-                f"FROM island_visits WHERE user_id = ?{guild_clause}",
-                params,
+            visit_summary_cur = await db.run(
+                select(func.count().label("total_visits"),
+                       count_if(V.c.authorized == 1).label("authorized_visits"),
+                       count_if(V.c.authorized == 0).label("unauthorized_visits"),
+                       func.max(V.c.timestamp).label("last_visit_at")).where(visit_of)
             )
             visit_summary = await visit_summary_cur.fetchone()
-            
-            warning_summary_cur = await db.execute(
-                "SELECT COUNT(*) AS total_actions, "
-                "SUM(CASE WHEN UPPER(action_type) = 'WARN' THEN 1 ELSE 0 END) AS warnings, "
-                "SUM(CASE WHEN UPPER(action_type) = 'KICK' THEN 1 ELSE 0 END) AS kicks, "
-                "SUM(CASE WHEN UPPER(action_type) = 'BAN' THEN 1 ELSE 0 END) AS bans, "
-                "MAX(timestamp) AS last_action_at "
-                f"FROM warnings WHERE user_id = ?{guild_clause}",
-                params,
+
+            action = func.upper(W.c.action_type)
+            warning_summary_cur = await db.run(
+                select(func.count().label("total_actions"),
+                       count_if(action == "WARN").label("warnings"),
+                       count_if(action == "KICK").label("kicks"),
+                       count_if(action == "BAN").label("bans"),
+                       func.max(W.c.timestamp).label("last_action_at")).where(action_of)
             )
             warning_summary = await warning_summary_cur.fetchone()
-            
-            recent_visits_cur = await db.execute(
-                "SELECT ign, destination, authorized, timestamp "
-                f"FROM island_visits WHERE user_id = ?{guild_clause} "
-                "ORDER BY timestamp DESC LIMIT 30",
-                params,
+
+            recent_visits_cur = await db.run(
+                select(V.c.ign, V.c.destination, V.c.authorized, V.c.timestamp).where(visit_of)
+                .order_by(V.c.timestamp.desc()).limit(30)
             )
             recent_visits = await recent_visits_cur.fetchall()
-            
-            recent_actions_cur = await db.execute(
-                "SELECT action_type, reason, mod_id, timestamp "
-                f"FROM warnings WHERE user_id = ?{guild_clause} "
-                "ORDER BY timestamp DESC LIMIT 30",
-                params,
+
+            recent_actions_cur = await db.run(
+                select(W.c.action_type, W.c.reason, W.c.mod_id, W.c.timestamp).where(action_of)
+                .order_by(W.c.timestamp.desc()).limit(30)
             )
             recent_actions = await recent_actions_cur.fetchall()
-            
-            dodo_reveals_cur = await db.execute(
-                "SELECT island_clean, message_url, username, nickname, created_at "
-                "FROM dodo_reveal_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 30",
-                (user_id,),
+
+            dodo_reveals_cur = await db.run(
+                select(RV.c.island_clean, RV.c.message_url, RV.c.username, RV.c.nickname, RV.c.created_at)
+                .where(RV.c.user_id == user_id).order_by(RV.c.created_at.desc()).limit(30)
             )
             dodo_reveals = await dodo_reveals_cur.fetchall()
-            
-            identity_events_cur = await db.execute(
-                "SELECT event_type, old_display_name, new_display_name, created_at "
-                f"FROM member_identity_events WHERE user_id = ?{guild_clause} "
-                "ORDER BY created_at DESC LIMIT 30",
-                params,
+
+            identity_events_cur = await db.run(
+                select(E.event_type, E.old_display_name, E.new_display_name, E.created_at)
+                .where(E.user_id == uid, E.guild_id == gid).order_by(E.created_at.desc()).limit(30)
             )
             identity_events = await identity_events_cur.fetchall()
-            
-            latest_auth_cur = await db.execute(
-                "SELECT MAX(timestamp) AS authorized_at "
-                f"FROM island_visits WHERE user_id = ?{guild_clause} AND authorized = 1",
-                params,
+
+            latest_auth_cur = await db.run(
+                select(func.max(V.c.timestamp).label("authorized_at")).where(visit_of, V.c.authorized == 1)
             )
             latest_authorized_visit = await latest_auth_cur.fetchone()
-            
-            known_igns_cur = await db.execute(
-                "SELECT ign, COUNT(*) AS visit_count, MAX(timestamp) AS last_seen_at "
-                f"FROM island_visits WHERE user_id = ?{guild_clause} "
-                "GROUP BY ign ORDER BY visit_count DESC, last_seen_at DESC LIMIT 10",
-                params,
+
+            visit_count = func.count().label("visit_count")
+            last_seen = func.max(V.c.timestamp).label("last_seen_at")
+            known_igns_cur = await db.run(
+                select(V.c.ign, visit_count, last_seen).where(visit_of).group_by(V.c.ign)
+                .order_by(visit_count.desc(), last_seen.desc()).limit(10)
             )
             known_igns = await known_igns_cur.fetchall()
-            
+
         def _get_val(row, key, default=0):
             if not row: return default
             if isinstance(row, dict):
@@ -6036,11 +5956,10 @@ class FreeFlightCog(commands.Cog, name="FreeFlightLogger"):
             )
         else:
             async with connect_async_db() as db:
-                await db.execute(
-                    "INSERT INTO island_visits "
-                    "(ign, origin_island, destination, user_id, guild_id, authorized, timestamp, island_type, has_island_access, review_status) "
-                    "VALUES (?, ?, ?, NULL, ?, 1, ?, 'free', 0, 'authorised')",
-                    (ign_raw, island_raw, dest_raw, guild_id, visit_ts),
-                )
+                await db.run(insert(V).values(
+                    ign=ign_raw, origin_island=island_raw, destination=dest_raw, user_id=None, guild_id=guild_id,
+                    authorized=1, timestamp=visit_ts, island_type="free", has_island_access=0,
+                    review_status="authorised",
+                ))
                 await db.commit()
         logger.info(f"[FREE-FLIGHT] Recorded visit: {ign_raw} → {dest_raw}")

@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 
 from utils.db_models import UserSavedCharacter
 from utils.helpers import clean_text
@@ -19,9 +19,10 @@ from utils.helpers import clean_text
 logger = logging.getLogger("WebsiteIdentity")
 
 # All saved characters: their IGNs are matched with clean_text, which SQL cannot reproduce.
-SAVED_CHARACTERS_SQL = (
-    "SELECT user_id, ign, island_name FROM user_saved_characters WHERE TRIM(ign) != '' "
-    "ORDER BY is_default DESC, updated_at DESC"
+SAVED_CHARACTERS_QUERY = (
+    select(UserSavedCharacter.user_id, UserSavedCharacter.ign, UserSavedCharacter.island_name)
+    .where(func.trim(UserSavedCharacter.ign) != "")
+    .order_by(UserSavedCharacter.is_default.desc(), UserSavedCharacter.updated_at.desc())
 )
 
 
