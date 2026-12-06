@@ -84,7 +84,7 @@ def _default_config() -> dict[str, Any]:
     return {
         "channels": [],            # honeypot channel ids
         "log_channel": None,
-        "action": "softban",
+        "action": "ban",
         "exempt_roles": [],
         "options": [],
         "messages": {"warning": "", "dm": "", "log": ""},   # "" = default
@@ -377,8 +377,9 @@ class MessagesModal(discord.ui.Modal, title="🪤 ChoBait messages"):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         self.cfg["messages"] = new
-        await self.cog.store(interaction.guild.id, self.cfg, keep_count=True)
+        # Sync first: it may post a new warning, and that message id has to be saved too.
         await self.cog.sync_warnings(interaction.guild, self.cfg)
+        await self.cog.store(interaction.guild.id, self.cfg, keep_count=True)
         reset = [k for k, v in new.items() if not v]
         note = f"\n-# Using the default for: {', '.join(reset)}." if reset else ""
         await interaction.followup.send(f"✅ ChoBait messages saved and the pinned warning updated.{note}", ephemeral=True)

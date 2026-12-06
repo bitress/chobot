@@ -35,6 +35,11 @@ def test_config_roundtrip_and_update(db):
     assert got["options"] == ["no_dm"]   # unknown options dropped
 
 
+def test_default_action_is_ban():
+    assert cb._default_config()["action"] == "ban"
+    assert cb._normalize(None)["action"] == "ban"
+
+
 def test_normalize_repairs_bad_values():
     cfg = cb._normalize({"action": "nuke", "channels": ["1", "2", "3", "4"], "messages": {"dm": "hi"}})
     assert cfg["action"] == "ban"   # unknown actions fall back to ban (82cf312)
