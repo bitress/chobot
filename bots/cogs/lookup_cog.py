@@ -12,18 +12,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils.acnh_catalog import ACNHCatalog, CatalogItem, generate_full_item_hex
+from utils.config import Config
 
 logger = logging.getLogger("Lookup")
 
 PANEL_RESULTS = 10
 REPLY_RESULTS = 5
-COLOR = 0x5BC0BE
+COLOR = 0x5BC0BE          # Nook teal
+COLOR_VARIANT = 0xF59FC6  # cherry-blossom pink
+COLOR_MISS = 0xC9A227     # autumn leaf
 
 
 def _catalog() -> ACNHCatalog:
@@ -72,32 +77,103 @@ def code_block(rows: list[tuple[str, str]]) -> str:
 def results_text(query: str, items: list[CatalogItem]) -> str:
     if not items:
         return f"No item found for **{discord.utils.escape_markdown(query)}**. Check the spelling, or try part of the name."
-    return f"🔎 **{discord.utils.escape_markdown(query)}**\n" + code_block([(item_id(i), item_label(i)) for i in items])
+    return code_block([(item_id(i), item_label(i)) for i in items])
+
+
+def _variant_image(item: CatalogItem, index: int = 0) -> str:
+    variations = item.raw_data.get("variations") or []
+    if index < len(variations):
+        v = variations[index]
+        return v.get("image") or v.get("closetImage") or v.get("storageImage") or item.image_url
+    return item.image_url
 
 
 def variants_text(item: CatalogItem) -> str:
     rows = variant_rows(item)
-    text = f"🎨 **{item.name}** · {len(rows)} variations\n" + code_block(rows)
-    return text if len(text) <= 1900 else text[:1890] + "\n…```"
+    text = code_block(rows)
+    return text if len(text) <= 4000 else text[:3990] + "\n…```"
+
+
+def _footer(embed: discord.Embed, text: str) -> discord.Embed:
+    if getattr(Config, "FOOTER_LINE", None):
+        embed.set_image(url=Config.FOOTER_LINE)
+    embed.set_footer(text=text)
+    return embed
+
+
+def results_embed(query: str, items: list[CatalogItem]) -> discord.Embed:
+    """Private answer: the IDs in a copy-friendly block, the top match's picture."""
+    if not items:
+        return discord.Embed(title="🍂 Nothing found", description=results_text(query, items), color=COLOR_MISS)
+    top = items[0]
+    embed = discord.Embed(
+        title=f"🔎 {query[:200]}",
+        description=f"**{len(items)}** match{'es' if len(items) != 1 else ''} · tap the block to copy\n"
+                    + results_text(query, items),
+        color=COLOR,
+    )
+    if top.image_url:
+        embed.set_thumbnail(url=top.image_url)
+    hint = "🎨 Pick an item below for its colors & patterns" if any(
+        variant_rows(i) for i in items if i.category != "Recipes") else "Chopaeng Camp™ • Item ID Lookup"
+    return _footer(embed, hint)
+
+
+def variants_embed(item: CatalogItem, index: int = 0) -> discord.Embed:
+    rows = variant_rows(item)
+    embed = discord.Embed(
+        title=f"🎨 {item.name}",
+        description=f"Base ID `{item_id(item)}` · **{len(rows)}** colors & patterns\n" + variants_text(item),
+        color=COLOR_VARIANT,
+    )
+    image = _variant_image(item, index)
+    if image:
+        embed.set_thumbnail(url=image)
+    return embed
+
+
+def item_card(item: CatalogItem, title_prefix: str = "") -> discord.Embed:
+    """One item: its ID big enough to copy, its picture, what it is."""
+    facts = [f"📂 {item.category}"]
+    if item.series:
+        facts.append(f"🏷️ {item.series.title()} series")
+    if variant_rows(item):
+        facts.append(f"🎨 {len(variant_rows(item))} colors & patterns")
+    embed = discord.Embed(
+        title=f"{title_prefix}{item_label(item)}",
+        description=f"```\n{item_id(item)}  {item_label(item)}\n```" + " · ".join(facts),
+        color=COLOR,
+    )
+    if item.image_url:
+        embed.set_thumbnail(url=item.image_url)
+    return _footer(embed, "Chopaeng Camp™ • Item ID Lookup")
+
+
+def random_item() -> CatalogItem | None:
+    """An orderable item with a picture, for 🎲 and the panel's featured item."""
+    pool = [it for it in _catalog().items if it.image_url and item_id(it)]
+    return random.choice(pool) if pool else None
 
 
 # ---------------------------------------------------------------- panel UI
 
-class LookupModal(discord.ui.Modal, title="Look up an item ID"):
-    query = discord.ui.TextInput(label="Item name", placeholder="cherry-blossom bonsai", max_length=100)
+class LookupModal(discord.ui.Modal, title="🔎 Look up an item ID"):
+    query = discord.ui.TextInput(label="Item name", placeholder="e.g. cherry-blossom bonsai, zen cushion, froggy chair",
+                                 min_length=2, max_length=100)
 
     async def on_submit(self, interaction: discord.Interaction):
-        items, _ = await asyncio.to_thread(search, self.query.value.strip(), PANEL_RESULTS)
-        text = results_text(self.query.value.strip(), items)
-        await interaction.response.send_message(text, view=LookupResultView(items, text), ephemeral=True)
+        query = self.query.value.strip()
+        items, _ = await asyncio.to_thread(search, query, PANEL_RESULTS)
+        embed = results_embed(query, items)
+        await interaction.response.send_message(embed=embed, view=LookupResultView(items, embed), ephemeral=True)
 
 
 class VariantSelect(discord.ui.Select):
     def __init__(self, items: list[CatalogItem]):
         self.items_by_key = {str(i): it for i, it in enumerate(items)}
         super().__init__(
-            placeholder="🎨 Show the colors / patterns of…",
-            options=[discord.SelectOption(label=it.name[:100], value=str(i),
+            placeholder="🎨 Colors & patterns of…",
+            options=[discord.SelectOption(label=it.name[:100], value=str(i), emoji="🎨",
                                           description=f"{len(variant_rows(it))} variations · base {item_id(it)}")
                      for i, it in enumerate(items)],
         )
@@ -105,51 +181,113 @@ class VariantSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         view: LookupResultView = self.view
         item = self.items_by_key[self.values[0]]
-        await interaction.response.edit_message(content=view.base_text + "\n" + variants_text(item), view=view)
+        await interaction.response.edit_message(embeds=[view.base_embed, variants_embed(item)], view=view)
 
 
 class LookupResultView(discord.ui.View):
     """Under a private result: pick an item to list its variations, or search again."""
 
-    def __init__(self, items: list[CatalogItem], base_text: str):
+    def __init__(self, items: list[CatalogItem], base_embed: discord.Embed):
         super().__init__(timeout=900)
-        self.base_text = base_text
+        self.base_embed = base_embed
         with_variants = [it for it in items if it.category != "Recipes" and variant_rows(it)][:25]
         if with_variants:
             self.add_item(VariantSelect(with_variants))
 
-    @discord.ui.button(label="New search", emoji="🔎", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="New search", emoji="🔎", style=discord.ButtonStyle.primary, row=1)
     async def again(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(LookupModal())
 
+    @discord.ui.button(label="Surprise me", emoji="🎲", style=discord.ButtonStyle.secondary, row=1)
+    async def surprise(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await send_random(interaction)
+
+
+class RandomItemView(discord.ui.View):
+    def __init__(self, item: CatalogItem):
+        super().__init__(timeout=900)
+        self.item = item
+        if not variant_rows(item):
+            self.remove_item(self.colors)
+
+    @discord.ui.button(label="Another one", emoji="🎲", style=discord.ButtonStyle.primary)
+    async def another(self, interaction: discord.Interaction, button: discord.ui.Button):
+        item = await asyncio.to_thread(random_item)
+        if item is None:
+            await interaction.response.send_message("The catalog isn't loaded yet. Try again in a moment.", ephemeral=True)
+            return
+        await interaction.response.edit_message(embed=item_card(item, "🎲 "), view=RandomItemView(item))
+
+    @discord.ui.button(label="Colors & patterns", emoji="🎨", style=discord.ButtonStyle.secondary)
+    async def colors(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embeds=[item_card(self.item, "🎲 "), variants_embed(self.item)], view=self)
+
+
+async def send_random(interaction: discord.Interaction) -> None:
+    item = await asyncio.to_thread(random_item)
+    if item is None:
+        await interaction.response.send_message("The catalog isn't loaded yet. Try again in a moment.", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=item_card(item, "🎲 "), view=RandomItemView(item), ephemeral=True)
+
+
+# Each use of a panel shows a new featured item, at most every FEATURE_SECONDS per panel
+FEATURE_SECONDS = 600
+_featured_at: dict[int, float] = {}
+
+
+async def _refresh_featured(message: discord.Message | None) -> None:
+    if message is None or time.time() - _featured_at.get(message.id, 0) < FEATURE_SECONDS:
+        return
+    _featured_at[message.id] = time.time()
+    try:
+        await message.edit(embed=await asyncio.to_thread(panel_embed, message.guild))
+    except discord.HTTPException as exc:
+        logger.debug("[LOOKUP] Could not refresh the featured item: %s", exc)
+
 
 class LookupPanelView(discord.ui.View):
-    """The persistent panel: its button keeps working after restarts (stable custom_id)."""
+    """The persistent panel: its buttons keep working after restarts (stable custom_ids)."""
 
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Look up an item", emoji="🔎", style=discord.ButtonStyle.primary,
+    @discord.ui.button(label="Look up an item", emoji="🔎", style=discord.ButtonStyle.success,
                        custom_id="lookup_panel_search")
     async def search_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(LookupModal())
+        await _refresh_featured(interaction.message)
+
+    @discord.ui.button(label="Surprise me", emoji="🎲", style=discord.ButtonStyle.secondary,
+                       custom_id="lookup_panel_random")
+    async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await send_random(interaction)
+        await _refresh_featured(interaction.message)
 
 
 def panel_embed(guild: discord.Guild | None) -> discord.Embed:
-    embed = discord.Embed(
-        title="🔎 Item ID Lookup",
-        description=(
-            "Find an item's ID for orders and drops.\n\n"
-            "**1.** Press **Look up an item** and type its name.\n"
-            "**2.** Pick an item under the result to see every color and pattern's ID.\n\n"
-            "Only you see the answer. You can also type `!lookup cherry-blossom bonsai` or use `/lookup`."
-        ),
-        color=COLOR,
-    )
-    embed.add_field(name="Example", value="```\n178E  cherry-blossom bonsai\n```", inline=False)
-    if guild and guild.icon:
-        embed.set_footer(text=guild.name, icon_url=guild.icon.url)
-    return embed
+    """Blocking (reads the catalog): call from a thread."""
+    catalog = _catalog()
+    featured = random_item()
+    lines = [
+        "Need an item's ID for an order or a drop? Look it up here.",
+        "*Results are only visible to you.*",
+        "",
+        "🔎 **Look up an item** · type a name, get its ID",
+        "🎨 **Colors & patterns** · every variation's ID too",
+        "🎲 **Surprise me** · a random item and its ID",
+        "",
+        f"📦 **{len(catalog.items):,}** items · 📜 **{len(catalog.recipes):,}** DIY recipes",
+        "💬 Or type `!lookup <item>` in chat.",
+    ]
+    embed = discord.Embed(title=f"{Config.EMOJI_SEARCH} Item ID Lookup", description="\n".join(lines), color=COLOR)
+    if featured is not None:
+        embed.add_field(name="✨ Featured item", value=f"```\n{item_id(featured)}  {item_label(featured)}\n```",
+                        inline=False)
+        embed.set_thumbnail(url=featured.image_url)
+    elif guild and guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    return _footer(embed, "Chopaeng Camp™ • Powered by Chobot")
 
 
 # ---------------------------------------------------------------- commands
@@ -161,9 +299,9 @@ class VariantsButton(discord.ui.View):
         super().__init__(timeout=900)
         self.item = item
 
-    @discord.ui.button(label="Colors / patterns", emoji="🎨", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Colors & patterns", emoji="🎨", style=discord.ButtonStyle.secondary)
     async def show(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(variants_text(self.item), ephemeral=True)
+        await interaction.response.send_message(embed=variants_embed(self.item), ephemeral=True)
 
 
 class LookupCog(commands.Cog):
@@ -181,7 +319,7 @@ class LookupCog(commands.Cog):
         query = item.strip()
         items, exact = await asyncio.to_thread(search, query, REPLY_RESULTS)
         if not items:
-            await ctx.reply(results_text(query, items), mention_author=False)
+            await ctx.reply(embed=results_embed(query, items), mention_author=False)
             return
         if exact:   # the old bot's answer: one line
             top = items[0]
@@ -209,7 +347,8 @@ class LookupCog(commands.Cog):
             return
         target = channel or interaction.channel
         try:
-            await target.send(embed=panel_embed(interaction.guild), view=LookupPanelView())
+            embed = await asyncio.to_thread(panel_embed, interaction.guild)
+            await target.send(embed=embed, view=LookupPanelView())
         except discord.HTTPException as exc:
             logger.warning("[LOOKUP] Could not post the panel in %s: %s", target, exc)
             await interaction.response.send_message(

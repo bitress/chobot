@@ -52,15 +52,34 @@ def test_nothing_found():
     assert "No item found" in lc.results_text("qqqqzzzzxxxx", items)
 
 
-def test_views_build():
+def _fits(embed) -> bool:
+    """Within Discord's embed limits."""
+    return len(embed.description or "") <= 4096 and len(embed.title or "") <= 256 and len(embed) <= 6000
+
+
+def test_views_and_cards_build():
     async def build():
         items, _ = lc.search("zen cushion", lc.PANEL_RESULTS)
-        text = lc.results_text("zen cushion", items)
-        view = lc.LookupResultView(items, text)
+        embed = lc.results_embed("zen cushion", items)
+        assert _fits(embed) and "1B87" in embed.description and embed.thumbnail.url
+        view = lc.LookupResultView(items, embed)
         select = next(c for c in view.children if isinstance(c, lc.VariantSelect))
-        assert len(text) < 2000 and 1 <= len(select.options) <= 25
-        panel = lc.LookupPanelView()
-        assert panel.is_persistent()
+        assert 1 <= len(select.options) <= 25
+        assert {getattr(c, "label", None) for c in view.children} >= {"New search", "Surprise me"}
         for item in items:
-            assert len(lc.variants_text(item)) <= 2000
+            assert _fits(lc.variants_embed(item)) and _fits(lc.item_card(item))
+
+        panel = lc.LookupPanelView()
+        assert panel.is_persistent() and len(panel.children) == 2
+        card = lc.panel_embed(None)
+        assert _fits(card) and card.fields[0].name == "✨ Featured item" and card.thumbnail.url
+
+        item = lc.random_item()
+        labels = {getattr(c, "label", None) for c in lc.RandomItemView(item).children}
+        assert ("Colors & patterns" in labels) == bool(lc.variant_rows(item))
     asyncio.run(build())
+
+
+def test_nothing_found_card():
+    embed = lc.results_embed("qqqqzzzzxxxx", [])
+    assert "Nothing found" in embed.title
