@@ -48,6 +48,7 @@ from utils.flight_matching import (
     get_allowed_identity_count,
     ign_matches_dodo_reveal,
     is_strict_nick_match,
+    island_key,
     nickname_contradicts_flight,
     nickname_matches_flight,
     normalize_identity_text,
@@ -2428,6 +2429,21 @@ class FlightLoggerCog(commands.Cog):
                 return member
         return None
 
+    async def _revealer_among(self, members: list, destination: str, flight_ts: int):
+        """The one member of `members` who revealed the destination's code before this flight
+        (utils/dodo_reveals.py), or None when none or several did."""
+        from utils.dodo_reveals import reveal_status
+        revealers = []
+        for member in members[:15]:
+            try:
+                status = await asyncio.to_thread(reveal_status, destination, flight_ts, member_id=str(member.id))
+            except Exception as exc:
+                logger.debug(f"[FLIGHT] Reveal check failed for {member.id}: {exc}")
+                return None
+            if status.get("by_traveler"):
+                revealers.append(member)
+        return revealers[0] if len(revealers) == 1 else None
+
     async def _exact_revealer_over_loose_saved(
         self, guild, saved_member, ign: str, origin: str, destination: str,
     ) -> tuple[discord.Member | None, str | None]:
@@ -3982,7 +3998,7 @@ class FlightLoggerCog(commands.Cog):
             if not ign_opts and not island_opts:
                 continue
             ign_match    = ign_log_clean in ign_opts
-            island_match = island_log_clean in island_opts if island_opts else False
+            island_match = island_key(island_log_clean) in {island_key(o) for o in island_opts}
             full_match   = self._is_strict_nick_match(ign_log_clean, island_log_clean, ign_opts, island_opts)
             candidates.append({
                 "member":       member,
@@ -4429,6 +4445,16 @@ class FlightLoggerCog(commands.Cog):
                 )
                 found_members = [authorized_member]
                 ambiguous_members = []
+            else:
+                # Two accounts claim this "IGN | Island" (e.g. "bel | sakura" and "Bel | sakura
+                # island"): the one who revealed this island's code is the one flying
+                revealer = await self._revealer_among(ambiguous_members, destination, visit_ts)
+                if revealer is not None:
+                    logger.info(f"[FLIGHT] Resolved ambiguous match for {ign} to {revealer.id}, "
+                                f"who revealed the code for {destination}.")
+                    found_members = [revealer]
+                    ambiguous_members = []
+                    match_source = "dodo_reveal"
 
         if len(found_members) == 1:
             mentions = " ".join([m.mention for m in found_members])

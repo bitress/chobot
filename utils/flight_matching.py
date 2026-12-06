@@ -168,12 +168,23 @@ def is_strict_nick_match(ign_log_clean: str, island_log_clean: str, ign_opts: li
     if not ign_opts or not island_opts:
         return False
 
+    island = island_key(island_log_clean)
     if len(ign_opts) == len(island_opts):
         for ign_opt, island_opt in zip(ign_opts, island_opts):
-            if ign_log_clean == ign_opt and island_log_clean == island_opt:
+            if ign_log_clean == ign_opt and island == island_key(island_opt):
                 return True
 
-    return ign_log_clean in ign_opts and island_log_clean in island_opts
+    return ign_log_clean in ign_opts and island in {island_key(o) for o in island_opts}
+
+
+_ISLAND_SUFFIX = re.compile(r"\s+(?:island|isle)$")
+
+
+def island_key(island_clean: str) -> str:
+    """An island name for comparing, without a trailing "island"/"isle" word: members write
+    "Bel | Sakura Island" for the island the game calls "Sakura" (names are at most 10
+    characters, so the word is rarely part of the real name)."""
+    return _ISLAND_SUFFIX.sub("", island_clean or "") or (island_clean or "")
 
 
 def nickname_matches_flight(display_name: str, ign: str, origin_island: str) -> bool:
