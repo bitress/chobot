@@ -2899,16 +2899,6 @@ class FlightLoggerCog(commands.Cog):
                         investigating_by=None, investigating_at=None)
             )
 
-    async def cleanup_expired_warnings(self):
-        """Delete warnings older than WARN_EXPIRY_DAYS from the database."""
-        cutoff = int((discord.utils.utcnow() - datetime.timedelta(days=WARN_EXPIRY_DAYS)).timestamp())
-        async with connect_async_db() as db:
-            cursor = await db.run(delete(W).where(W.c.timestamp < cutoff))
-            count = cursor.rowcount
-            if count > 0:
-                logger.info(f"[FLIGHT] Expired {count} warning(s) older than {WARN_EXPIRY_DAYS} days.")
-            return count
-
     async def _execute_punishment_internal(self, interaction, target, action_type, reason_text, duration_str, original_view, log_message):
         """Unified internal method for handling moderation actions."""
         mod = interaction.user
@@ -3675,9 +3665,9 @@ class FlightLoggerCog(commands.Cog):
 
     @tasks.loop(hours=6)
     async def cleanup_warnings_task(self):
-        """Periodically remove warnings older than WARN_EXPIRY_DAYS and prune in-memory caches."""
+        """Prune in-memory caches. Warnings are kept as history: they stop counting as strikes
+        after WARN_EXPIRY_DAYS (get_warn_count, and STRIKE_DAYS in api/control_panel.py)."""
         try:
-            await self.cleanup_expired_warnings()
             self._prune_stale_caches()
         except Exception as exc:
             logger.error(f"[FLIGHT] Error in cleanup_warnings_task: {exc}", exc_info=True)

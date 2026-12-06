@@ -42,6 +42,7 @@ PL = UserProviderLink.__table__
 DS = ControlPanelDiscordSync.__table__
 AE = DashboardAuditEvent.__table__
 STRIKE_ACTIONS = ("WARN", "TIMEOUT", "BAN")
+STRIKE_DAYS = 3   # a strike counts for 3 days (WARN_EXPIRY_DAYS in bots/flight_logger.py); the row stays as history
 
 
 def _alert_of(visit_ids):
@@ -54,9 +55,13 @@ def _active_sanction(now: int):
     return and_(MS.c.is_active == 1, or_(MS.c.expires_at.is_(None), MS.c.expires_at > now))
 
 
+def _active_strike():
+    return and_(W.c.action_type.in_(STRIKE_ACTIONS), W.c.timestamp > int(time.time()) - STRIKE_DAYS * 86400)
+
+
 def _discord_strikes():
-    """(user_id, count) of strike-worthy warnings per Discord member."""
-    return select(W.c.user_id, func.count()).where(W.c.action_type.in_(STRIKE_ACTIONS)).group_by(W.c.user_id)
+    """(user_id, count) of active strikes (the last STRIKE_DAYS) per Discord member."""
+    return select(W.c.user_id, func.count()).where(_active_strike()).group_by(W.c.user_id)
 from utils.helpers import clean_text
 from utils.website_identity import (
     SAVED_CHARACTERS_QUERY,
@@ -345,7 +350,7 @@ def _web_strikes(conn) -> dict[str, int]:
             str(r[0]): r[1]
             for r in conn.run(
                 select(W.c.web_user_id, func.count())
-                .where(W.c.web_user_id.is_not(None), W.c.action_type.in_(STRIKE_ACTIONS)).group_by(W.c.web_user_id)
+                .where(W.c.web_user_id.is_not(None), _active_strike()).group_by(W.c.web_user_id)
             ).fetchall()
         }
     except Exception:

@@ -14,7 +14,7 @@ Chobot is a unified system to help manage Animal Crossing communities. It watche
     * Interactive moderation buttons: **Admit**, **Warn**, **Kick**, **Ban**, **Dismiss**, **Investigate**.
     * Add investigation notes with the **Note** action.
     * Remove island access role automatically if someone is warned.
-    * Warnings expire automatically after 3 days.
+    * Warnings stop counting as strikes after 3 days; the moderation history is kept.
     * Track all visits in a local SQLite database.
     * Send detailed moderation log to a dedicated Discord channel.
     * Guild-specific configuration for multi-server support.
