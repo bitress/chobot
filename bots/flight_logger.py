@@ -2428,6 +2428,24 @@ class FlightLoggerCog(commands.Cog):
                 return member
         return None
 
+    async def _exact_revealer_over_loose_saved(
+        self, guild, saved_member, ign: str, origin: str, destination: str,
+    ) -> tuple[discord.Member | None, str | None]:
+        """When `saved_member` matched the flight by IGN only, the member who revealed the
+        destination's code and is exactly "IGN | origin" (nickname or saved character), if any."""
+        from utils.website_identity import saved_island_confirmed
+        if await asyncio.to_thread(saved_island_confirmed, str(saved_member.id), ign, origin):
+            return None, None
+        revealer, reveal_url = await self.lookup_dodo_reveal_member(guild, ign, destination, origin=origin)
+        if revealer is None or revealer.id == saved_member.id:
+            return None, None
+        if nickname_matches_flight(revealer.display_name, ign, origin) or await asyncio.to_thread(
+                saved_island_confirmed, str(revealer.id), ign, origin):
+            logger.info(f"[FLIGHT] {ign} from {origin}: {saved_member.id} only shares the name; linked to "
+                        f"{revealer.id} ({revealer.display_name!r}), who revealed the code.")
+            return revealer, reveal_url
+        return None, None
+
     async def _saved_character_owners(self, ign: str, origin: str) -> list[str]:
         """Website accounts with a saved character matching the flight (IGN + island first)."""
         try:
@@ -4240,6 +4258,16 @@ class FlightLoggerCog(commands.Cog):
                 if saved_char_member:
                     found = [saved_char_member]
                     match_source = "saved_character"
+                    # Matched on the name alone ("Amy" saved from another island): someone who
+                    # revealed this island's code and whose nickname or saved character names
+                    # this exact IGN and island is the better match
+                    better, reveal_url = await self._exact_revealer_over_loose_saved(
+                        target_guild, saved_char_member, ign_raw, island_raw, dest_raw)
+                    if better is not None:
+                        found = [better]
+                        match_source = "dodo_reveal"
+                        if not message_url and reveal_url:
+                            message_url = reveal_url
 
             # 3. Check Dodo reveal records from DB
             if not found and target_guild:
