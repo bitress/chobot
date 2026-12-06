@@ -246,6 +246,20 @@ def _missing_perms(cfg: dict[str, Any], guild: discord.Guild) -> list[str]:
     return problems
 
 
+def prune_channel(cfg: dict[str, Any], channel_id: int) -> bool:
+    """Remove a channel id from the honeypots, log channel and warnings. True if it was there."""
+    changed = False
+    if channel_id in cfg["channels"]:
+        cfg["channels"] = [c for c in cfg["channels"] if c != channel_id]
+        changed = True
+    if cfg["log_channel"] == channel_id:
+        cfg["log_channel"] = None
+        changed = True
+    if cfg["warning_messages"].pop(str(channel_id), None) is not None:
+        changed = True
+    return changed
+
+
 def can_read_content(cog) -> bool:
     bot = getattr(cog, "bot", None)
     return bool(bot and bot.intents.message_content)
@@ -468,6 +482,31 @@ class ChoBaitCog(commands.Cog):
                 except discord.HTTPException:
                     pass
 
+    # ── Deleted channels ──
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        """Forget a deleted honeypot or log channel so it stops showing up in the settings."""
+        cfg = self.configs.get(channel.guild.id)
+        if not cfg or (channel.id not in cfg["channels"] and channel.id != cfg["log_channel"]):
+            return
+        cfg = self.config(channel.guild.id)
+        if prune_channel(cfg, channel.id):
+            try:
+                await self.store(channel.guild.id, cfg, keep_count=True)
+                logger.info("[ChoBait] #%s was deleted; removed it from %s's settings", channel, channel.guild)
+            except Exception as exc:
+                logger.warning("[ChoBait] Couldn't save after #%s was deleted: %s", channel, exc)
+
+    def prune_missing(self, guild: discord.Guild, cfg: dict[str, Any]) -> bool:
+        """Drop channels deleted while the bot was offline. True if anything changed."""
+        ids = [*cfg["channels"], *([cfg["log_channel"]] if cfg["log_channel"] else [])]
+        changed = False
+        for cid in ids:
+            if guild.get_channel(cid) is None:
+                changed = prune_channel(cfg, cid) or changed
+        return changed
+
     # ── Slash commands ──
 
     @app_commands.command(name="chobait", description="Set up the ChoBait honeypot channel and its settings")
@@ -475,7 +514,10 @@ class ChoBaitCog(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def chobait(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(SetupModal(self, interaction.guild, self.config(interaction.guild.id)))
+        cfg = self.config(interaction.guild.id)
+        if self.prune_missing(interaction.guild, cfg):   # deleted while the bot was offline
+            asyncio.create_task(self.store(interaction.guild.id, cfg, keep_count=True))
+        await interaction.response.send_modal(SetupModal(self, interaction.guild, cfg))
 
     @app_commands.command(name="chobait-messages", description="Customize the ChoBait warning, DM, and log messages")
     @app_commands.guild_only()

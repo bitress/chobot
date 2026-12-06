@@ -40,6 +40,14 @@ def test_default_action_is_ban():
     assert cb._normalize(None)["action"] == "ban"
 
 
+def test_prune_deleted_channel():
+    cfg = cb._normalize({"channels": [1, 2], "log_channel": 3, "warning_messages": {"1": 10, "2": 20}})
+    assert cb.prune_channel(cfg, 1)
+    assert cfg["channels"] == [2] and cfg["warning_messages"] == {"2": 20}
+    assert cb.prune_channel(cfg, 3) and cfg["log_channel"] is None
+    assert not cb.prune_channel(cfg, 99)
+
+
 def test_normalize_repairs_bad_values():
     cfg = cb._normalize({"action": "nuke", "channels": ["1", "2", "3", "4"], "messages": {"dm": "hi"}})
     assert cfg["action"] == "ban"   # unknown actions fall back to ban (82cf312)
