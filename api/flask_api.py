@@ -3206,13 +3206,14 @@ def get_island_status(island_id: str):
     return resp
 
 
-def _collect_islands(only: Optional[str] = None) -> list[dict[str, Any]]:
+def _collect_islands(only: Optional[str] = None, anonymous: bool = False) -> list[dict[str, Any]]:
     """Every visible island as the current viewer may see it (Dodo codes and access per viewer).
 
     `only` builds just the island whose id, name or display name matches (any case), so
-    /api/islands/<id> and /status don't pay for all 48."""
+    /api/islands/<id> and /status don't pay for all 48. `anonymous` builds it as a signed-out
+    visitor sees it, and works outside a request (background threads)."""
     only_key = clean_text(only) if only else None
-    viewer = _current_auth_user()
+    viewer = None if anonymous else _current_auth_user()
     viewer_roles = viewer.get("roles", []) if viewer else []
     viewer_is_admin = bool(viewer and viewer.get("is_admin"))
     viewer_is_mod = bool(viewer and (viewer.get("is_mod") or viewer_is_admin or _is_mod(viewer_roles)))

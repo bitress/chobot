@@ -440,18 +440,14 @@ def get_sub_island_names() -> set[str]:
 
 
 def _fetch_sub_island_names() -> set[str]:
-    import requests
+    # Built in-process, as a signed-out visitor sees /api/islands (sub islands read "SUB ONLY").
+    # This used to be an HTTP request to our own /api/islands, which made whichever request
+    # refreshed the cache (every SUB_ISLAND_CACHE_SECONDS) wait a full round trip.
+    from api.flask_api import _collect_islands
 
-    # No auth header on purpose: viewers without access see sub islands as "SUB ONLY".
-    base = Config.API_BASE_URL
-    local = any(h in base for h in ("://localhost", "://127.0.0.1"))
-    resp = requests.get(f"{base}/api/islands", timeout=3 if local else 8)
-    resp.raise_for_status()
-    payload = resp.json()
-    items = payload.get("data", []) if isinstance(payload, dict) else payload
     names = {
         str(item.get("name") or "").strip().lower()
-        for item in items
+        for item in _collect_islands(anonymous=True)
         if isinstance(item, dict) and str(item.get("status") or "").upper() == "SUB ONLY"
     }
     names.discard("")
