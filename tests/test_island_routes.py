@@ -51,3 +51,10 @@ def test_static_island_routes_still_win(client):
         assert endpoint != "get_island", path
     assert adapter.match("/api/islands/hiraya", method="GET")[0] == "get_island"
     assert rules  # url map built
+
+
+@pytest.mark.parametrize("alias", ["order", "Orders", "orderbot"])
+def test_order_alias_means_the_order_bot_island(client, monkeypatch, alias):
+    monkeypatch.setattr(flask_api.Config, "ORDER_BOT_ISLAND", "Tala", raising=False)
+    data = client.get(f"/api/islands/{alias}/status").get_json()["data"]
+    assert data["id"] == "tala"

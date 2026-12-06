@@ -3162,8 +3162,15 @@ ISLAND_STATUS_FIELDS = (
 )
 
 
+# /api/islands/order/status etc.: callers that want the Order Bot island don't need its name.
+ORDER_ISLAND_ALIASES = {"order", "orders", "orderbot", "sysbotacnhorders"}
+
+
 def _find_island(island_id: str) -> Optional[dict[str, Any]]:
-    """One island from the same data as /api/islands, matched by id, name or display name."""
+    """One island from the same data as /api/islands, matched by id, name or display name.
+    "order" (see ORDER_ISLAND_ALIASES) means the configured Order Bot island."""
+    if clean_text(island_id) in ORDER_ISLAND_ALIASES:
+        island_id = (getattr(Config, "ORDER_BOT_ISLAND", "") or "Sinta").strip()
     key = clean_text(island_id)
     for island in _collect_islands(only=island_id):
         if key in (clean_text(island.get("id") or ""), clean_text(island.get("canonical_name") or ""),
