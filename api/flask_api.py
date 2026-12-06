@@ -5014,17 +5014,10 @@ _INVALID_DODO_CODES = frozenset({"00000", "-----", "null", "None", ""})
 
 
 def _parse_eta_minutes(data: dict) -> int | None:
-    """Extract estimated minutes from estimated_seconds or eta string."""
-    if data.get("estimated_seconds") is not None:
-        try:
-            return max(1, int(round(float(data["estimated_seconds"]) / 60.0)))
-        except (ValueError, TypeError):
-            pass
-    if data.get("eta"):
-        m = re.search(r"(\d+)m", str(data["eta"]))
-        if m:
-            return max(1, int(m.group(1)))
-    return None
+    """Estimated minutes (at least 1) from the bot's eta, or None if it gave no estimate."""
+    from utils.sysbot_api import eta_seconds
+    secs = eta_seconds(data)
+    return max(1, int(round(secs / 60.0))) if secs is not None else None
 
 
 def _normalize_order_response(data: dict) -> dict:
@@ -5062,10 +5055,13 @@ def _normalize_order_response(data: dict) -> dict:
         except (ValueError, TypeError):
             data["queue_position"] = 1
 
-    # Estimated minutes
-    if "estimated_minutes" not in data or data.get("estimated_minutes") is None:
-        parsed = _parse_eta_minutes(data)
-        data["estimated_minutes"] = parsed if parsed is not None else (0 if data["status"] == "ready" else 2)
+    # Estimates: always from eta when the bot sent one (its own numbers can disagree with it)
+    from utils.sysbot_api import eta_seconds
+    secs = eta_seconds(data)
+    if secs is not None:
+        data["estimated_seconds"] = secs
+    parsed = _parse_eta_minutes(data)
+    data["estimated_minutes"] = parsed if parsed is not None else (0 if data["status"] == "ready" else 2)
 
     return data
 
@@ -5077,13 +5073,14 @@ def get_order_bot_status():
     """
     Proxy GET /api/status from SysBot.ACNHOrders.
 
-    Returns the full bot state including:
-    - mode (DropMode / OrderMode), is_drop_mode, is_order_mode
-    - is_running, accepting_commands
-    - island_name, dodo_code (in Drop Mode), layer
+    Returns the bot state the site shows (_BOT_STATUS_FIELDS), not everything Sinta sends:
+    its internal switches and event log (recent_events, which can carry Dodo codes and player
+    ids) stay here.
+    - mode (DropMode / OrderMode), is_running, accepting_commands, console_stage
+    - island_name, dodo_code (in Drop Mode), layer (null until one is set)
     - visitors_count, visitor_list
-    - queue_count, battery_charge
-    - last_dodo_fetch, server_time, is_dirty
+    - queue_count, battery_charge, game_time, is_nooks_open
+    - last_dodo_fetch, server_time
 
     Public, so the site can show the bot online/offline and its queue to signed-out visitors.
     Without a login the Dodo code and visitor names are removed (counts stay); ordering still needs one.
@@ -5121,16 +5118,26 @@ def get_order_bot_status():
             data.setdefault("visitor_list", [])
             data.setdefault("visitors_count", 0)
 
+        layer = data.get("layer")
+        if isinstance(layer, str) and layer.strip().lower().startswith("no layer"):
+            data["layer"] = None   # "No layer set yet." is a message, not a layer name
+        data = {k: data[k] for k in _BOT_STATUS_FIELDS if k in data}
+
         if not auth_user:
-            for private_key in _BOT_STATUS_PRIVATE_KEYS:
-                data.pop(private_key, None)
+            data.pop("dodo_code", None)
             data["visitor_list"] = []
 
     return jsonify(data), code
 
 
-# Bot-status fields only signed-in users get: the Dodo code lets anyone fly in, and visitor names are players'.
-_BOT_STATUS_PRIVATE_KEYS = ("dodo_code", "dodo", "visitors", "visitor_names", "players")
+# What /api/order/bot-status sends. is_drop_mode / is_order_mode, the raw "visitors" text and the
+# bot's own switches (echo_*, mash_b, screen_on, ...) only restated or never reached the site.
+# Signed-out callers also lose dodo_code (lets anyone fly in) and visitor names (players').
+_BOT_STATUS_FIELDS = (
+    "success", "error", "is_running", "accepting_commands", "console_stage", "mode", "island_name",
+    "dodo_code", "layer", "queue_count", "visitors_count", "visitor_list", "battery_charge",
+    "game_time", "is_nooks_open", "last_dodo_fetch", "server_time",
+)
 
 
 # ── Submit Order ─────────────────────────────────────────────────────────────
@@ -5412,6 +5419,10 @@ def get_order_status():
         finally:
             db.close()
 
+    # One estimate, two forms: eta for display, estimated_seconds for countdowns.
+    # estimated_minutes is only kept for the DB row above.
+    if isinstance(data, dict):
+        data.pop("estimated_minutes", None)
     return jsonify(data), code
 
 
@@ -5539,11 +5550,11 @@ def get_order_queue():
             # Normalize status (next → preparing)
             raw_st = str(entry.get("status") or "queued").lower()
             entry["status"] = _SYSBOT_STATUS_MAP.get(raw_st, raw_st)
-            # Parse eta → estimated_minutes
-            if "estimated_minutes" not in entry:
-                parsed = _parse_eta_minutes(entry)
-                if parsed is not None:
-                    entry["estimated_minutes"] = parsed
+            # estimated_minutes from eta, which the bot's own numbers can disagree with
+            parsed = _parse_eta_minutes(entry)
+            if parsed is not None:
+                entry["estimated_minutes"] = parsed
+            entry.pop("estimated_seconds", None)   # eta + estimated_minutes say the same
 
         if not auth_user:
             data = {

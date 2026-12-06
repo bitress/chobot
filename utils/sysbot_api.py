@@ -112,18 +112,29 @@ def _ensure_order_table():
         logger.warning(f"[SysBotAPI] Failed to ensure database schema: {exc}")
  
 
+_ETA_UNITS = {"h": 3600, "m": 60, "s": 1}
+
+
+def eta_seconds(data: dict) -> int | None:
+    """Seconds until an order is served. The bot's `eta` string ("27m:35s", "1h:02m:00s") is the
+    source of truth: its `estimated_seconds` / `estimated_minutes` can be one order's time rather
+    than the wait at that position (seen 2026-12-06: eta 27m:35s at position 4, seconds 480)."""
+    parts = re.findall(r"(\d+)\s*([hms])", str(data.get("eta") or "").lower())
+    if parts:
+        return sum(int(n) * _ETA_UNITS[u] for n, u in parts)
+    for key, scale in (("estimated_seconds", 1), ("estimated_minutes", 60)):
+        if data.get(key) is not None:
+            try:
+                return max(0, int(round(float(data[key]) * scale)))
+            except (ValueError, TypeError):
+                pass
+    return None
+
+
 def _parse_eta_minutes(data: dict) -> int:
-    """Extract estimated minutes from estimated_seconds or eta string."""
-    if data.get("estimated_seconds") is not None:
-        try:
-            return max(1, int(round(float(data["estimated_seconds"]) / 60.0)))
-        except (ValueError, TypeError):
-            pass
-    if data.get("eta"):
-        m = re.search(r"(\d+)m", str(data["eta"]))
-        if m:
-            return max(1, int(m.group(1)))
-    return 2
+    """Estimated minutes (at least 1) from eta_seconds; 2 when the bot gave nothing."""
+    secs = eta_seconds(data)
+    return max(1, int(round(secs / 60.0))) if secs is not None else 2
 
 
 def normalize_order_data(data: dict) -> dict:

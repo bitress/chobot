@@ -245,6 +245,8 @@ def parse_sysbot_visitors(status_data: Dict[str, Any]) -> tuple[int, list[str]]:
     for line in lines:
         if line.lower().startswith("the following visitors are on"):
             continue
+        if line.lower().rstrip(".") == "names not loaded":   # the bot's placeholder, not a player
+            continue
         m = re.match(r"^#\d+:\s*(.+)$", line)
         if m:
             val = m.group(1).strip()
