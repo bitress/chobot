@@ -2584,24 +2584,12 @@ class FlightLoggerCog(commands.Cog):
             row = await cursor.fetchone()
             return row[0] if row else 0
 
-    async def remove_latest_warning(self, user_id: int, guild_id: int):
-        """Remove the most recent warning for a user and return its details."""
-        async with connect_async_db() as db:
-            cursor = await db.run(
-                select(W.c.id, W.c.reason, W.c.mod_id, W.c.timestamp)
-                .where(W.c.user_id == user_id, W.c.guild_id == guild_id).order_by(W.c.timestamp.desc()).limit(1)
-            )
-            row = await cursor.fetchone()
-            if row:
-                warning_id, reason, mod_id, timestamp = row
-                await db.run(delete(W).where(W.c.id == warning_id))
-                return {"reason": reason, "mod_id": mod_id, "timestamp": timestamp}
-        return None
-
     async def remove_all_warnings(self, user_id: int, guild_id: int):
-        """Remove all warnings for a user and return the count removed."""
+        """Remove a member's warnings and return how many. The same table holds their bans,
+        kicks, timeouts, notes, admits and flags: those stay."""
         async with connect_async_db() as db:
-            cursor = await db.run(delete(W).where(W.c.user_id == user_id, W.c.guild_id == guild_id))
+            cursor = await db.run(delete(W).where(W.c.user_id == user_id, W.c.guild_id == guild_id,
+                                                  W.c.action_type == "WARN"))
             return cursor.rowcount
 
     async def get_warnings(self, user_id: int, guild_id: int, days: int = 30):
@@ -4752,7 +4740,11 @@ class FlightLoggerCog(commands.Cog):
                             if status_field is None or "PENDING REVIEW" not in status_field.value:
                                 existing_msg = None
                                 self._pending_alerts.pop(alert_key, None)
-                    except discord.NotFound:
+                    except discord.HTTPException as fetch_err:
+                        # Deleted, no access, or a Discord hiccup: post a fresh alert rather than
+                        # letting the error abort this one (the flight would get no alert at all)
+                        if not isinstance(fetch_err, discord.NotFound):
+                            logger.warning(f"[FLIGHT] Could not fetch pending alert for {ign}, posting a new one: {fetch_err}")
                         existing_msg = None
                         self._pending_alerts.pop(alert_key, None)
 
