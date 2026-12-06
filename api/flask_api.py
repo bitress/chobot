@@ -5532,9 +5532,10 @@ def get_order_queue():
     # Normalize each order entry for the frontend
     if isinstance(data, dict) and isinstance(data.get("orders"), list):
         for entry in data["orders"]:
-            # Sinta uses "position", frontend expects "queue_position"
-            if "position" in entry and "queue_position" not in entry:
-                entry["queue_position"] = entry["position"]
+            # Sinta sends "position"; the API calls it queue_position (once, not both)
+            if "position" in entry:
+                entry.setdefault("queue_position", entry["position"])
+                del entry["position"]
             # Normalize status (next → preparing)
             raw_st = str(entry.get("status") or "queued").lower()
             entry["status"] = _SYSBOT_STATUS_MAP.get(raw_st, raw_st)
@@ -5555,8 +5556,7 @@ def get_order_queue():
                 **{k: data[k] for k in ("total", "count", "island_name", "current_active_user") if k in data},
             }
 
-        # Also populate the legacy "queue" key for backward compat with frontend
-        data["queue"] = data["orders"]
+        data.pop("queue", None)   # the bot may send a copy of orders under this name
     elif not auth_user and isinstance(data, dict):
         # Unexpected shape from the bot: tell a guest nothing rather than pass it through.
         data = {"success": False, "error": data.get("error") or "Queue unavailable."}
@@ -5566,7 +5566,7 @@ def get_order_queue():
 
 # What a signed-out visitor may see of each queue entry (matches the website's queue list).
 _PUBLIC_QUEUE_FIELDS = (
-    "order_id", "username", "position", "queue_position", "status",
+    "order_id", "username", "queue_position", "status",
     "eta", "estimated_minutes", "item_count", "villager", "created_at",
 )
 
