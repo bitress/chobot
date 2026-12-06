@@ -118,6 +118,12 @@ AUTO_REPLY_PATTERNS = [
 
 NICKNAME_SUBMISSION_CHANNEL_ID = 1081147108612124742
 FREE_DODO_BOARD_INTERVAL_SECONDS = 60
+# Discord lets a channel take about 5 message edits per 5 seconds; space the board's
+# edits so a full refresh of every island never trips the 429 limit.
+FREE_DODO_BOARD_EDIT_SPACING_SECONDS = 1.2
+# The in-game clock changes every minute. An embed whose only change is the clock is
+# re-sent at most this often, so the board doesn't rewrite every island each minute.
+FREE_DODO_BOARD_CLOCK_REFRESH_SECONDS = 300
 FREE_DODO_BOARD_EMBEDS_PER_MESSAGE = 10
 FREE_DODO_BOARD_MARKER = "Chopaeng Camp™"
 
@@ -1691,7 +1697,9 @@ class DiscordCommandCog(commands.Cog):
         # Category ids already reported missing, so a bad id is logged once instead of every minute.
         self._missing_categories_logged: set[int] = set()
         self.free_dodo_board_messages: list[discord.Message] = []
-        self.free_dodo_board_fingerprints: list[str] = []
+        # (fingerprint without the in-game clock, full fingerprint) per board message
+        self.free_dodo_board_fingerprints: list[tuple[str, str]] = []
+        self.free_dodo_board_edited_at: dict[int, float] = {}
         self.free_dodo_board_startup_cleanup_done = False
         self.island_status_sticky_startup_cleanup_done = False
         self._revive_lock = asyncio.Lock()
@@ -2861,10 +2869,16 @@ class DiscordCommandCog(commands.Cog):
         return embed
 
     @staticmethod
-    def _free_dodo_embed_fingerprint(embed: discord.Embed) -> str:
+    def _free_dodo_embed_fingerprint(embed: discord.Embed) -> tuple[str, str]:
+        """Return (fingerprint without the in-game clock, full fingerprint)."""
         payload = embed.to_dict()
         payload.pop("timestamp", None)
-        return repr(payload)
+        full = repr(payload)
+        for field in payload.get("fields", []):
+            if field.get("name") == "In-Game Time":
+                # Keep the Nook's open/closed line; drop the minute-by-minute clock line.
+                field["value"] = str(field.get("value", "")).split("\n", 1)[-1]
+        return repr(payload), full
 
     async def _load_existing_free_dodo_board_messages(self, channel: discord.TextChannel) -> None:
         """Find board messages from the current bot after a restart."""
@@ -3008,21 +3022,37 @@ class DiscordCommandCog(commands.Cog):
         expected_count = len(embeds)
         fingerprints = [self._free_dodo_embed_fingerprint(embed) for embed in embeds]
 
+        wrote_any = False
         for idx, embed in enumerate(embeds):
             try:
                 if idx < len(self.free_dodo_board_messages):
-                    if (
-                        idx < len(self.free_dodo_board_fingerprints)
-                        and self.free_dodo_board_fingerprints[idx] == fingerprints[idx]
-                    ):
-                        continue
-                    await self.free_dodo_board_messages[idx].edit(content=None, embeds=[embed])
+                    message = self.free_dodo_board_messages[idx]
+                    if idx < len(self.free_dodo_board_fingerprints):
+                        old_core, old_full = self.free_dodo_board_fingerprints[idx]
+                        new_core, new_full = fingerprints[idx]
+                        if old_full == new_full:
+                            continue
+                        edited_at = self.free_dodo_board_edited_at.get(message.id, 0.0)
+                        if (
+                            old_core == new_core
+                            and time.monotonic() - edited_at < FREE_DODO_BOARD_CLOCK_REFRESH_SECONDS
+                        ):
+                            continue  # only the in-game clock moved; refresh it later
+                    if wrote_any:
+                        await asyncio.sleep(FREE_DODO_BOARD_EDIT_SPACING_SECONDS)
+                    await message.edit(content=None, embeds=[embed])
+                    wrote_any = True
+                    self.free_dodo_board_edited_at[message.id] = time.monotonic()
                     if idx < len(self.free_dodo_board_fingerprints):
                         self.free_dodo_board_fingerprints[idx] = fingerprints[idx]
                     else:
                         self.free_dodo_board_fingerprints.append(fingerprints[idx])
                 else:
+                    if wrote_any:
+                        await asyncio.sleep(FREE_DODO_BOARD_EDIT_SPACING_SECONDS)
                     msg = await channel.send(embed=embed)
+                    wrote_any = True
+                    self.free_dodo_board_edited_at[msg.id] = time.monotonic()
                     self.free_dodo_board_messages.append(msg)
                     self.free_dodo_board_fingerprints.append(fingerprints[idx])
             except discord.NotFound:
