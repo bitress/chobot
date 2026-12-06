@@ -2351,6 +2351,8 @@ def api_ota_update():
         if not backup.get("ok"):
             logger.warning("Pre-update backup failed: %s", backup.get("error"))
     restarting = bool(update["restart_needed"] and want_restart and ota_update.request_restart(delay_seconds=1.5))
+    if restarting:
+        ota_update.announce_restart()   # ChoBot's other processes (Discord bot...) load the new code too
 
     _record_audit_event(
         "ota_update",
@@ -2481,6 +2483,7 @@ def api_ops_restart():
     _record_audit_event("ops_restart", "process", {})
     logger.info("[OPS] Restart requested from the Ops page")
     ota_update.request_restart(delay_seconds=1.5)
+    ota_update.announce_restart()   # every ChoBot process, not only the one serving the API
     return jsonify({"ok": True, "message": "Restarting now. The console reconnects in a few seconds."})
 
 

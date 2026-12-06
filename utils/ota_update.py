@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -328,3 +329,41 @@ def request_restart(delay_seconds: float = 0.0) -> bool:
 
 def restart_was_requested() -> bool:
     return _restart_requested.is_set()
+
+
+# ---- Restarting every ChoBot process -------------------------------------------------------
+# A server may run ChoBot as several processes from this checkout (e.g. `main.py flask` and
+# `main.py discord`). An update pulls code for all of them but restarts only the process it ran
+# in, so the others kept serving old code. Whoever restarts for an update touches this file;
+# every process watches it and restarts too.
+RESTART_MARKER = PROJECT_ROOT / ".restart_all"
+RESTART_WATCH_SECONDS = 15
+
+
+def _marker_mtime() -> float:
+    try:
+        return RESTART_MARKER.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def announce_restart() -> None:
+    """Tell every ChoBot process running from this checkout to restart (see start_restart_watcher)."""
+    try:
+        RESTART_MARKER.write_text(f"{time.time()}\n", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("[OTA] Could not tell the other ChoBot processes to restart: %s", exc)
+
+
+def start_restart_watcher(stop_event: threading.Event) -> None:
+    """Restart this process when another one announces a restart after an update."""
+    seen = _marker_mtime()
+
+    def _watch():
+        while not stop_event.wait(RESTART_WATCH_SECONDS):
+            if _marker_mtime() > seen and not _restart_requested.is_set():
+                logger.info("[OTA] Another ChoBot process restarted for an update: restarting this one too.")
+                request_restart()
+                return
+
+    threading.Thread(target=_watch, name="restart-watcher", daemon=True).start()

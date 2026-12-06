@@ -626,6 +626,9 @@ def main():
     start_backup_scheduler(STOP_EVENT)
     # Lets the website's /dashboard/api/update shut everything down for an OTA restart.
     ota_update.set_stop_hook(STOP_EVENT.set)
+    # An update or restart from another ChoBot process (e.g. Discord /update while this one
+    # serves the website) restarts this one too, so it never keeps running old code
+    ota_update.start_restart_watcher(STOP_EVENT)
     logger.info(f"[DATA] Cache status: {len(data_manager.cache)} items ready ✓")
 
     # ---- Signal handling ---------------------------------------------------

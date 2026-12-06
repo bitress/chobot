@@ -41,7 +41,7 @@ from utils.nickname_format import is_valid_acnh_nickname, nickname_warning_for, 
 from utils.chopaeng_ai import get_ai_answer, conversation_store, add_chat_message
 from utils.ops_status import create_backup, get_maintenance_settings
 from utils.ota_update import UPDATE_ALLOWED_USER_IDS, find_git_executable
-from utils.ota_update import run_update as run_ota_update, venv_python as ota_venv_python
+from utils.ota_update import run_update as run_ota_update, venv_python as ota_venv_python, announce_restart
 from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
 from utils.sysbot_telemetry import get_cached_island_telemetry
 from bots.cogs.drop_bot_cog import DropBotCog
@@ -5473,6 +5473,7 @@ class DiscordCommandCog(commands.Cog):
         # Signal main() to call os.execv() from the main thread once the event
         # loop has fully shut down.  This prevents a race where the background
         # thread and the process manager both restart the bot simultaneously.
+        announce_restart()   # ChoBot's other processes (the website API...) load the new code too
         self.bot.restart_requested = True
         await self.bot.close()
 
