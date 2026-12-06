@@ -14,7 +14,7 @@ ISLANDS = [
 
 @pytest.fixture()
 def client(monkeypatch):
-    monkeypatch.setattr(flask_api, "_collect_islands", lambda: [dict(i) for i in ISLANDS])
+    monkeypatch.setattr(flask_api, "_collect_islands", lambda only=None: [dict(i) for i in ISLANDS])
     return flask_api.app.test_client()
 
 

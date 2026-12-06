@@ -12,6 +12,7 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 from utils.config import Config
 from sqlalchemy import func, insert, or_, select, update
 
@@ -198,6 +199,32 @@ async def _get_console_api_islands() -> list[dict]:
         return _CONSOLE_API_CACHE[1]   # stale data beats none
 
 
+_CONSOLE_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+async def _get_console_api_island(island_name: str) -> dict | None:
+    """One island's live fields from /api/islands/<name>/status, cached 15 s per island.
+    A failed request falls back to the last answer for that island."""
+    key = _clean_key(island_name)
+    hit = _CONSOLE_STATUS_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < 15.0:
+        return hit[1]
+    base = (getattr(Config, "ISLANDS_API_URL", "") or f"{Config.API_BASE_URL}/api/islands").rstrip("/")
+    url = f"{base}/{quote(str(island_name).strip(), safe='')}/status"
+    try:
+        async with _http().get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+            if resp.status == 200:
+                data = (await resp.json(content_type=None) or {}).get("data")
+                if isinstance(data, dict):
+                    _CONSOLE_STATUS_CACHE[key] = (time.monotonic(), data)
+                    return data
+            elif resp.status == 404:
+                return None
+    except Exception as exc:
+        logger.debug("[DropBot] Could not fetch status for %s: %s", island_name, exc)
+    return hit[1] if hit else None
+
+
 def _clean_key(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]", "", str(text or "")).lower()
 
@@ -219,12 +246,9 @@ async def fetch_island_live_status(island_name: str) -> dict:
     # 1. Console API snapshot (same source as discord_command_bot status)
     api_item = None
     try:
-        for it in await _get_console_api_islands():
-            if isinstance(it, dict) and _clean_key(it.get("name")) == canonical_key:
-                api_item = it
-                break
+        api_item = await _get_console_api_island(canonical)
     except Exception as exc:
-        logger.debug("[DropBot] Error finding island in console API: %s", exc)
+        logger.debug("[DropBot] Error fetching island status from console API: %s", exc)
 
     # 2. Telemetry cache
     telem = None

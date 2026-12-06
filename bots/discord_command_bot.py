@@ -10,6 +10,7 @@ import os
 import shutil
 import time
 import re
+from urllib.parse import quote as url_quote
 import random
 import logging
 from datetime import datetime, timezone, timedelta
@@ -1735,22 +1736,22 @@ class DiscordCommandCog(commands.Cog):
             clean_name = "Sinta"
             canonical_key = "sinta"
 
-        # 1. Fast & reliable: query SysBot API snapshot from /api/islands
-        if api_snapshot is None:
-            try:
-                api_snapshot, _ = await self._fetch_islands_api_snapshot()
-            except Exception as e:
-                logger.debug(f"[DISCORD] Could not fetch SysBot API island snapshot: {e}")
-                api_snapshot = None
-
+        # 1. Fast & reliable: the API. Bulk callers pass the /api/islands snapshot they already
+        #    have; a single check asks /api/islands/<name>/status for just this island.
+        item = None
         if api_snapshot:
             item = api_snapshot.get(canonical_key) or api_snapshot.get(clean_name.lower())
-            if item:
-                is_online = bool(item.get("bot_online"))
-                stage = item.get("console_stage") or ("Running" if is_online else "Offline")
-                status_str = item.get("status", "")
-                reason = stage if stage not in ("Offline", "Stopped") else (status_str or ("SysBot online" if is_online else "SysBot offline"))
-                return is_online, reason
+        elif api_snapshot is None:
+            try:
+                item = await self._fetch_island_api_status(clean_name)
+            except Exception as e:
+                logger.debug(f"[DISCORD] Could not fetch API status for {clean_name}: {e}")
+        if item:
+            is_online = bool(item.get("bot_online"))
+            stage = item.get("console_stage") or ("Running" if is_online else "Offline")
+            status_str = item.get("status", "")
+            reason = stage if stage not in ("Offline", "Stopped") else (status_str or ("SysBot online" if is_online else "SysBot offline"))
+            return is_online, reason
 
         # 2. Check cached telemetry from background worker if fresh (< 30s)
         try:
@@ -2519,7 +2520,26 @@ class DiscordCommandCog(commands.Cog):
         api_timestamp = self._parse_iso8601(meta.get("timestamp")) if isinstance(meta, dict) else None
         return data, api_timestamp
 
-    async def _fetch_islands_api_snapshot(self) -> tuple[dict[str, dict], datetime | None] | tuple[None, None]:
+    async def _fetch_island_api_status(self, island_name: str) -> dict | None:
+        """One island's live fields from /api/islands/<name>/status, or None if unknown/unreachable."""
+        url = f"{Config.API_BASE_URL}/api/islands/{url_quote(island_name.strip(), safe='')}/status"
+
+        def _get_json():
+            response = requests.get(url, timeout=5)
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        try:
+            payload = await asyncio.to_thread(_get_json)
+        except Exception as exc:
+            logger.debug(f"[DISCORD] island status request for {island_name} failed: {exc}")
+            return None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, dict) else None
+
+    async def _fetch_islands_api_snapshot(self) ->tuple[dict[str, dict], datetime | None] | tuple[None, None]:
         """Fetch island snapshot from the API and return map keyed by cleaned island name."""
         data, api_timestamp = await self._fetch_islands_api_data()
         if data is None:

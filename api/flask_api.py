@@ -3157,7 +3157,7 @@ def get_islands():
 
 # Live fields only: what changes minute to minute, for clients that poll one island.
 ISLAND_STATUS_FIELDS = (
-    "id", "name", "status", "dodo_code", "bot_online", "console_stage", "visitors",
+    "id", "name", "status", "dodo_code", "bot_online", "console_stage", "visitors", "visitor_list",
     "game_time", "gametime", "is_nooks_open", "nooks_status", "nooks_message", "mode", "notice",
 )
 
@@ -3165,7 +3165,7 @@ ISLAND_STATUS_FIELDS = (
 def _find_island(island_id: str) -> Optional[dict[str, Any]]:
     """One island from the same data as /api/islands, matched by id, name or display name."""
     key = clean_text(island_id)
-    for island in _collect_islands():
+    for island in _collect_islands(only=island_id):
         if key in (clean_text(island.get("id") or ""), clean_text(island.get("canonical_name") or ""),
                    clean_text(island.get("name") or "")):
             return island
@@ -3199,8 +3199,12 @@ def get_island_status(island_id: str):
     return resp
 
 
-def _collect_islands() -> list[dict[str, Any]]:
-    """Every visible island as the current viewer may see it (Dodo codes and access per viewer)."""
+def _collect_islands(only: Optional[str] = None) -> list[dict[str, Any]]:
+    """Every visible island as the current viewer may see it (Dodo codes and access per viewer).
+
+    `only` builds just the island whose id, name or display name matches (any case), so
+    /api/islands/<id> and /status don't pay for all 48."""
+    only_key = clean_text(only) if only else None
     viewer = _current_auth_user()
     viewer_roles = viewer.get("roles", []) if viewer else []
     viewer_is_admin = bool(viewer and viewer.get("is_admin"))
@@ -3295,6 +3299,10 @@ def _collect_islands() -> list[dict[str, Any]]:
     for name, info in all_islands.items():
         db_meta = db_map.get(name, {})
         if db_meta.get("is_visible") is False:
+            continue
+        if only_key and only_key not in {clean_text(name), clean_text(info["display_name"]),
+                                         clean_text(db_meta.get("display_name") or ""),
+                                         clean_text(str(db_meta.get("id") or ""))}:
             continue
 
         merged_meta = {
