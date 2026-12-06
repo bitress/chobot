@@ -202,7 +202,7 @@ def _build_live_context() -> str:
             cat      = island.get("cat", "")
             visitors = island.get("visitors", 0)
             items    = island.get("items") or []
-            bot_up   = island.get("discord_bot_online")
+            bot_up   = island.get("bot_online", island.get("discord_bot_online"))
             bot_status = ""
             if bot_up is not None:
                 bot_status = f" | Bot: {'online' if bot_up else 'offline'}"

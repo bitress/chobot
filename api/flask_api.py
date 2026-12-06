@@ -1771,6 +1771,8 @@ def _build_island_response(
     nooks_status = gt_obj.get("nooks_status")
     nooks_message = gt_obj.get("nooks_message")
     mode = gt_obj.get("mode") or (live_telemetry.get("mode") if live_telemetry else None)
+    # Only the clock parts: game_time, mode and the Nook's fields are already top-level keys.
+    clock = {k: gt_obj[k] for k in ("year", "month", "day", "hour", "minute") if gt_obj.get(k) is not None}
 
     return {
         "id":                db_island.get("id", name.lower()),
@@ -1789,20 +1791,17 @@ def _build_island_response(
         "type":              db_island.get("type") or island_type,
         "updated_at":        db_island.get("updated_at") or datetime.now().isoformat(),
         "bot_online":        sysbot_online,
-        "discord_bot_online": sysbot_online,  # Backwards compatibility alias for frontend
-        "source":            "sysbot_api",
         "channel_id":        resolved_channel_id,
         "required_roles":    required_roles,
         "access_source":     access_source,
         "accessible":        viewer_has_access,
-        "viewer_has_access": viewer_has_access,
         "console_stage":     live_telemetry.get("console_stage") if live_telemetry else ("Running" if sysbot_online else "Offline"),
         "game_time":         game_time,
         "is_nooks_open":     is_nooks_open,
         "nooks_status":      nooks_status,
         "nooks_message":     nooks_message,
         "mode":              mode,
-        "gametime":          gametime_data,
+        "gametime":          clock or None,
     }
 
 # ============================================================================
@@ -3326,8 +3325,6 @@ def api_browser_islands():
             "required_role_count": len(island.get("required_roles") or []),
             "accessible": bool(island.get("accessible")),
             "bot_online": island.get("bot_online"),
-            "discord_bot_online": island.get("bot_online"),
-            "source": "sysbot_api",
             "console_stage": island.get("console_stage"),
             "updated_at": island.get("updated_at"),
             "notice": island.get("notice"),
