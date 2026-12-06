@@ -53,6 +53,7 @@ from bots.nickname_panel import (
 )
 from bots.cogs.control_panel_cog import ControlPanelCog
 from bots.cogs.chobait_cog import ChoBaitCog
+from bots.cogs.lookup_cog import LookupCog
 from bots.cogs.revive_cog import revive_island, revive_outcome
 from bots.dodo_reveal_panel import (
     can_use_panel as can_use_reveal_panel,
@@ -6335,6 +6336,7 @@ class DiscordCommandBot(commands.Bot):
             self.add_view(SubRulesView())
             self.add_view(OrderRulesView())
             await self.add_cog(ChoBaitCog(self))  # /chobait honeypot spam trap
+            await self.add_cog(LookupCog(self))  # !lookup, /lookup, /lookuppanel (item IDs)
 
         # Register DropBot persistent panels and slash-command group
         drop_bot_cog = DropBotCog(self)
@@ -6370,6 +6372,7 @@ class DiscordCommandBot(commands.Bot):
                     'order_test',
                     'orderpanel',
                     'findpanel',
+                    'lookuppanel',
                     'place',
                     'catalog',
                     'order',
