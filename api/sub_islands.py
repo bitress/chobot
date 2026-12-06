@@ -185,26 +185,6 @@ def _get_auth_from_request() -> Optional[Dict[str, Any]]:
 # SUB ISLAND TELEMETRY & DISPATCH ROUTES
 # ============================================================================
 
-@sub_islands_bp.route("/api/islands/<name>", methods=["GET"])
-def get_sub_island_telemetry(name: str):
-    clean = _clean_island_name(name)
-    state = _get_island_state(clean)
-    from utils.island_access import effective_island_required_roles, ROLE_ID_TO_TIER_NAME
-    # Discord channel requirements first (matrix fallback), shown as tier names where known
-    allowed = list(dict.fromkeys(
-        ROLE_ID_TO_TIER_NAME.get(r, r)
-        for r in effective_island_required_roles("member", None, "VIP", clean)
-        if r in ROLE_ID_TO_TIER_NAME.values() or r in ROLE_ID_TO_TIER_NAME
-    ))
-    return jsonify({
-        "island": clean,
-        "gate_status": state["gate_status"],
-        "dodo_code": None,  # Sub island Dodo codes are hidden
-        "visitors": state["visitors"],
-        "allowed_tiers": allowed,
-    })
-
-
 @sub_islands_bp.route("/api/islands/<name>/plots", methods=["GET"])
 def get_sub_island_plots(name: str):
     clean = _clean_island_name(name)

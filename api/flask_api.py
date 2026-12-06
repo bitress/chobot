@@ -3141,6 +3141,66 @@ def api_search_similar():
 @app.route('/api/islands', methods=['GET'])
 def get_islands():
     """Get all island statuses and Dodo codes with full metadata via SysBot API."""
+    results = _collect_islands()
+    resp = jsonify({
+        "meta": {
+            "timestamp": datetime.now().isoformat(),
+            "source": "sysbot_api",
+            "total_islands": len(results),
+            "cache_ttl_seconds": _FILE_CACHE_TTL,
+        },
+        "data": results,
+    })
+    resp.headers["Cache-Control"] = _islands_cache_control()
+    return resp
+
+
+# Live fields only: what changes minute to minute, for clients that poll one island.
+ISLAND_STATUS_FIELDS = (
+    "id", "name", "status", "dodo_code", "bot_online", "console_stage", "visitors",
+    "game_time", "gametime", "is_nooks_open", "nooks_status", "nooks_message", "mode", "notice",
+)
+
+
+def _find_island(island_id: str) -> Optional[dict[str, Any]]:
+    """One island from the same data as /api/islands, matched by id, name or display name."""
+    key = clean_text(island_id)
+    for island in _collect_islands():
+        if key in (clean_text(island.get("id") or ""), clean_text(island.get("canonical_name") or ""),
+                   clean_text(island.get("name") or "")):
+            return island
+    return None
+
+
+def _island_not_found(island_id: str):
+    return jsonify({"error": f"Island '{island_id}' not found."}), 404
+
+
+@app.route('/api/islands/<island_id>', methods=['GET'])
+def get_island(island_id: str):
+    """Everything about one island: the same object as its entry in /api/islands."""
+    island = _find_island(island_id)
+    if island is None:
+        return _island_not_found(island_id)
+    resp = jsonify({"meta": {"timestamp": datetime.now().isoformat()}, "data": island})
+    resp.headers["Cache-Control"] = _islands_cache_control()
+    return resp
+
+
+@app.route('/api/islands/<island_id>/status', methods=['GET'])
+def get_island_status(island_id: str):
+    """Just the live fields of one island, for polling."""
+    island = _find_island(island_id)
+    if island is None:
+        return _island_not_found(island_id)
+    resp = jsonify({"meta": {"timestamp": datetime.now().isoformat()},
+                    "data": {k: island.get(k) for k in ISLAND_STATUS_FIELDS}})
+    resp.headers["Cache-Control"] = _islands_cache_control()
+    return resp
+
+
+def _collect_islands() -> list[dict[str, Any]]:
+    """Every visible island as the current viewer may see it (Dodo codes and access per viewer)."""
     viewer = _current_auth_user()
     viewer_roles = viewer.get("roles", []) if viewer else []
     viewer_is_admin = bool(viewer and viewer.get("is_admin"))
@@ -3263,18 +3323,7 @@ def get_islands():
 
     # Sort stably: port order first (if in 48 configured ports), then alphabetically
     results.sort(key=lambda x: (all_islands.get(x['canonical_name'], {}).get('port_index', 999), x['name']))
-
-    resp = jsonify({
-        "meta": {
-            "timestamp": datetime.now().isoformat(),
-            "source": "sysbot_api",
-            "total_islands": len(results),
-            "cache_ttl_seconds": _FILE_CACHE_TTL,
-        },
-        "data": results,
-    })
-    resp.headers["Cache-Control"] = _islands_cache_control()
-    return resp
+    return results
 
 
 # Seconds Cloudflare may serve a signed-out /api/islands response from its edge. The origin's
