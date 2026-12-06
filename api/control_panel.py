@@ -1014,6 +1014,17 @@ def _match_flight_like_logger(conn, flight: dict) -> tuple[str, dict, str | None
     }, None
 
 
+def _linked_sub_opens(member_id: str, required: set[str]) -> bool:
+    """A Patreon / Twitch sub linked on the website opens the island without a Discord role
+    (it's how they revealed the code), so it's no mismatch. Same rule as the flight logger."""
+    try:
+        from utils.website_identity import paid_provider_tiers, paid_tiers_opening
+        return bool(paid_tiers_opening(paid_provider_tiers(str(member_id)), required))
+    except Exception as exc:
+        logger.debug("[ControlPanel] Linked tier check skipped for %s: %s", member_id, exc)
+        return False
+
+
 def _role_check_like_logger(
     member_id: str,
     destination: str,
@@ -1069,7 +1080,8 @@ def _role_check_like_logger(
         r for r in island_access.effective_island_required_roles("member", None, "VIP", destination)
         if str(r).isdigit()
     }
-    if required and not snap.get("is_mod") and not (set(member_subs) & required):
+    lacks_role = bool(required) and not snap.get("is_mod") and not (set(member_subs) & required)
+    if lacks_role and not _linked_sub_opens(member_id, required):
         have = [names.get(r, r) for r in member_subs]
         need = [names.get(r, r) for r in sorted(required)]
         return "island_access_mismatch", {

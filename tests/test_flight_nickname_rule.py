@@ -127,3 +127,21 @@ def test_web_prior_ignores_flags_and_never_skips_the_checks(web):
     # Admitted earlier: linked, but as a fallback match the caller still checks the nickname
     assert (verdict, detail["found_via"], user_id) == ("verified", "recent_authorization", MEMBER_ID)
     db_conn.close()
+
+
+# --- web re-check: a Patreon / Twitch sub linked on the website opens the island too ---------
+
+@pytest.mark.parametrize("linked, expected", [
+    ({"patreon": ["ChoSoup"]}, None),                         # Patreon tier opens it: no flag
+    ({"patreon": ["ChoFries"]}, "island_access_mismatch"),    # a tier that doesn't open it
+    ({}, "island_access_mismatch"),                           # no linked sub
+])
+def test_linked_patreon_sub_is_not_an_access_mismatch(web, monkeypatch, linked, expected):
+    from utils import island_access, website_identity
+    cp, nick = web
+    nick["value"] = "Tanguy | Alpyra"
+    chosoup = island_access.TIER_NAME_TO_ROLE_ID["ChoSoup"]
+    monkeypatch.setattr(island_access, "effective_island_required_roles", lambda *a, **k: [chosoup])
+    monkeypatch.setattr(website_identity, "paid_provider_tiers", lambda uid: linked)
+    result = _check(cp, "discord_nickname")
+    assert (result[0] if result else None) == expected
