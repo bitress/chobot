@@ -2341,12 +2341,15 @@ def api_ota_update():
     data = request.get_json(silent=True) or {}
     want_restart = data.get("restart", True) is not False
 
-    backup = create_backup("pre_update")
-    if not backup.get("ok"):
-        logger.warning("Pre-update backup failed: %s", backup.get("error"))
-
     update = ota_update.run_update()
     result, pip = update["pull"], update["pip"] or {}
+    # Back up only when the pull brings a migration (it runs on the restart below); other updates
+    # leave the database alone and the scheduled backup covers them
+    backup = None
+    if result.get("migrations_changed"):
+        backup = create_backup("pre_update")
+        if not backup.get("ok"):
+            logger.warning("Pre-update backup failed: %s", backup.get("error"))
     restarting = bool(update["restart_needed"] and want_restart and ota_update.request_restart(delay_seconds=1.5))
 
     _record_audit_event(

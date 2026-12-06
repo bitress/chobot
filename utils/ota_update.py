@@ -163,7 +163,7 @@ def find_git_executable() -> str | None:
 def run_git_pull() -> dict:
     """Run `git pull` in the project root.
 
-    Returns {ok, updated, returncode, output, error, commits, requirements_changed}.
+    Returns {ok, updated, returncode, output, error, commits, requirements_changed, migrations_changed}.
     `updated` is True only when new code was pulled (so a restart is worth doing);
     `commits` lists the pulled commits as "abc1234 subject". Concurrent calls are refused.
     """
@@ -195,11 +195,13 @@ def run_git_pull() -> dict:
         after = _git(git_bin, "rev-parse", "HEAD") if ok else before
         updated = ok and "already up to date" not in output.lower()
         commits: list[str] = []
-        requirements_changed = False
+        requirements_changed = migrations_changed = False
         if updated and before and after and before != after:
             commits = [ln for ln in _git(git_bin, "log", "--oneline", "--no-decorate", f"{before}..{after}").splitlines() if ln]
             changed_files = _git(git_bin, "diff", "--name-only", before, after).splitlines()
             requirements_changed = REQUIREMENTS_FILE.name in changed_files
+            # New migrations run on the next start: the only updates that change the database
+            migrations_changed = any(f.startswith("migrations/versions/") for f in changed_files)
         return {
             "ok": ok,
             "updated": updated,
@@ -208,6 +210,7 @@ def run_git_pull() -> dict:
             "error": None if ok else f"git pull exited with code {result.returncode}",
             "commits": commits,
             "requirements_changed": requirements_changed,
+            "migrations_changed": migrations_changed,
         }
     finally:
         _update_lock.release()

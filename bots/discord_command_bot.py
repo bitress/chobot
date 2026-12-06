@@ -5385,9 +5385,9 @@ class DiscordCommandCog(commands.Cog):
         loop = asyncio.get_running_loop()
         py = ota_venv_python()
         steps: dict[str, tuple[str, str]] = {
-            "Backup": ("⏳", "Backing up the database…"),
             "Git pull": ("⏸️", "Waiting"),
             "Requirements": ("⏸️", "Waiting"),
+            "Backup": ("⏸️", "Waiting"),
         }
 
         def build(title: str, color: discord.Color, footer: str | None = None) -> discord.Embed:
@@ -5404,14 +5404,6 @@ class DiscordCommandCog(commands.Cog):
                 await msg.edit(embed=build(title, color, footer))
             except discord.HTTPException as exc:
                 logger.debug("[DISCORD] Could not edit /update status: %s", exc)
-
-        try:
-            backup = await loop.run_in_executor(None, create_backup, "pre_update")
-            steps["Backup"] = ("✅", f"`{backup.get('file')}`") if backup.get("ok") else (
-                "⚠️", f"Failed: `{(backup.get('error') or 'unknown error')[:150]}`")
-        except Exception as exc:
-            logger.warning("[DISCORD] Pre-update backup failed: %s", exc)
-            steps["Backup"] = ("⚠️", f"Failed: `{exc}`")
 
         def progress(stage: str) -> None:
             if stage == "git pull":
@@ -5441,6 +5433,7 @@ class DiscordCommandCog(commands.Cog):
                                        + ("\n" + "\n".join(lines) if lines else f"\n```\n{pull['output'][:600]}\n```"))
         if not pull["ok"]:
             steps["Requirements"] = ("➖", "Skipped: git pull failed")
+            steps["Backup"] = ("➖", "Skipped: git pull failed")
             await show("❌ Update failed", discord.Color.red(), "Nothing was restarted.")
             return
 
@@ -5454,6 +5447,20 @@ class DiscordCommandCog(commands.Cog):
         else:
             steps["Requirements"] = ("⚠️", f"{pip['error']}. It will be retried when the bot restarts, before packages load "
                                             f"(Windows can't replace a package that is in use).\n```\n{pip['output'][-600:]}\n```")
+
+        # Back up only when the pull brings a migration (it runs on the restart below)
+        if pull.get("migrations_changed"):
+            steps["Backup"] = ("⏳", "New database migration: backing up the database first…")
+            await show()
+            try:
+                backup = await loop.run_in_executor(None, create_backup, "pre_update")
+                steps["Backup"] = ("✅", f"`{backup.get('file')}`") if backup.get("ok") else (
+                    "⚠️", f"Failed: `{(backup.get('error') or 'unknown error')[:150]}`")
+            except Exception as exc:
+                logger.warning("[DISCORD] Pre-update backup failed: %s", exc)
+                steps["Backup"] = ("⚠️", f"Failed: `{exc}`")
+        else:
+            steps["Backup"] = ("➖", "Not needed: no database changes in this update")
 
         if not result["restart_needed"]:
             await show("✅ Already up to date", discord.Color.green(), "No restart needed.")

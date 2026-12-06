@@ -219,7 +219,7 @@ def _remote_objects(client) -> list[dict]:
 
 
 def _prune_remote(client) -> None:
-    keep = max(int(Config.BACKUP_KEEP or 30), 1)
+    keep = max(int(Config.BACKUP_KEEP or 5), 1)
     objects = sorted(_remote_objects(client), key=lambda o: o["Key"], reverse=True)  # names sort by time
     for obj in objects[keep:]:
         client.delete_object(Bucket=_bucket(), Key=obj["Key"])

@@ -76,6 +76,20 @@ def test_secret_only_opens_update(client, monkeypatch):
     assert client.post("/dashboard/api/maintenance-mode", headers=auth, json={}).status_code == 401
 
 
+@pytest.mark.parametrize("migrations_changed", [False, True])
+def test_update_backs_up_only_when_it_brings_a_migration(client, monkeypatch, migrations_changed):
+    from api import dashboard as dash
+    made = []
+    monkeypatch.setattr(dash, "create_backup", lambda reason: made.append(reason) or {"ok": True, "file": "f"})
+    monkeypatch.setattr(ota_update, "run_update", lambda: {
+        "pull": {"ok": True, "updated": True, "returncode": 0, "output": "1 file changed", "error": None,
+                 "commits": ["abc1234 x"], "migrations_changed": migrations_changed},
+        "pip": None, "restart_needed": False, "pip_pending": False})
+    data = client.post("/dashboard/api/update", json={}).get_json()
+    assert made == (["pre_update"] if migrations_changed else [])
+    assert data["backup"] == ("f" if migrations_changed else None)
+
+
 def test_owner_writes_must_be_json(client):
     r = client.post("/dashboard/api/ops/restart", data="x", content_type="text/plain")
     assert r.status_code == 415

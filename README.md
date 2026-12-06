@@ -186,7 +186,7 @@ MARIADB_DATABASE=chobot
 ### Database backups
 
 ChoBot backs up every table to a private Cloudflare R2 bucket (`R2_BACKUP_BUCKET`, for example
-`chobot-backups`): every `BACKUP_INTERVAL_HOURS`, before an update, before a database cleanup, and
+`chobot-backups`): every `BACKUP_INTERVAL_HOURS`, before an update that adds a database migration, before a cleanup, and
 before any restore. Backups are gzipped JSON written by ChoBot itself (no `mariadb-dump`). The newest
 `BACKUP_KEEP` stay in R2 and `BACKUP_KEEP_LOCAL` in `BACKUP_DIR`. The R2 key needs Object Read & Write
 on that bucket. Never use the public maps bucket: a backup holds members' emails and IP addresses.
