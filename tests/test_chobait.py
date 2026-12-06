@@ -111,3 +111,28 @@ async def test_counter_view_label():
     cfg = cb._normalize({"action": "softban", "count": 1234})
     (button,) = cb.counter_view(cfg).children
     assert button.label == "Kicks: 1,234" and button.disabled
+
+
+def test_load_config_reads_db(db):
+    assert cb.load_config(77) == cb._default_config()       # no row yet
+    cb.save_config(77, cb._normalize({"channels": [5], "action": "kick"}))
+    assert cb.load_config(77)["channels"] == [5]
+
+
+@pytest.mark.asyncio
+async def test_cog_follows_db_changes(db):
+    cog = cb.ChoBaitCog(SimpleNamespace(intents=SimpleNamespace(message_content=False)))
+    cb.save_config(88, cb._normalize({"channels": [5], "action": "kick"}))
+    await cog.reload()
+    assert cog.configs[88]["channels"] == [5]
+
+    # Someone edits the row directly in the DB: the cog sees it on the next read.
+    cb.save_config(88, cb._normalize({"channels": [6], "action": "ban", "count": 4}))
+    assert (await cog.config(88))["channels"] == [6]
+    assert (await cog.bump_count(88))["count"] == 5
+    assert cb.load_config(88)["count"] == 5
+
+    # A modal saving an older copy keeps the DB's count.
+    stale = cb._normalize({"channels": [6], "count": 0})
+    await cog.store(88, stale, keep_count=True)
+    assert cb.load_config(88)["count"] == 5

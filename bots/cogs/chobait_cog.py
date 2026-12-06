@@ -23,7 +23,7 @@ from typing import Any
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils.database import connect_db
 from utils import settings_store
@@ -34,6 +34,7 @@ SETTING_PREFIX = "chobait:"
 MAX_CHANNELS = 3
 DELETE_SECONDS = 3600          # softban/ban wipe the last hour of the spammer's messages
 DEDUPE_SECONDS = 30            # one action per user per burst, however many channels they hit
+REFRESH_SECONDS = 15           # how soon a change made directly in the DB takes effect
 COLOR_WARN = 0xED4245
 COLOR_LOG = 0xFEE75C
 COLOR_OK = 0x57F287
@@ -120,6 +121,19 @@ def load_all_configs() -> dict[int, dict[str, Any]]:
         except (ValueError, TypeError) as exc:
             logger.warning("[ChoBait] Skipping bad config %s: %s", key, exc)
     return out
+
+
+def load_config(guild_id: int) -> dict[str, Any]:
+    """One server's config straight from the DB (defaults if it has none)."""
+    with connect_db() as conn:
+        value = settings_store.get(conn, f"{SETTING_PREFIX}{guild_id}")
+    if not value:
+        return _default_config()
+    try:
+        return _normalize(json.loads(value))
+    except (ValueError, TypeError) as exc:
+        logger.warning("[ChoBait] Bad config for %s, using defaults: %s", guild_id, exc)
+        return _default_config()
 
 
 def save_config(guild_id: int, cfg: dict[str, Any]) -> None:
@@ -402,6 +416,10 @@ class MessagesModal(discord.ui.Modal, title="🪤 ChoBait messages"):
 # ─── Cog ──────────────────────────────────────────────────────────────────────
 
 class ChoBaitCog(commands.Cog):
+    """The DB is the source of truth. `self.configs` is only a snapshot, refreshed every
+    REFRESH_SECONDS, that on_message uses to skip messages outside a honeypot without a
+    query per message. Everything that acts or saves reads the row from the DB first."""
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.configs: dict[int, dict[str, Any]] = {}
@@ -409,21 +427,52 @@ class ChoBaitCog(commands.Cog):
         self._lock = asyncio.Lock()
 
     async def cog_load(self) -> None:
+        await self.reload()
+        self.refresh_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.refresh_loop.cancel()
+
+    async def reload(self) -> None:
         try:
-            self.configs = await asyncio.to_thread(load_all_configs)
-            logger.info("[ChoBait] Loaded %d server config(s)", len(self.configs))
+            configs = await asyncio.to_thread(load_all_configs)
         except Exception as exc:
             logger.error("[ChoBait] Could not load configs: %s", exc)
+            return
+        if len(configs) != len(self.configs):
+            logger.info("[ChoBait] Loaded %d server config(s)", len(configs))
+        self.configs = configs
 
-    def config(self, guild_id: int) -> dict[str, Any]:
-        return _normalize(json.loads(json.dumps(self.configs.get(guild_id) or {})))
+    @tasks.loop(seconds=REFRESH_SECONDS)
+    async def refresh_loop(self) -> None:
+        await self.reload()
+
+    @refresh_loop.before_loop
+    async def _before_refresh(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def config(self, guild_id: int) -> dict[str, Any]:
+        """This server's config, read from the DB now."""
+        cfg = await asyncio.to_thread(load_config, guild_id)
+        self.configs[guild_id] = cfg
+        return json.loads(json.dumps(cfg))   # callers mutate their copy
 
     async def store(self, guild_id: int, cfg: dict[str, Any], keep_count: bool = False) -> None:
         async with self._lock:
             if keep_count:   # a modal edited an older copy; don't roll back catches made meanwhile
-                cfg["count"] = (self.configs.get(guild_id) or {}).get("count", cfg["count"])
+                current = await asyncio.to_thread(load_config, guild_id)
+                cfg["count"] = current["count"]
             await asyncio.to_thread(save_config, guild_id, cfg)
             self.configs[guild_id] = cfg
+
+    async def bump_count(self, guild_id: int) -> dict[str, Any]:
+        """Add one catch to the DB row and return the updated config."""
+        async with self._lock:
+            cfg = await asyncio.to_thread(load_config, guild_id)
+            cfg["count"] += 1
+            await asyncio.to_thread(save_config, guild_id, cfg)
+            self.configs[guild_id] = cfg
+            return json.loads(json.dumps(cfg))
 
     # ── Pinned warnings ──
 
@@ -487,10 +536,13 @@ class ChoBaitCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         """Forget a deleted honeypot or log channel so it stops showing up in the settings."""
-        cfg = self.configs.get(channel.guild.id)
-        if not cfg or (channel.id not in cfg["channels"] and channel.id != cfg["log_channel"]):
+        if channel.guild.id not in self.configs:
             return
-        cfg = self.config(channel.guild.id)
+        try:
+            cfg = await self.config(channel.guild.id)
+        except Exception as exc:
+            logger.warning("[ChoBait] Couldn't read settings after #%s was deleted: %s", channel, exc)
+            return
         if prune_channel(cfg, channel.id):
             try:
                 await self.store(channel.guild.id, cfg, keep_count=True)
@@ -514,7 +566,7 @@ class ChoBaitCog(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def chobait(self, interaction: discord.Interaction) -> None:
-        cfg = self.config(interaction.guild.id)
+        cfg = await self.config(interaction.guild.id)
         if self.prune_missing(interaction.guild, cfg):   # deleted while the bot was offline
             asyncio.create_task(self.store(interaction.guild.id, cfg, keep_count=True))
         await interaction.response.send_modal(SetupModal(self, interaction.guild, cfg))
@@ -524,7 +576,7 @@ class ChoBaitCog(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def chobait_messages(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(MessagesModal(self, self.config(interaction.guild.id)))
+        await interaction.response.send_modal(MessagesModal(self, await self.config(interaction.guild.id)))
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         if isinstance(error, app_commands.MissingPermissions):
@@ -542,13 +594,20 @@ class ChoBaitCog(commands.Cog):
         guild = message.guild
         if guild is None or message.webhook_id or message.author.bot:
             return
-        cfg = self.configs.get(guild.id)
-        if not cfg or message.channel.id not in cfg["channels"]:
+        cached = self.configs.get(guild.id)   # cheap pre-check; the DB decides below
+        if not cached or message.channel.id not in cached["channels"]:
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
         member = message.author if isinstance(message.author, discord.Member) else guild.get_member(message.author.id)
         if member is None:
+            return
+        try:
+            cfg = await self.config(guild.id)
+        except Exception as exc:
+            logger.warning("[ChoBait] Couldn't read settings from the DB, using the last copy: %s", exc)
+            cfg = cached
+        if message.channel.id not in cfg["channels"]:   # removed from the DB since the last refresh
             return
 
         key = (guild.id, member.id)
@@ -590,10 +649,8 @@ class ChoBaitCog(commands.Cog):
             return
 
         # Count first so the DM/log show the new total.
-        cfg = self.config(guild.id)
-        cfg["count"] += 1
         try:
-            await self.store(guild.id, cfg)
+            cfg = await self.bump_count(guild.id)
         except Exception as exc:
             logger.warning("[ChoBait] Couldn't save count: %s", exc)
 
