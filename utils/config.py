@@ -127,7 +127,7 @@ class Config:
     BACKUP_DIR = os.getenv("BACKUP_DIR", "backups").strip() or "backups"
     BACKUP_INTERVAL_HOURS = _get_int("BACKUP_INTERVAL_HOURS", 24)
     # MariaDB backups (utils/db_backup.py): a PRIVATE R2 bucket, never the public maps bucket
-    R2_BACKUP_BUCKET = os.getenv("R2_BACKUP_BUCKET", "chopaeng").strip()
+    R2_BACKUP_BUCKET = os.getenv("R2_BACKUP_BUCKET", "chobot-backups").strip()
     BACKUP_KEEP = _get_int("BACKUP_KEEP", 5)               # copies kept in R2
     BACKUP_KEEP_LOCAL = _get_int("BACKUP_KEEP_LOCAL", 5)   # copies kept in BACKUP_DIR
     HEALTH_CACHE_MAX_AGE_SECONDS = _get_int("HEALTH_CACHE_MAX_AGE_SECONDS", 7200)

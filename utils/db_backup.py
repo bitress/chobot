@@ -69,7 +69,16 @@ def valid_name(name: str) -> bool:
     return bool(FILE_RE.fullmatch(name or ""))
 
 
+def _public_bucket() -> bool:
+    """The backup bucket is the public maps bucket: a backup there could be downloaded by anyone."""
+    bucket = (Config.R2_BACKUP_BUCKET or "").strip().lower()
+    return bool(bucket) and bucket == (getattr(Config, "R2_BUCKET_NAME", "") or "").strip().lower()
+
+
 def _bucket() -> str:
+    """The private bucket backups go to, or "" (local only) when unset or public."""
+    if _public_bucket():
+        return ""
     return Config.R2_BACKUP_BUCKET
 
 
@@ -198,7 +207,12 @@ def _create_backup(reason: str) -> dict[str, Any]:
             logger.error("Backup %s saved locally but the R2 upload failed: %s", name, exc)
             result["upload_error"] = str(exc)[:300]
     else:
-        result["upload_error"] = "R2_BACKUP_BUCKET is not set: kept on this machine only"
+        result["upload_error"] = (
+            "R2_BACKUP_BUCKET is the public maps bucket (R2_BUCKET_NAME), so the backup was not "
+            "uploaded: kept on this machine only. Set it to a private bucket." if _public_bucket()
+            else "R2_BACKUP_BUCKET is not set: kept on this machine only")
+        if _public_bucket():
+            logger.error("Backup %s not uploaded: R2_BACKUP_BUCKET is the public maps bucket", name)
     _prune_local()
     logger.info("Database backup %s (%d rows, %d bytes, %s)", name, result["rows"], size,
                 "uploaded to R2" if result["uploaded"] else "local only")
