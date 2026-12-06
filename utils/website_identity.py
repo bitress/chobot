@@ -342,6 +342,35 @@ def website_member(account: dict) -> dict:
     }
 
 
+def paid_provider_tiers(user_or_id: Any) -> dict[str, list[str]]:
+    """{"patreon": ["ChoSoup"], ...}: tiers the website account behind this ID holds through a
+    linked Patreon / Twitch login. The website counts these for Dodo reveals even when the
+    Discord member has no tier role. Only recently confirmed tiers (unified_auth drops stale
+    ones); never the Discord link's saved roles, which the bot reads live instead."""
+    account = load_website_account(user_or_id)
+    if not account:
+        return {}
+    from utils.unified_auth import PAID_PROVIDERS, TIER_PRIORITY
+
+    out: dict[str, list[str]] = {}
+    for provider, linked in (account.get("connected_accounts") or {}).items():
+        if provider in PAID_PROVIDERS and isinstance(linked, dict):
+            tiers = sorted({str(r) for r in linked.get("roles") or [] if str(r) in TIER_PRIORITY})
+            if tiers:
+                out[provider] = tiers
+    return out
+
+
+def paid_tiers_opening(tiers_by_provider: dict[str, list[str]], required_role_ids: Iterable[Any]) -> list[str]:
+    """'ChoSoup (Patreon)' for each linked tier that is one of the island's required roles."""
+    from utils.island_access import normalize_roles
+
+    required = {str(r) for r in required_role_ids}
+    return [f"{tier} ({provider.title()})"
+            for provider, tiers in sorted(tiers_by_provider.items())
+            for tier in tiers if normalize_roles([tier]) & required]
+
+
 def account_tiers(account: dict) -> list[str]:
     """Subscription tier names an account holds through any linked platform."""
     from utils.island_access import ROLE_ID_TO_TIER_NAME, TIER_NAME_TO_ROLE_ID, normalize_roles

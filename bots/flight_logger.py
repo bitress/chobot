@@ -4528,7 +4528,20 @@ class FlightLoggerCog(commands.Cog):
             # Members with no sub at all are flagged too: the island access role alone
             # (rules accepted) does not open a sub island.
             is_staff = island_access.is_mod([str(r.id) for r in member.roles]) or member.guild_permissions.administrator
+            # A Patreon / Twitch sub linked on the website opens the island there (that's how
+            # they revealed the code) without giving a Discord role: it counts here too
+            linked_subs: list[str] = []
             if sub_roles and not current_island_subs and not can_view_island and not is_staff:
+                try:
+                    from utils.website_identity import paid_provider_tiers, paid_tiers_opening
+                    linked_subs = paid_tiers_opening(
+                        await asyncio.to_thread(paid_provider_tiers, str(member.id)), sub_roles)
+                except Exception as exc:
+                    logger.debug(f"[FLIGHT] Linked tier lookup failed for {member.id}: {exc}")
+                if linked_subs:
+                    logger.info(f"[FLIGHT] {member.id} has no tier role for {destination}, but a sub "
+                                f"linked on the website opens it: {', '.join(linked_subs)}")
+            if sub_roles and not current_island_subs and not can_view_island and not is_staff and not linked_subs:
                 await self._trigger_island_access_mismatch_flag(
                     ign,
                     island,
@@ -4584,17 +4597,22 @@ class FlightLoggerCog(commands.Cog):
                 desc_lines.append(
                     f"<a:starpink:784055540321091584> **Has Island Access?** Yes"
                 )
-            elif not current_island_subs:
+            elif not current_island_subs and not linked_subs:
                 desc_lines.append(
                     f"<a:CampWarning:1172346431542140961> **No Island Access Role**"
                 )
 
+            if linked_subs:
+                desc_lines.append(
+                    f"<a:heartside:784055539881214002> **Subscription(s) linked on the website:**\n> "
+                    + "\n> ".join(linked_subs)
+                )
             if current_island_subs:
                 sub_lines = [r.mention for r in current_island_subs]
                 desc_lines.append(
                     f"<a:heartside:784055539881214002> **Subscription(s):**\n> " + "\n> ".join(sub_lines)
                 )
-            elif has_access:
+            elif has_access and not linked_subs:
                 desc_lines.append(
                     f"<a:CampWarning:1172346431542140961> **Subscription(s):**\n> None detected for this island."
                 )
