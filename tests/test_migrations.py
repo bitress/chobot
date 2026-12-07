@@ -38,7 +38,7 @@ def _indexes(table):
 def test_new_database_matches_the_models(db):
     database.upgrade_schema()
     assert _tables() == set(Base.metadata.tables) | {"alembic_version"}
-    assert raw("SELECT version_num FROM alembic_version") == (("0003",),)
+    assert raw("SELECT version_num FROM alembic_version") == (("0004",),)
 
 
 def test_models_and_migrations_agree(db):

@@ -583,6 +583,42 @@ class UserInAppNotification(Base):
     )
 
 
+class BroadcastNotification(Base):
+    """utils/notifications.py: one notice for a whole audience (members, staff, admins, owners).
+
+    Stored once, not per person: each account's NotificationCursor says how far it has read or
+    cleared. Personal notices stay in user_in_app_notifications.
+    """
+    __tablename__ = "broadcast_notifications"
+
+    id: Mapped[int] = mapped_column(AutoId, primary_key=True, autoincrement=True)
+    audience: Mapped[str] = mapped_column(String(16), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False, default="info")
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    href: Mapped[str | None] = mapped_column(String(255))
+    created_by: Mapped[str | None] = mapped_column(String(64))
+    created_by_name: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger)
+    # Automatic notices (an island down) set this so several processes send one copy
+    dedupe_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+
+    __table_args__ = (
+        Index("ix_broadcast_notifications_aud_id", "audience", "id"),
+    )
+
+
+class NotificationCursor(Base):
+    """utils/notifications.py: per account, the last broadcast notice read and the last cleared."""
+    __tablename__ = "notification_cursors"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    read_through: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cleared_through: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+
 class UserSettings(Base):
     """One row of settings per user id (utils/user_settings.py). Replaces user_sub_rules_accepted,
     user_order_rules_accepted, user_privacy_settings and user_catalog_prefs."""

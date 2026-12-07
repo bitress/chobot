@@ -39,6 +39,11 @@ _PREV_ISLAND_VISITORS: Dict[str, list[str]] = {}
 _NOTIFIED_ARRIVALS: Dict[tuple[str, str], float] = {}  # (island_lower, player_lower) -> timestamp
 _NOTIFIED_ARRIVALS_WINDOW = 90  # seconds an arrival suppresses a repeat notification
 
+# Island-down notices to admins' bells (utils/notifications.py)
+ISLAND_DOWN_ALERT_AFTER = 300   # seconds offline before admins are told
+_LAST_ONLINE: Dict[str, float] = {}      # island_lower -> last time this process saw it online
+_DOWN_ALERTED: Dict[str, float] = {}     # island_lower -> when its current outage was reported
+
 
 def _prune_notified_arrivals(now: float) -> None:
     """Forget arrivals past the dedupe window; caller holds _CACHE_LOCK. Otherwise every
@@ -267,6 +272,62 @@ def parse_sysbot_visitors(status_data: Dict[str, Any]) -> tuple[int, list[str]]:
     return count, actual_names
 
 
+def _island_has_notice(island_name: str) -> bool:
+    """A member-facing maintenance notice is set: the island is offline on purpose."""
+    try:
+        from utils.helpers import clean_text
+        from utils.ops_status import get_maintenance_settings, island_notice
+
+        return bool(island_notice((get_maintenance_settings().get("islands") or {}).get(clean_text(island_name))))
+    except Exception:
+        return False
+
+
+def _track_island_outage(island_name: str, is_online: bool, now_ts: float) -> None:
+    """Tell admins when an island this process has seen online stays offline, and when it is back.
+
+    Islands never seen online since start-up (unused ports) are never reported. Several processes
+    poll the same islands; notify_audience's dedupe keeps one notice per outage.
+    """
+    key = island_name.lower()
+    with _CACHE_LOCK:
+        if is_online:
+            _LAST_ONLINE[key] = now_ts
+            alerted_at = _DOWN_ALERTED.pop(key, None)
+            report = None
+            if alerted_at:   # 0: an outage under a maintenance notice, never reported
+                report = ("up", int(now_ts - alerted_at) + ISLAND_DOWN_ALERT_AFTER)
+        else:
+            last = _LAST_ONLINE.get(key)
+            report = None
+            if last is not None and key not in _DOWN_ALERTED and now_ts - last >= ISLAND_DOWN_ALERT_AFTER:
+                _DOWN_ALERTED[key] = now_ts
+                report = ("down", int(now_ts - last))
+    if not report:
+        return
+    try:
+        from utils.notifications import ADMINS, notify_audience
+
+        state, seconds = report
+        minutes = max(1, seconds // 60)
+        if state == "down":
+            if _island_has_notice(island_name):
+                with _CACHE_LOCK:
+                    _DOWN_ALERTED[key] = 0
+                return
+            notify_audience(ADMINS, f"{island_name} is offline",
+                            f"Its SysBot hasn't answered for {minutes} minute{'s' if minutes != 1 else ''}.",
+                            kind="alert", href="/dashboard/islands",
+                            dedupe=(f"island_down:{key}", 1800))
+        else:
+            notify_audience(ADMINS, f"{island_name} is back online",
+                            f"It was offline for about {minutes} minute{'s' if minutes != 1 else ''}.",
+                            kind="system", href="/dashboard/islands",
+                            dedupe=(f"island_up:{key}", 1800))
+    except Exception as exc:
+        logger.debug("Island outage notice failed for %s: %s", island_name, exc)
+
+
 def poll_single_island(island_name: str) -> Dict[str, Any]:
     """Poll a single island's SysBot HTTP port for status and new events, tracking load and health."""
     clean_name = island_name.strip().title()
@@ -296,6 +357,8 @@ def poll_single_island(island_name: str) -> Dict[str, Any]:
         else:
             _CONSECUTIVE_ERRORS[clean_lower] = _CONSECUTIVE_ERRORS.get(clean_lower, 0) + 1
         consecutive_errors = _CONSECUTIVE_ERRORS[clean_lower]
+
+    _track_island_outage(clean_name, is_online, now_ts)
 
     # Load balancing metrics
     headroom = max(0, 7 - visitors_count)

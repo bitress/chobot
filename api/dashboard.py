@@ -2207,6 +2207,10 @@ def api_database_maintenance():
         cur = db.run(delete(AE).where(AE.c.created_at < now - audit_days * 86400))
         deleted["old_audit_events"] = max(cur.rowcount, 0)
 
+        from utils.db_models import BroadcastNotification as BN
+        cur = db.run(delete(BN).where(BN.created_at < now - audit_days * 86400))
+        deleted["old_audience_notices"] = max(cur.rowcount, 0)
+
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -2227,6 +2231,116 @@ def api_database_maintenance():
         },
     )
     return jsonify({"ok": True, "deleted": deleted, "backup_file": backup_file})
+
+
+# ------------------------------------------------------------------ notifications
+
+def _notice_viewer_is_owner() -> bool:
+    """The dashboard secret, or the console owner's login: may send to and see "owners"."""
+    if _check_bearer():
+        return True
+    user = _dashboard_bearer_user()
+    return bool(user) and can_manage_settings(user)
+
+
+@dashboard.route("/api/notifications", methods=["GET", "POST"])
+@api_auth_required
+def api_notifications():
+    """Notices for the website bell (utils/notifications.py). Full console access only.
+
+    GET ?audience=&before=: notices sent, newest first. "owners" ones only for the owner.
+    POST {audience, title, body?, kind?, href?, expires_hours?}: send to everyone in members,
+    staff, admins or owners (owners: the owner only); or {audience: "member", member, ...}
+    to one member by website account or Discord ID.
+    """
+    from utils import notifications as N
+
+    is_owner = _notice_viewer_is_owner()
+    if request.method == "GET":
+        audience = (request.args.get("audience") or "").strip()
+        if audience == N.OWNERS and not is_owner:
+            return jsonify({"ok": True, "items": [], "next_before": None})
+        try:
+            data = N.list_sent(limit=request.args.get("limit", 50, type=int),
+                               before=request.args.get("before", type=int), audience=audience or None)
+        except Exception as exc:
+            logger.warning("Could not list notices: %s", exc)
+            return jsonify({"ok": False, "error": "Couldn't read notices"}), 500
+        if not is_owner:
+            data["items"] = [i for i in data["items"] if i["audience"] != N.OWNERS]
+        return jsonify({"ok": True, **data})
+
+    data = request.get_json(silent=True) or {}
+    audience = str(data.get("audience") or "").strip().lower()
+    title = " ".join(str(data.get("title") or "").split())
+    body = str(data.get("body") or "").strip()
+    kind = str(data.get("kind") or "info").strip().lower()
+    href_raw = str(data.get("href") or "").strip()
+    href = N.clean_href(href_raw)
+
+    if not title:
+        return jsonify({"ok": False, "error": "Write a title", "field": "title"}), 400
+    if len(title) > N.TITLE_MAX:
+        return jsonify({"ok": False, "error": f"Keep the title under {N.TITLE_MAX} characters", "field": "title"}), 400
+    if len(body) > N.BODY_MAX:
+        return jsonify({"ok": False, "error": f"Keep the message under {N.BODY_MAX} characters", "field": "body"}), 400
+    if kind not in N.KINDS:
+        return jsonify({"ok": False, "error": f"kind must be one of {list(N.KINDS)}", "field": "kind"}), 400
+    if href_raw and not href:
+        return jsonify({"ok": False, "error": "The link must be a page on this site, starting with /", "field": "href"}), 400
+
+    actor = _dashboard_actor()
+    if audience == "member":
+        member = str(data.get("member") or "").strip()
+        if not member or len(member) > 64:
+            return jsonify({"ok": False, "error": "Give the member's website account or Discord ID", "field": "member"}), 400
+        from utils.member_notices import notify_member
+        if not notify_member(member, title=title, body=body, ntype=kind):
+            return jsonify({"ok": False, "error": "Couldn't send the notice"}), 500
+        _record_audit_event("notification_send", f"user:{member}", {"audience": "member", "title": title[:80], "kind": kind})
+        return jsonify({"ok": True, "audience": "member", "member": member})
+
+    if audience not in N.AUDIENCES:
+        return jsonify({"ok": False, "error": f"audience must be one of {list(N.AUDIENCES) + ['member']}", "field": "audience"}), 400
+    if audience == N.OWNERS and not is_owner:
+        return jsonify({"ok": False, "error": "Only the console owner can send to owners", "code": "forbidden"}), 403
+
+    expires_at = None
+    if data.get("expires_hours") not in (None, ""):
+        try:
+            hours = float(data.get("expires_hours"))
+        except (TypeError, ValueError):
+            hours = -1
+        if not 0 < hours <= 24 * 60:
+            return jsonify({"ok": False, "error": "Expiry must be between 1 hour and 60 days", "field": "expires_hours"}), 400
+        expires_at = int(time.time() + hours * 3600)
+
+    notice_id = N.notify_audience(audience, title, body, kind=kind, href=href, actor=actor, expires_at=expires_at)
+    if not notice_id:
+        return jsonify({"ok": False, "error": "Couldn't send the notice"}), 500
+    _record_audit_event("notification_send", f"notice:{notice_id}", {"audience": audience, "title": title[:80], "kind": kind})
+    return jsonify({"ok": True, "id": notice_id, "audience": audience}), 201
+
+
+@dashboard.route("/api/notifications/<int:notice_id>", methods=["DELETE"])
+@api_auth_required
+def api_notification_retract(notice_id: int):
+    """Take an audience notice out of everyone's bell."""
+    from utils import notifications as N
+    from utils.db_models import BroadcastNotification as BN
+
+    db = get_db()
+    try:
+        row = db.run(select(BN.audience, BN.title).where(BN.id == notice_id)).fetchone()
+    finally:
+        db.close()
+    if not row:
+        return jsonify({"ok": False, "error": "No such notice"}), 404
+    if row["audience"] == N.OWNERS and not _notice_viewer_is_owner():
+        return jsonify({"ok": False, "error": "Forbidden", "code": "forbidden"}), 403
+    N.retract(notice_id)
+    _record_audit_event("notification_retract", f"notice:{notice_id}", {"audience": row["audience"], "title": row["title"][:80]})
+    return jsonify({"ok": True})
 
 
 @dashboard.route("/api/runtime-status", methods=["GET"])
@@ -2313,6 +2427,14 @@ def api_backup_restore(filename):
         # Written after the restore, into the restored database, so the log keeps a record of it
         details = job.get("result") if job["state"] == "done" else {"ok": False, "error": job.get("error")}
         _record_audit_event("backup_restore", filename, details, actor=actor, ip=ip)
+        # Minutes long: whoever started it has probably left the Ops page
+        from utils.notifications import OWNERS, notify_audience
+        if job["state"] == "done":
+            notify_audience(OWNERS, "Database restore finished", f"Every table now holds the rows from {filename}.",
+                            kind="system", href="/dashboard/ops")
+        else:
+            notify_audience(OWNERS, "Database restore failed",
+                            f"{filename}: {str(job.get('error') or 'unknown error')[:300]}", kind="alert", href="/dashboard/ops")
 
     try:
         job = db_backup.start_restore(filename, on_done=record)

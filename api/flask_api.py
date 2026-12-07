@@ -9393,6 +9393,14 @@ def api_user_notifications():
                     "read": bool(r["is_read"]),
                     "timestamp": r["timestamp"]
                 })
+            # Notices for an audience (all members, staff, admins, owners): utils/notifications.py
+            try:
+                from utils import notifications as audience_notices
+                notifs += audience_notices.bell_items(auth_user, user_id)
+                notifs.sort(key=lambda n: n["timestamp"] or 0, reverse=True)
+                notifs = notifs[:50]
+            except Exception as exc:
+                logger.warning("Could not read audience notices: %s", exc)
             return jsonify({
                 "ok": True,
                 "success": True,
@@ -9403,6 +9411,8 @@ def api_user_notifications():
         if request.method == "DELETE":
             conn.run(delete(N).where(mine))
             conn.commit()
+            from utils import notifications as audience_notices
+            audience_notices.clear(auth_user, user_id)
             return jsonify({"ok": True, "success": True, "notifications": []})
 
         # POST: Push notification
@@ -9458,6 +9468,8 @@ def api_user_notifications_read():
         conn.run(update(UserInAppNotification).where(UserInAppNotification.user_id.in_(list(owner_ids)))
                  .values(is_read=1))
         conn.commit()
+        from utils import notifications as audience_notices
+        audience_notices.mark_read(auth_user, user_id)
         return jsonify({"ok": True, "success": True})
     except Exception as exc:
         logger.warning("Error marking notifications read: %s", exc)
