@@ -1837,14 +1837,10 @@ def robots_txt():
 @app.route("/api/auth/discord")
 def auth_discord():
     """Initiate Discord OAuth flow for public website users & subscribers."""
-    return_to = request.args.get("return_to", "")
-    allowed_hosts = {"www.chopaeng.com", "chopaeng.com", "localhost"}
-    try:
-        parsed = urllib.parse.urlparse(return_to)
-        if parsed.hostname not in allowed_hosts:
-            return_to = "https://www.chopaeng.com/auth/callback"
-    except Exception:
-        return_to = "https://www.chopaeng.com/auth/callback"
+    # Same check as Patreon/Twitch sign-in: http(s) only, so the one-time login code can't be
+    # sent to another scheme that merely names an allowed host (e.g. someapp://chopaeng.com/)
+    from api.provider_login import _safe_return_to
+    return_to = _safe_return_to(request.args.get("return_to", ""))
 
     if not getattr(Config, "DISCORD_LOGIN_ENABLED", True):
         return redirect(f"{return_to}?error=discord_login_disabled")
@@ -5344,8 +5340,8 @@ def submit_order_to_bot():
 
     if data.get("villager"):
         payload["villager"] = data["villager"]
-    if data.get("order_id"):
-        payload["order_id"] = data["order_id"]
+    # No caller-chosen order_id: ids are public in /api/order/queue, and the row saved under it
+    # below decides who may read that order's Dodo code or cancel it (_order_access_ok).
     if user_id:
         payload["user_id"] = user_id
 
@@ -5356,7 +5352,7 @@ def submit_order_to_bot():
 
     # Persist order to database
     if isinstance(result, dict) and (result.get("success") or code in (200, 201)):
-        order_id = str(result.get("order_id") or result.get("id") or data.get("order_id") or "")
+        order_id = str(result.get("order_id") or result.get("id") or "")
         if order_id:
             now_ts = int(time.time())
             command_str = order_text or (json.dumps(items_list) if items_list else preset)
