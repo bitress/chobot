@@ -596,6 +596,8 @@ class UserSettings(Base):
     hide_presence: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     catalog_language: Mapped[str | None] = mapped_column(String(16))
     passport_frame: Mapped[str | None] = mapped_column(String(32))  # equipped frame id (utils/passport_stamps.py)
+    # Seasonal decorations on the website: 1 on, 0 off, NULL = never chosen (the device decides)
+    festive_effects: Mapped[int | None] = mapped_column(Integer)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
 
 

@@ -9317,6 +9317,37 @@ def api_user_privacy():
         conn.close()
 
 
+@app.route("/api/user/preferences", methods=["GET", "PUT"])
+def api_user_preferences():
+    """The signed-in member's website preferences, saved to their account (user_settings).
+
+    {"festive_effects": true | false | null}: the seasonal decorations switch. null means never
+    chosen, and each device keeps its own switch. PUT changes only the keys it sends.
+    """
+    auth_user = _current_auth_user()
+    uid = _privacy_user_id(auth_user)
+    if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+
+    from utils import user_settings
+    try:
+        if request.method == "PUT":
+            if not request.is_json:
+                return jsonify({"ok": False, "error": "JSON body required"}), 415
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({"ok": False, "error": "JSON object required"}), 400
+            if "festive_effects" in data:
+                value = data["festive_effects"]
+                if value is not None and not isinstance(value, bool):
+                    return jsonify({"ok": False, "error": "festive_effects must be true, false or null"}), 400
+                user_settings.set_festive_effects(uid, value)
+        return jsonify({"ok": True, "festive_effects": user_settings.festive_effects(uid)})
+    except Exception as exc:
+        logger.warning("Error in user preferences API: %s", exc)
+        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
+
+
 def _notification_owner_ids(auth_user: dict, user_id: str) -> list[str]:
     """Every ID a member's bell notices can be stored under: the account ID plus linked logins.
 

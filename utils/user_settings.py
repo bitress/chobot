@@ -1,5 +1,5 @@
 """One row of settings per user id: rule acceptances, Who's online privacy, catalog language,
-passport frame.
+passport frame, festive effects.
 
 Replaces one-row-per-user tables, whose rows are copied in once and the old tables then
 renamed to <name>_legacy:
@@ -220,3 +220,21 @@ def set_passport_frame(conn, user_id: str, frame: Optional[str]) -> None:
     """On the caller's connection, which commits."""
     _ensure(conn)
     _set(conn, user_id, "passport_frame", frame)
+
+
+# ── Festive effects ───────────────────────────────────────────────────────────
+
+def festive_effects(user_id) -> Optional[bool]:
+    """Whether this member wants the website's seasonal decorations; None if they never chose."""
+    with connect_db() as conn:
+        _ensure(conn)
+        value = conn.run(select(S.c.festive_effects).where(S.c.user_id == str(user_id))).scalar()
+    return None if value is None else bool(int(value))
+
+
+def set_festive_effects(user_id, enabled: Optional[bool]) -> None:
+    """None clears the choice, so each device goes back to its own switch."""
+    with connect_db() as conn:
+        _ensure(conn)
+        _set(conn, user_id, "festive_effects", None if enabled is None else int(bool(enabled)))
+        conn.commit()
