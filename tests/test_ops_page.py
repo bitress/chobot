@@ -202,3 +202,90 @@ def test_cleanup_is_refused_when_its_backup_fails(client, monkeypatch):
     monkeypatch.setattr(dash, "create_backup", lambda reason: {"ok": False, "error": "R2 down"})
     r = client.post("/dashboard/api/database/maintenance", json={})
     assert r.status_code == 503 and "R2 down" in r.get_json()["error"]
+
+
+# ------------------------------------------------------------------ maintenance end time, notices, public view
+
+def _notices():
+    from utils import notifications
+    return [(n["audience"], n["title"]) for n in notifications.list_sent()["items"]]
+
+
+def test_maintenance_with_end_time_tells_members_and_ends_by_itself(client):
+    import time
+    from utils import settings_store
+    from utils.database import connect_db
+
+    ends = int(time.time()) + 3600
+    r = client.post("/dashboard/api/maintenance-mode", json={
+        "maintenance_mode": True, "disable_commands": True, "disable_ads": True,
+        "message": "Updating islands", "ends_at": ends, "auto_end": True, "notify_members": True,
+    })
+    assert r.status_code == 200, r.get_json()
+    m = r.get_json()["maintenance"]
+    assert m["ends_at"] == ends and m["auto_end"] is True and m["notice_id"]
+    assert _notices() == [("members", "ChoPaeng is under maintenance")]
+
+    # The end time passes
+    with connect_db() as conn:
+        settings_store.put(conn, "maintenance_ends_at", str(int(time.time()) - 1))
+    ops_status.clear_maintenance_cache()
+    m = ops_status.get_maintenance_settings()
+    assert not any(m[k] for k in ops_status.TIMED_SWITCHES)
+    assert m["disable_ads"] is True                      # not a timed switch
+    assert m["ends_at"] is None and m["auto_end"] is False and m["notice_id"] is None
+    assert _notices() == [("owners", "Maintenance ended on schedule")]   # members' notice taken back
+
+
+def test_switching_maintenance_off_takes_the_notice_back(client):
+    client.post("/dashboard/api/maintenance-mode", json={"maintenance_mode": True, "notify_members": True})
+    assert len(_notices()) == 1
+    m = client.post("/dashboard/api/maintenance-mode", json={"maintenance_mode": False}).get_json()["maintenance"]
+    assert _notices() == [] and m["notice_id"] is None
+
+
+def test_no_notice_unless_asked(client):
+    client.post("/dashboard/api/maintenance-mode", json={"maintenance_mode": True})
+    assert _notices() == []
+
+
+def test_end_time_is_dropped_when_nothing_is_paused(client):
+    import time
+    client.post("/dashboard/api/maintenance-mode", json={"disable_dodo_reveals": True, "ends_at": int(time.time()) + 600})
+    m = client.post("/dashboard/api/maintenance-mode", json={"disable_dodo_reveals": False}).get_json()["maintenance"]
+    assert m["ends_at"] is None
+
+
+@pytest.mark.parametrize("payload,field", [
+    ({"maintenance_mode": True, "auto_end": True}, "auto_end"),
+    ({"maintenance_mode": True, "ends_at": 1000}, "ends_at"),
+    ({"maintenance_mode": True, "ends_at": 4_000_000_000}, "ends_at"),
+    ({"maintenance_mode": True, "ends_at": "soon"}, "ends_at"),
+])
+def test_bad_end_times_are_refused(client, payload, field):
+    r = client.post("/dashboard/api/maintenance-mode", json=payload)
+    assert r.status_code == 400 and r.get_json()["field"] == field
+    assert ops_status.get_maintenance_settings()["maintenance_mode"] is False
+
+
+def test_public_views_hide_island_internals(client):
+    import time
+    from api import flask_api
+
+    ops_status.set_island_notices(["island1"], {"status": "offline", "message": "brb", "set_by": "123456789"})
+    client.post("/dashboard/api/maintenance-mode", json={"disable_dodo_reveals": True, "message": "Short break",
+                                                         "ends_at": int(time.time()) + 600})
+    site = flask_api.app.test_client()
+    pub = site.get("/api/public/maintenance").get_json()
+    assert pub["active"] is True and pub["maintenance_mode"] is False and pub["message"] == "Short break"
+    assert pub["paused"] == {"dodo_reveals": True, "queues": False, "refresh": False, "commands": False}
+    health = site.get("/api/health").get_json()["maintenance"]
+    assert health == pub and "islands" not in health and "123456789" not in str(health)
+
+
+def test_eta_text():
+    import time
+    assert ops_status.maintenance_eta_text({"ends_at": None}) == ""
+    assert ops_status.maintenance_eta_text({"ends_at": int(time.time()) - 5}) == ""
+    ts = int(time.time()) + 600
+    assert ops_status.maintenance_eta_text({"ends_at": ts}, discord=True) == f" Back around <t:{ts}:t> (<t:{ts}:R>)."

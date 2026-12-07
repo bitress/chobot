@@ -86,7 +86,10 @@ def clean_tables(mariadb_schema, tmp_path, monkeypatch):
     database._schema_ready = True
     monkeypatch.setattr(Config, "BACKUP_DIR", str(tmp_path / "backups"), raising=False)
     monkeypatch.setattr(Config, "R2_BACKUP_BUCKET", "", raising=False)
+    from utils.ops_status import clear_maintenance_cache
+    clear_maintenance_cache()   # a few seconds' cache must not carry one test's switches into the next
     yield
+    clear_maintenance_cache()
     database.get_engine().dispose()
     con = _server()
     try:

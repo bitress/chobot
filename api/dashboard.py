@@ -2523,9 +2523,13 @@ def api_ota_update():
 @ops_owner_required()
 def api_maintenance_mode():
     """Update maintenance-mode switches stored in the settings table."""
+    from utils.ops_status import MaintenanceError
+
     data = request.get_json(silent=True) or {}
     try:
-        settings = update_maintenance_settings(data)
+        settings = update_maintenance_settings(data, actor=_dashboard_actor())
+    except MaintenanceError as exc:
+        return jsonify({"ok": False, "error": str(exc), "field": exc.field}), 400
     except Exception as exc:
         logger.exception("Maintenance mode update failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -2540,6 +2544,9 @@ def api_maintenance_mode():
             "disable_commands": settings.get("disable_commands", False),
             "island_count": len(settings.get("islands") or {}),
             "has_message": bool(settings["message"]),
+            "ends_at": settings.get("ends_at"),
+            "auto_end": settings.get("auto_end", False),
+            "notified_members": bool(data.get("notify_members") and settings.get("notice_id")),
         },
     )
     return jsonify({"ok": True, "maintenance": settings})

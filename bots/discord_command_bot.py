@@ -40,7 +40,7 @@ from utils.nookipedia import NookipediaClient
 from utils.acnh_catalog import ACNHCatalog
 from utils.nickname_format import is_valid_acnh_nickname, nickname_warning_for, NICKNAME_FORMAT_EXAMPLE
 from utils.chopaeng_ai import get_ai_answer, conversation_store, add_chat_message
-from utils.ops_status import create_backup, get_maintenance_settings
+from utils.ops_status import create_backup, get_maintenance_settings, maintenance_eta_text
 from utils.ota_update import UPDATE_ALLOWED_USER_IDS, find_git_executable
 from utils.ota_update import run_update as run_ota_update, venv_python as ota_venv_python, announce_restart
 from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
@@ -6516,7 +6516,8 @@ class DiscordCommandBot(commands.Bot):
         maintenance = get_maintenance_settings()
         if maintenance.get("disable_commands") and message.content.startswith(self.command_prefix):
             with contextlib.suppress(discord.HTTPException):
-                await message.reply(maintenance.get("message") or "ChoBot commands are temporarily paused for maintenance.")
+                await message.reply((maintenance.get("message") or "ChoBot commands are temporarily paused for maintenance.")
+                                    + maintenance_eta_text(maintenance, discord=True))
             return
 
         # Auto-delete Dodo code update notification messages (only in SUB_CATEGORY channels)

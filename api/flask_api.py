@@ -96,7 +96,7 @@ from utils.discord_membership import (
     should_refresh,
 )
 from utils.nookipedia import NookipediaClient
-from utils.ops_status import build_health_payload, get_ad_config, get_maintenance_settings, island_notice, record_service_status, set_active_data_manager
+from utils.ops_status import build_health_payload, get_ad_config, get_maintenance_settings, island_notice, maintenance_eta_text, maintenance_public, record_service_status, set_active_data_manager
 from api.dashboard import (
     dashboard,
     get_db,
@@ -2503,7 +2503,8 @@ def reveal_dodo(name):
         _log_dodo_reveal_attempt(user, name.upper(), "denied", "maintenance_mode")
         _record_api_audit_event("dodo_reveal_denied", name.upper(), {"reason": "maintenance_mode"})
         return jsonify({
-            "error": island_maintenance.get("message") or maintenance["message"] or "Dodo reveals are temporarily unavailable.",
+            "error": island_maintenance.get("message")
+            or (maintenance["message"] or "Dodo reveals are temporarily unavailable.") + maintenance_eta_text(maintenance),
             "code": "maintenance_mode",
         }), 503
 
@@ -2770,7 +2771,8 @@ def join_dodo_queue(name):
     if maintenance["maintenance_mode"] or island_maintenance.get("queue_paused"):
         return jsonify({
             "ok": False,
-            "error": island_maintenance.get("message") or maintenance["message"] or "This island queue is temporarily paused.",
+            "error": island_maintenance.get("message")
+            or (maintenance["message"] or "This island queue is temporarily paused.") + maintenance_eta_text(maintenance),
             "code": "maintenance_mode",
         }), 503
     note = (request.get_json(silent=True) or {}).get("note", "")
@@ -2844,6 +2846,17 @@ def health():
     }
     status_code = 200 if payload["status"] in {"ok", "degraded"} else 503
     return jsonify(payload), status_code
+
+
+@app.route('/api/public/maintenance', methods=['GET'])
+def public_maintenance():
+    """Site-wide maintenance as members see it: what is paused, the message, and when it's back.
+
+    The website shows a banner from this. Island notices come with each island instead.
+    """
+    resp = jsonify(maintenance_public())
+    resp.headers["Cache-Control"] = "public, max-age=30"
+    return resp
 
 
 @app.route('/api/public/ad-config', methods=['GET'])
@@ -4103,7 +4116,7 @@ def api_refresh():
     maintenance = get_maintenance_settings()
     if maintenance["maintenance_mode"] or maintenance["disable_refresh"]:
         return jsonify({
-            "error": maintenance["message"] or "Manual refresh is temporarily disabled.",
+            "error": (maintenance["message"] or "Manual refresh is temporarily disabled.") + maintenance_eta_text(maintenance),
             "code": "maintenance_mode",
         }), 503
 

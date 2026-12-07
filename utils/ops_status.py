@@ -28,7 +28,18 @@ MAINTENANCE_KEYS = {
     "maintenance_disable_ads": "false",
     "maintenance_islands": "{}",
     "maintenance_message": "",
+    "maintenance_ends_at": "",       # epoch seconds members are told to expect it back; "" = not said
+    "maintenance_auto_end": "false",  # switch the pauses off by themselves at maintenance_ends_at
+    "maintenance_notice_id": "",     # the bell notice sent when it began (utils/notifications.py)
 }
+# The switches an end time applies to. Hide ads is a preference, not an outage: it stays as set.
+TIMED_SWITCHES = ("maintenance_mode", "disable_dodo_reveals", "disable_refresh", "disable_commands")
+MAINTENANCE_MAX_DAYS_AHEAD = 30
+# Every Dodo reveal, queue join and Discord message reads these: keep them a few seconds
+# instead of a query each time. Other processes see a change within this long.
+MAINTENANCE_CACHE_SECONDS = 5
+_maintenance_cache: tuple[float, dict[str, Any]] | None = None
+_maintenance_cache_lock = threading.Lock()
 _runtime_lock = threading.Lock()
 _runtime_services: dict[str, dict[str, Any]] = {}
 _data_manager = None
@@ -109,7 +120,15 @@ def _bool_from_setting(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def get_maintenance_settings() -> dict[str, Any]:
+def _int_or_none(value: Any) -> int | None:
+    try:
+        n = int(str(value or "").strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _read_maintenance() -> dict[str, Any]:
     values = dict(MAINTENANCE_KEYS)
     try:
         db = connect_db()
@@ -132,7 +151,72 @@ def get_maintenance_settings() -> dict[str, Any]:
         "disable_ads": _bool_from_setting(values["maintenance_disable_ads"]),
         "islands": islands if isinstance(islands, dict) else {},
         "message": str(values["maintenance_message"] or ""),
+        "ends_at": _int_or_none(values["maintenance_ends_at"]),
+        "auto_end": _bool_from_setting(values["maintenance_auto_end"]),
+        "notice_id": _int_or_none(values["maintenance_notice_id"]),
     }
+
+
+def clear_maintenance_cache() -> None:
+    global _maintenance_cache
+    with _maintenance_cache_lock:
+        _maintenance_cache = None
+
+
+def get_maintenance_settings() -> dict[str, Any]:
+    """The maintenance switches, at most MAINTENANCE_CACHE_SECONDS old.
+
+    With auto_end set, the timed switches go off by themselves once ends_at has passed (the first
+    process to notice saves that and takes the bell notice back).
+    """
+    global _maintenance_cache
+    now = time.time()
+    with _maintenance_cache_lock:
+        cached = _maintenance_cache
+    if cached and now - cached[0] < MAINTENANCE_CACHE_SECONDS:
+        settings = cached[1]
+    else:
+        settings = _read_maintenance()
+        with _maintenance_cache_lock:
+            _maintenance_cache = (now, settings)
+    if settings["auto_end"] and settings["ends_at"] and now >= settings["ends_at"] \
+            and any(settings[k] for k in TIMED_SWITCHES):
+        try:
+            settings = _end_maintenance(reason="auto")
+        except Exception as exc:
+            logger.warning("Could not end maintenance automatically: %s", exc)
+            settings = {**settings, **{k: False for k in TIMED_SWITCHES}}
+    return {**settings, "islands": dict(settings["islands"])}
+
+
+def maintenance_public(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What members may see: no per-island internals (who set a notice, saved switch states)."""
+    m = settings or get_maintenance_settings()
+    paused = {
+        "dodo_reveals": bool(m["maintenance_mode"] or m["disable_dodo_reveals"]),
+        "queues": bool(m["maintenance_mode"]),
+        "refresh": bool(m["maintenance_mode"] or m["disable_refresh"]),
+        "commands": bool(m["disable_commands"]),
+    }
+    active = bool(m["maintenance_mode"] or any(paused.values()))
+    return {
+        "active": active,
+        "maintenance_mode": bool(m["maintenance_mode"]),
+        "paused": paused,
+        "message": m["message"] if active else "",
+        "ends_at": m["ends_at"] if active else None,
+        "auto_end": bool(m["auto_end"]) if active else False,
+    }
+
+
+def maintenance_eta_text(settings: dict[str, Any], *, discord: bool = False) -> str:
+    """ " Back around <time>." for a reply, or "" with no end time (or one already passed)."""
+    ends_at = settings.get("ends_at")
+    if not ends_at or ends_at <= time.time():
+        return ""
+    if discord:
+        return f" Back around <t:{int(ends_at)}:t> (<t:{int(ends_at)}:R>)."
+    return f" Back around {datetime.fromtimestamp(ends_at, timezone.utc).strftime('%H:%M')} UTC."
 
 
 AD_PROVIDERS = ("adsense", "nitropay", "none")
@@ -161,10 +245,54 @@ def get_ad_config() -> dict[str, str]:
     return {"provider": provider}
 
 
-def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
+class MaintenanceError(ValueError):
+    def __init__(self, field: str, message: str):
+        super().__init__(message)
+        self.field = field
+
+
+def _clean_ends_at(value: Any) -> int | None:
+    """An end time in the next MAINTENANCE_MAX_DAYS_AHEAD days, None to clear it, or MaintenanceError."""
+    if value in (None, "", 0, "0", False):
+        return None
+    ends_at = _int_or_none(value)
+    now = time.time()
+    if ends_at is None or ends_at <= now or ends_at > now + MAINTENANCE_MAX_DAYS_AHEAD * 86400:
+        raise MaintenanceError("ends_at", f"The end time must be in the next {MAINTENANCE_MAX_DAYS_AHEAD} days")
+    return ends_at
+
+
+def update_maintenance_settings(payload: dict[str, Any], *, actor: tuple[str | None, str | None] | None = None) -> dict[str, Any]:
     """Save the maintenance switches. Fields missing from `payload` keep their current value,
-    so flipping one switch can't wipe island notices set in the meantime."""
-    payload = {**get_maintenance_settings(), **{k: v for k, v in (payload or {}).items() if v is not None}}
+    so flipping one switch can't wipe island notices set in the meantime.
+
+    ends_at: epoch seconds, or null/"" to clear. auto_end: switch the timed pauses off then.
+    notify_members: with maintenance_mode turning on, put a notice in every member's bell; it is
+    taken back when maintenance mode goes off. Raises MaintenanceError for a bad field.
+    """
+    payload = dict(payload or {})
+    before = _read_maintenance()
+    if "ends_at" in payload:
+        payload["ends_at"] = _clean_ends_at(payload["ends_at"])
+    notify_members = bool(payload.pop("notify_members", False))
+    merged = {**before, **{k: v for k, v in payload.items() if v is not None or k == "ends_at"}}
+    if merged.get("auto_end") and not merged.get("ends_at"):
+        raise MaintenanceError("auto_end", "Set an end time to end it automatically")
+    turning_on = not before["maintenance_mode"] and _bool_from_setting(merged.get("maintenance_mode"))
+    paused_after = any(_bool_from_setting(merged.get(k)) for k in TIMED_SWITCHES)
+    if not paused_after:
+        # Nothing paused: an end time or auto-end left over would only surprise the next person
+        merged.update(ends_at=None, auto_end=False)
+    _save_maintenance(merged)
+
+    if turning_on and notify_members:
+        _send_maintenance_notice(merged, actor)
+    elif before["notice_id"] and not _bool_from_setting(merged.get("maintenance_mode")):
+        _retract_maintenance_notice(before["notice_id"])
+    return get_maintenance_settings()
+
+
+def _save_maintenance(payload: dict[str, Any], *, notice_id: Any = "keep") -> None:
     updates = {
         "maintenance_mode": "true" if _bool_from_setting(payload.get("maintenance_mode")) else "false",
         "maintenance_disable_dodo_reveals": "true"
@@ -175,7 +303,11 @@ def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
         "maintenance_disable_ads": "true" if _bool_from_setting(payload.get("disable_ads")) else "false",
         "maintenance_islands": json.dumps(payload.get("islands") if isinstance(payload.get("islands"), dict) else {}),
         "maintenance_message": str(payload.get("message") or "").strip()[:500],
+        "maintenance_ends_at": str(int(payload["ends_at"])) if payload.get("ends_at") else "",
+        "maintenance_auto_end": "true" if _bool_from_setting(payload.get("auto_end")) and payload.get("ends_at") else "false",
     }
+    if notice_id != "keep":
+        updates["maintenance_notice_id"] = str(notice_id or "")
     db = connect_db()
     try:
         for key, value in updates.items():
@@ -186,7 +318,66 @@ def update_maintenance_settings(payload: dict[str, Any]) -> dict[str, Any]:
         raise
     finally:
         db.close()
-    return get_maintenance_settings()
+        clear_maintenance_cache()
+
+
+def _send_maintenance_notice(settings: dict[str, Any], actor) -> None:
+    try:
+        from utils.notifications import MEMBERS, notify_audience
+
+        body = settings.get("message") or "Dodo codes, island queues and refreshes are paused for a little while."
+        ends_at = settings.get("ends_at")
+        if ends_at:
+            body += " We'll be back as soon as we can."
+        notice_id = notify_audience(
+            MEMBERS, "ChoPaeng is under maintenance", body, kind="maintenance", actor=actor,
+            # Gone by itself a little after the planned end, in case nobody switches it off
+            expires_at=int(ends_at + 3600) if ends_at else int(time.time() + 24 * 3600),
+        )
+        if notice_id:
+            db = connect_db()
+            try:
+                settings_store.put(db, "maintenance_notice_id", str(notice_id))
+                db.commit()
+            finally:
+                db.close()
+                clear_maintenance_cache()
+    except Exception as exc:
+        logger.warning("Could not send the maintenance notice: %s", exc)
+
+
+def _retract_maintenance_notice(notice_id: int | None) -> None:
+    try:
+        if notice_id:
+            from utils.notifications import retract
+            retract(notice_id)
+        db = connect_db()
+        try:
+            settings_store.put(db, "maintenance_notice_id", "")
+            db.commit()
+        finally:
+            db.close()
+            clear_maintenance_cache()
+    except Exception as exc:
+        logger.warning("Could not take back the maintenance notice: %s", exc)
+
+
+def _end_maintenance(reason: str = "auto") -> dict[str, Any]:
+    """Switch every timed pause off, clear the end time and take the bell notice back."""
+    current = _read_maintenance()
+    if not any(current[k] for k in TIMED_SWITCHES):
+        return current   # another process got there first
+    _save_maintenance({**current, **{k: False for k in TIMED_SWITCHES}, "ends_at": None, "auto_end": False})
+    _retract_maintenance_notice(current["notice_id"])
+    logger.info("Maintenance ended (%s)", reason)
+    try:
+        from utils.notifications import OWNERS, notify_audience
+        notify_audience(OWNERS, "Maintenance ended on schedule",
+                        "The end time you set passed, so reveals, queues, refreshes and bot commands are back on.",
+                        kind="system", href="/dashboard/ops", dedupe=(f"maintenance_auto_end:{current['ends_at']}", 3600))
+    except Exception:
+        pass
+    return _read_maintenance()
 
 
 ISLAND_NOTICE_STATUSES = {
@@ -251,6 +442,7 @@ def set_island_notices(keys: list[str], notice: dict[str, Any] | None) -> dict[s
         raise
     finally:
         db.close()
+        clear_maintenance_cache()
     return islands
 
 
@@ -369,7 +561,8 @@ def build_health_payload(
         "reasons": reasons,
         "database": db,
         "cache": cache,
-        "maintenance": maintenance,
+        # The public health check gets the member-facing summary only
+        "maintenance": maintenance if include_private else maintenance_public(maintenance),
     }
     if include_private:
         payload["services"] = service_statuses()

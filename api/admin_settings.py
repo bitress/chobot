@@ -55,6 +55,9 @@ KNOWN_SETTINGS: dict[str, dict[str, Any]] = {
     "maintenance_islands": {"kind": "json_object",
                             "description": "Per-island switches and notices, keyed by island name. Islands page edits this too."},
     "maintenance_message": {"kind": "text", "description": "Banner text shown during maintenance (max 500 characters)."},
+    "maintenance_ends_at": {"kind": "text", "description": "When maintenance should be over (epoch seconds, empty if not said). Set it on Ops."},
+    "maintenance_auto_end": {"kind": "bool", "description": "Switch the maintenance pauses off by themselves at maintenance_ends_at."},
+    "maintenance_notice_id": {"kind": "text", "description": "The members' bell notice sent when maintenance mode began; taken back when it ends."},
 }
 
 
@@ -214,6 +217,9 @@ def save_setting(key: str):
         raise
     finally:
         conn.close()
+    if key.startswith("maintenance_"):
+        from utils.ops_status import clear_maintenance_cache
+        clear_maintenance_cache()
     logger.info("[Settings] %s set (was %s)", key, "unset" if old is None else "set")
     return jsonify({"success": True, "setting": _row_out(key, value), "changed": True}), 201 if old is None else 200
 
@@ -240,5 +246,8 @@ def delete_setting(key: str):
         raise
     finally:
         conn.close()
+    if key.startswith("maintenance_"):
+        from utils.ops_status import clear_maintenance_cache
+        clear_maintenance_cache()
     logger.info("[Settings] %s deleted", key)
     return jsonify({"success": True})
