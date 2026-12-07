@@ -30,6 +30,7 @@ PAGE_SIZE = 10
 MAX_PAGE_SIZE = 50
 TOP_ISLANDS = 5
 RECENT_WINDOW_DAYS = 30
+MAX_PAGE = 500  # ?page= reads offset + limit rows per match; past this, page back with before
 
 
 def _ids_for(user: dict) -> tuple[list[int], list[str]]:
@@ -94,14 +95,21 @@ def _summary(conn, parts: list, now: int) -> dict:
     }
 
 
-def _page(conn, parts: list, before: int | None, limit: int) -> tuple[list[dict], int | None]:
+def _count(conn, parts: list) -> int:
+    """Every flight the log list can show (the summary's total skips flights with no destination)."""
+    return sum(int(conn.run(select(func.count()).select_from(V).where(where)).scalar() or 0) for where in parts)
+
+
+def _page(conn, parts: list, before: int | None, limit: int, offset: int = 0) -> tuple[list[dict], int | None]:
     rows: list[tuple] = []
     for where in parts:
         stmt = select(V.id, V.destination, V.island_type, V.ign, V.origin_island, V.timestamp).where(where)
         if before:
             stmt = stmt.where(V.id < before)
-        rows += conn.run(stmt.order_by(V.id.desc()).limit(limit + 1)).fetchall()
+        # The matches never overlap, so the page's rows are within each one's first offset + limit + 1
+        rows += conn.run(stmt.order_by(V.id.desc()).limit(offset + limit + 1)).fetchall()
     rows.sort(key=lambda r: int(r[0]), reverse=True)
+    rows = rows[offset:]
     visits = [{
         "id": int(r[0]),
         "island": r[1] or "",
@@ -116,7 +124,8 @@ def _page(conn, parts: list, before: int | None, limit: int) -> tuple[list[dict]
 
 @island_visits_bp.route("", methods=["GET"])
 def my_island_visits():
-    """This member's flights, newest first. `before` (a visit id) pages back; the first page
+    """This member's flights, newest first. `page` (from 1) picks a numbered page and adds
+    `total` / `pages`; `before` (a visit id) pages back from a visit instead. The first page
     also carries an all-time summary."""
     from api import flask_api  # lazy: flask_api imports this module, and tests patch the auth helper
 
@@ -126,22 +135,34 @@ def my_island_visits():
 
     limit = min(max(request.args.get("limit", PAGE_SIZE, type=int), 1), MAX_PAGE_SIZE)
     before = request.args.get("before", type=int)
+    page = request.args.get("page", type=int)
+    if page is not None:
+        page = min(max(page, 1), MAX_PAGE)
+        before = None
+    first = not before and (page or 1) == 1
 
     discord, website = _ids_for(user)
     parts = _matches(discord, website)
     if not parts:
-        return jsonify({"visits": [], "nextBefore": None, "summary": None if before else _summary(None, [], int(time.time()))})
+        empty = {"visits": [], "nextBefore": None, "summary": _summary(None, [], int(time.time())) if first else None}
+        if page is not None:
+            empty.update(page=page, total=0, pages=0)
+        return jsonify(empty)
 
     conn = connect_db()
     try:
-        visits, next_before = _page(conn, parts, before, limit)
-        summary = None if before else _summary(conn, parts, int(time.time()))
+        visits, next_before = _page(conn, parts, before, limit, ((page or 1) - 1) * limit)
+        summary = _summary(conn, parts, int(time.time())) if first else None
+        total = _count(conn, parts) if page is not None else None
     except Exception as exc:
         logger.warning("[IslandVisits] Visit log for %s failed: %s", user.get("user_id"), exc)
         return jsonify({"error": "Couldn't load your island visits"}), 500
     finally:
         conn.close()
 
-    resp = jsonify({"visits": visits, "nextBefore": next_before, "summary": summary})
+    body = {"visits": visits, "nextBefore": next_before, "summary": summary}
+    if page is not None:
+        body.update(page=page, total=total, pages=-(-total // limit))
+    resp = jsonify(body)
     resp.headers["Cache-Control"] = "private, no-store"
     return resp

@@ -84,6 +84,23 @@ def test_paging(env):
     assert len(p2["visits"]) == 2 and p2["nextBefore"] is None and p2["summary"] is None
 
 
+def test_numbered_pages(env):
+    c, state, _ = env
+    state["user"] = {"user_id": WEB}
+    state["links"][WEB] = [WEB, DISCORD, f"discord_{DISCORD}"]  # both matches: PEACH (website) + 5 Discord flights
+    p1 = c.get("/api/user/island-visits?limit=4&page=1").get_json()
+    assert (p1["page"], p1["total"], p1["pages"]) == (1, 6, 2) and p1["summary"]
+    assert [v["island"] for v in p1["visits"]] == ["PEACH", "MANGO", "KIWI", "KIWI"]
+    p2 = c.get("/api/user/island-visits?limit=4&page=2").get_json()
+    assert (p2["page"], p2["total"], p2["pages"]) == (2, 6, 2) and p2["summary"] is None
+    assert [v["island"] for v in p2["visits"]] == ["KIWI", "KIWI"] and p2["nextBefore"] is None
+    # Past the end: an empty page, not an error
+    assert c.get("/api/user/island-visits?limit=4&page=9").get_json()["visits"] == []
+    state["user"] = {"user_id": "cp_usr_nobody"}
+    assert c.get("/api/user/island-visits?page=1").get_json() | {"summary": None} == {
+        "visits": [], "nextBefore": None, "summary": None, "page": 1, "total": 0, "pages": 0}
+
+
 def test_website_account_with_linked_discord(env):
     c, state, _ = env
     state["user"] = {"user_id": WEB}
