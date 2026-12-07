@@ -41,23 +41,39 @@ _BOOL_TRUE = {"1", "true", "yes", "on"}
 _BOOL_FALSE = {"0", "false", "no", "off", ""}
 
 # kind: bool (stored "true"/"false"), flag (stored "1"/"0"), enum, json_object, int, text
+_OPS = "/dashboard/ops"
 KNOWN_SETTINGS: dict[str, dict[str, Any]] = {
-    "ad_provider": {"kind": "enum", "choices": list(AD_PROVIDERS),
+    "ad_provider": {"kind": "enum", "choices": list(AD_PROVIDERS), "group": "Ads", "default": "adsense",
                     "description": "Ad network the website loads. maintenance_disable_ads overrides it."},
-    "autoreply_enabled": {"kind": "flag", "description": "Discord bot auto-replies on (1) or off (0)."},
-    "feature_announcements_seeded": {"kind": "int",
+    "autoreply_enabled": {"kind": "flag", "group": "Discord bot", "default": "1",
+                          "description": "Discord bot auto-replies on (1) or off (0)."},
+    "feature_announcements_seeded": {"kind": "int", "group": "Announcements", "managed_in": "/dashboard/announcements",
                                      "description": "When the default announcements were seeded. Deleting it brings back any defaults you deleted."},
-    "maintenance_mode": {"kind": "bool", "description": "Site-wide maintenance mode."},
-    "maintenance_disable_ads": {"kind": "bool", "description": "Hide all ads, whatever ad_provider says."},
-    "maintenance_disable_commands": {"kind": "bool", "description": "Disable Discord bot commands."},
-    "maintenance_disable_dodo_reveals": {"kind": "bool", "description": "Pause Dodo code reveals everywhere."},
-    "maintenance_disable_refresh": {"kind": "bool", "description": "Stop island data refreshes."},
-    "maintenance_islands": {"kind": "json_object",
+    "maintenance_mode": {"kind": "bool", "group": "Maintenance", "default": "false", "managed_in": _OPS,
+                         "description": "Site-wide maintenance mode."},
+    "maintenance_disable_ads": {"kind": "bool", "group": "Ads", "default": "false", "managed_in": _OPS,
+                                "description": "Hide all ads, whatever ad_provider says."},
+    "maintenance_disable_commands": {"kind": "bool", "group": "Maintenance", "default": "false", "managed_in": _OPS,
+                                     "description": "Disable Discord bot commands."},
+    "maintenance_disable_dodo_reveals": {"kind": "bool", "group": "Maintenance", "default": "false", "managed_in": _OPS,
+                                         "description": "Pause Dodo code reveals everywhere."},
+    "maintenance_disable_refresh": {"kind": "bool", "group": "Maintenance", "default": "false", "managed_in": _OPS,
+                                    "description": "Stop island data refreshes."},
+    "maintenance_islands": {"kind": "json_object", "group": "Maintenance", "default": "{}", "managed_in": "/dashboard/islands",
                             "description": "Per-island switches and notices, keyed by island name. Islands page edits this too."},
-    "maintenance_message": {"kind": "text", "description": "Banner text shown during maintenance (max 500 characters)."},
-    "maintenance_ends_at": {"kind": "text", "description": "When maintenance should be over (epoch seconds, empty if not said). Set it on Ops."},
-    "maintenance_auto_end": {"kind": "bool", "description": "Switch the maintenance pauses off by themselves at maintenance_ends_at."},
-    "maintenance_notice_id": {"kind": "text", "description": "The members' bell notice sent when maintenance mode began; taken back when it ends."},
+    "maintenance_message": {"kind": "text", "group": "Maintenance", "default": "", "managed_in": _OPS,
+                            "description": "Banner text shown during maintenance (max 500 characters)."},
+    "maintenance_ends_at": {"kind": "text", "group": "Maintenance", "default": "", "managed_in": _OPS,
+                            "description": "When maintenance should be over (epoch seconds, empty if not said). Set it on Ops."},
+    "maintenance_auto_end": {"kind": "bool", "group": "Maintenance", "default": "false", "managed_in": _OPS,
+                             "description": "Switch the maintenance pauses off by themselves at maintenance_ends_at."},
+    "maintenance_notice_id": {"kind": "text", "group": "Maintenance", "default": "", "managed_in": _OPS,
+                              "description": "The members' bell notice sent when maintenance mode began; taken back when it ends."},
+}
+# Keys written by code under a prefix (one per guild, etc.): grouped and described, though not individually known
+KNOWN_PREFIXES: dict[str, dict[str, Any]] = {
+    "chobait:": {"group": "Discord bot", "kind": "json_object",
+                 "description": "Chobait settings for one Discord server (the number is its ID). Set with the bot's commands."},
 }
 
 
@@ -109,13 +125,36 @@ def normalize_value(key: str, raw: Any) -> str:
     return value
 
 
-def _row_out(key: str, value: str) -> dict[str, Any]:
+def _prefix_spec(key: str) -> dict[str, Any] | None:
+    return next((spec for prefix, spec in KNOWN_PREFIXES.items() if key.startswith(prefix)), None)
+
+
+def _row_out(key: str, value: str | None, last: dict | None = None) -> dict[str, Any]:
+    """One row for the Settings page. value None: a known key that isn't in the table (its default applies)."""
     spec = KNOWN_SETTINGS.get(key)
-    out = {"key": key, "value": value, "known": bool(spec),
-           "kind": spec["kind"] if spec else "text", "description": spec.get("description", "") if spec else ""}
-    if spec and spec.get("choices"):
-        out["choices"] = spec["choices"]
+    pspec = None if spec else _prefix_spec(key)
+    meta = spec or pspec or {}
+    out = {"key": key, "value": "" if value is None else value, "known": bool(spec), "is_set": value is not None,
+           # Prefixed keys are validated as text (the bot owns their shape); the page only shows them as JSON
+           "kind": spec["kind"] if spec else "text", "display": meta.get("kind", "text"),
+           "description": meta.get("description", ""), "group": meta.get("group", "Other")}
+    for field in ("choices", "default", "managed_in"):
+        if field in meta:
+            out[field] = meta[field]
+    if last:
+        out["updated_at"], out["updated_by"] = last["created_at"], last["actor_name"]
     return out
+
+
+def _last_changes(conn) -> dict[str, dict]:
+    """{key: {created_at, actor_name}} of the latest audited change to each setting."""
+    from sqlalchemy import func, select
+    T = DashboardAuditEvent
+    latest = (select(T.target, func.max(T.id).label("id"))
+              .where(T.target.like("setting:%"), T.action.in_(["SETTING_CREATE", "SETTING_UPDATE", "SETTING_DELETE"]))
+              .group_by(T.target).subquery())
+    rows = conn.run(select(T.target, T.created_at, T.actor_name).join(latest, T.id == latest.c.id)).fetchall()
+    return {r["target"][len("setting:"):]: {"created_at": int(r["created_at"]), "actor_name": r["actor_name"]} for r in rows}
 
 
 # -----------------------------------------------------------------------------
@@ -176,9 +215,19 @@ def list_settings():
     conn = connect_db()
     try:
         rows = settings_store.all_settings(conn)
+        try:
+            last = _last_changes(conn)
+        except Exception as exc:
+            logger.warning("[Settings] Could not read last changes: %s", exc)
+            last = {}
     finally:
         conn.close()
-    return jsonify({"settings": [_row_out(str(k), str(v if v is not None else "")) for k, v in rows]})
+    stored = {str(k): str(v if v is not None else "") for k, v in rows}
+    out = [_row_out(k, v, last.get(k)) for k, v in stored.items()]
+    # Known keys not in the table yet: listed with their default, so they can be found and set
+    out += [_row_out(k, None, last.get(k)) for k in KNOWN_SETTINGS if k not in stored]
+    out.sort(key=lambda r: r["key"])
+    return jsonify({"settings": out})
 
 
 @admin_settings_bp.route("/<key>", methods=["PUT"])

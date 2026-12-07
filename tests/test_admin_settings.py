@@ -88,9 +88,32 @@ def test_bot_secret_is_refused_even_naming_the_owner(client, monkeypatch):
 
 def test_list(client):
     data = client.get(BASE).get_json()["settings"]
-    assert [s["key"] for s in data] == ["ad_provider", "maintenance_mode"]
+    assert [s["key"] for s in data if s["is_set"]] == ["ad_provider", "maintenance_mode"]
     ad = data[0]
     assert ad["kind"] == "enum" and ad["known"] and "nitropay" in ad["choices"]
+    assert ad["group"] == "Ads" and ad["default"] == "adsense" and "managed_in" not in ad
+
+
+def test_list_shows_known_keys_that_are_not_set(client):
+    data = {s["key"]: s for s in client.get(BASE).get_json()["settings"]}
+    assert set(client.mod.KNOWN_SETTINGS) <= set(data)
+    unset = data["autoreply_enabled"]
+    assert unset["is_set"] is False and unset["value"] == "" and unset["default"] == "1"
+    assert data["maintenance_mode"]["managed_in"] == "/dashboard/ops"
+    assert [k for k in data] == sorted(data)
+
+
+def test_list_groups_prefixed_keys_and_tells_who_changed_what(client):
+    from utils import settings_store
+    with connect_db() as conn:
+        settings_store.put(conn, "chobait:123", '{"enabled": true}')
+        settings_store.put(conn, "legacy_thing", "x")
+    assert client.put(f"{BASE}/maintenance_mode", json={"value": "true"}).status_code == 200
+    data = {s["key"]: s for s in client.get(BASE).get_json()["settings"]}
+    assert (data["chobait:123"]["group"], data["chobait:123"]["display"], data["chobait:123"]["kind"]) == ("Discord bot", "json_object", "text")
+    assert data["legacy_thing"]["group"] == "Other" and not data["legacy_thing"]["known"]
+    assert data["maintenance_mode"]["updated_by"] == "bitress" and data["maintenance_mode"]["updated_at"] > 0
+    assert "updated_at" not in data["ad_provider"]
 
 
 def test_update_known_bool_normalises(client):
