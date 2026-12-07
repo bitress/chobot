@@ -405,7 +405,7 @@ def reset_sub_island(name: str):
 @sub_islands_bp.route("/api/auth/unlink/<provider>", methods=["DELETE", "POST"])
 def unlink_account(provider: str):
     from utils.auth_session import request_auth_token
-    token = request_auth_token() or request.args.get("auth_token", "").strip()
+    token = request_auth_token()  # never ?auth_token=: a session token in a URL ends up in logs
     if not token:
         return jsonify({"success": False, "error": "Authentication required"}), 401
 
@@ -488,12 +488,19 @@ def verify_oauth_state(
     fallback_return: str = "https://www.chopaeng.com/auth/callback",
     saved_state: Optional[str] = None,
 ) -> Tuple[bool, str, Optional[str], Optional[str]]:
-    """Verify OAuth state token statelessly via HMAC, with optional session fallback.
+    """Verify an OAuth state token: signed by us (HMAC, 2 h) AND the one this browser's session
+    saved when it started the flow.
+
+    The binding stops login CSRF: without it, anyone could start a sign-in with their own
+    account and send the callback URL to a victim, who would then be signed in as them.
 
     Returns:
         (is_valid, return_to, active_user_id, link_token)
     """
     if not state_str:
+        return False, fallback_return, None, None
+    if not (saved_state and hmac.compare_digest(str(state_str), str(saved_state))):
+        logger.warning("[OAuth State] State not started by this browser")
         return False, fallback_return, None, None
 
     # 1. Stateless cryptographic HMAC verification
@@ -519,19 +526,8 @@ def verify_oauth_state(
         except Exception as ex:
             logger.warning("[OAuth State] HMAC parse failed: %s", ex)
 
-    # 2. Session-stored state fallback (backward compatibility with active sessions)
-    if saved_state and hmac.compare_digest(state_str, saved_state):
+    # 2. Session-stored state without our signature (an older flow): bound above, so accept it
+    if "." not in state_str:
         return True, fallback_return, None, None
 
     return False, fallback_return, None, None
-
-
-def parse_oauth_state(
-    state_str: Optional[str],
-    fallback_return: str = "https://www.chopaeng.com/auth/callback",
-) -> Tuple[str, Optional[str]]:
-    """Verify and unpack signed state token. Returns (return_to, active_user_id)."""
-    is_valid, ret, uid, _ = verify_oauth_state(state_str, fallback_return=fallback_return)
-    if not is_valid:
-        return fallback_return, None
-    return ret, uid

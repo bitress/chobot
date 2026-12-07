@@ -174,7 +174,10 @@ def _get_current_user() -> dict | None:
             }
         return None
     if token:
-        user = get_auth_user(token)
+        # Re-checks Discord roles / bans every few minutes; the stored payload alone would keep a
+        # demoted or banned admin's access until the token expired (30 days)
+        from api.flask_api import _auth_user_for_token
+        user = _auth_user_for_token(token)
         # Sign-in is Discord only: sessions from the removed email / YouTube / Twitch /
         # Patreon logins are not accepted (the main API signs them out too)
         if user and (

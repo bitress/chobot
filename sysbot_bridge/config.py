@@ -21,14 +21,13 @@ _REPO_ROOT = _BRIDGE_DIR.parent
 # used to silently win, causing 401s even though .env was correct).
 #
 # Priority (highest last / wins): OS env  <  root .env  <  sysbot_bridge/.env.
+# .env.example is never loaded: a key published in the repo must not become the live key.
 # The bridge-local .env is loaded last so it beats the repo root .env.
 if load_dotenv is not None:
     if (_REPO_ROOT / ".env").is_file():
         load_dotenv(_REPO_ROOT / ".env", override=True)
     if (_BRIDGE_DIR / ".env").is_file():
         load_dotenv(_BRIDGE_DIR / ".env", override=True)
-    if not os.getenv("SYSBOT_API_KEY") and (_BRIDGE_DIR / ".env.example").is_file():
-        load_dotenv(_BRIDGE_DIR / ".env.example")
 else:
     # Manual fallback (python-dotenv not installed). Load lowest priority first
     # and let later files override earlier values, matching override=True above.
@@ -42,15 +41,6 @@ else:
                         os.environ[k.strip()] = v.strip().strip("'\"")
             except Exception:
                 pass
-    if not os.getenv("SYSBOT_API_KEY") and (_BRIDGE_DIR / ".env.example").is_file():
-        try:
-            for line in (_BRIDGE_DIR / ".env.example").read_text(encoding="utf-8").splitlines():
-                clean_line = line.strip()
-                if clean_line and not clean_line.startswith("#") and "=" in clean_line:
-                    k, v = clean_line.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip().strip("'\""))
-        except Exception:
-            pass
 
 # Bridge Server Host & Port (Default to 127.0.0.1 for local-only / Cloudflare Tunnel safety)
 BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1").strip()

@@ -97,13 +97,17 @@ def consume_login_code(code: str) -> Optional[str]:
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def cookie_csrf_problem(allowed_origins: list[str]) -> Optional[str]:
-    """Writes that ride on the session cookie must come from the website itself.
+def cookie_csrf_problem(allowed_origins: list[str], extra_cookies: tuple[str, ...] = ()) -> Optional[str]:
+    """Writes that ride on a session cookie must come from the website itself.
 
     SameSite=Lax already keeps other sites' forms out; this also covers other chopaeng.com
     subdomains (same-site) and old browsers. Bearer / API-key callers aren't affected.
+    `extra_cookies`: other cookies that sign a browser in (Flask's session, which carries the
+    legacy dashboard login that /dashboard/api/* accepts without a CSRF token).
     """
-    if request.method not in _UNSAFE_METHODS or not request.cookies.get(SESSION_COOKIE):
+    if request.method not in _UNSAFE_METHODS:
+        return None
+    if not any(request.cookies.get(name) for name in (SESSION_COOKIE, *extra_cookies)):
         return None
     if bearer_token() or request.headers.get("X-API-Key"):
         return None

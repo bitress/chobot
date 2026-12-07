@@ -9,7 +9,7 @@ import secrets
 import threading
 import time
 
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, insert, select, update
 
 from utils.config import Config
 from utils.db_models import AuthToken, UserProviderLink
@@ -22,6 +22,19 @@ logger = logging.getLogger("AuthTokens")
 AUTH_TOKEN_TTL = max(int(Config.AUTH_TOKEN_TTL_DAYS or 30), 1) * 86400
 _auth_tokens: dict[str, dict] = {}
 _auth_tokens_lock = threading.Lock()
+# How long this process trusts its in-memory copy of a session before asking the database again.
+# Revocations happen in other processes too (the Discord bot ends a banned user's sessions); they
+# only delete the row, so this bounds how long a revoked token keeps working here.
+MEMORY_TRUST_SECONDS = 60
+
+
+class _TokenStoreUnavailable(Exception):
+    """The database could not be asked; distinct from "no such token"."""
+
+
+def _remember(token: str, user: dict, expires_at: int) -> None:
+    with _auth_tokens_lock:
+        _auth_tokens[token] = {"user": user, "expires_at": expires_at, "seen_at": time.time()}
 
 
 def _token_hash(token: str) -> str:
@@ -64,6 +77,8 @@ def _save_token(token: str, user_data: dict, expires_at: int) -> None:
 
 
 def _load_token(token: str) -> dict | None:
+    """The stored session, or None if there is none. Raises _TokenStoreUnavailable when the
+    database can't be asked, so a caller can tell an outage from a revoked token."""
     try:
         from utils.database import connect_db
 
@@ -80,14 +95,13 @@ def _load_token(token: str) -> dict | None:
                 conn.commit()
                 return None
             user = json.loads(row["user_json"])
-            with _auth_tokens_lock:
-                _auth_tokens[token] = {"user": user, "expires_at": expires_at}
+            _remember(token, user, expires_at)
             return user
         finally:
             conn.close()
     except Exception as exc:
         logger.debug("Could not load persisted auth token: %s", exc)
-        return None
+        raise _TokenStoreUnavailable(str(exc)) from exc
 
 
 def make_auth_token(user_data: dict) -> str:
@@ -99,7 +113,7 @@ def make_auth_token(user_data: dict) -> str:
         # Expired tokens are otherwise only dropped when presented again, which most never are.
         for stale in [t for t, e in _auth_tokens.items() if int(e["expires_at"]) < now]:
             _auth_tokens.pop(stale, None)
-        _auth_tokens[token] = {"user": user_data, "expires_at": expires_at}
+    _remember(token, user_data, expires_at)
     _save_token(token, user_data, expires_at)
     return token
 
@@ -108,53 +122,65 @@ def get_auth_user(token: str) -> dict | None:
     """Return user dict if token is valid and not expired, else None."""
     if not token:
         return None
+    now = time.time()
     with _auth_tokens_lock:
         entry = _auth_tokens.get(token)
-    if entry:
-        if time.time() <= int(entry["expires_at"]):
-            return entry["user"]
+    if entry and now > int(entry["expires_at"]):
         with _auth_tokens_lock:
             _auth_tokens.pop(token, None)
-    return _load_token(token)
+        entry = None
+    if entry and now - float(entry.get("seen_at") or 0) < MEMORY_TRUST_SECONDS:
+        return entry["user"]
+    try:
+        user = _load_token(token)
+    except _TokenStoreUnavailable:
+        # Database outage: keep a session this process already knew rather than sign everyone out
+        return entry["user"] if entry else None
+    if user is None:
+        with _auth_tokens_lock:
+            _auth_tokens.pop(token, None)  # revoked elsewhere (e.g. the bot ended it on a ban)
+    return user
 
 
 def update_auth_user(token: str, user_data: dict) -> None:
-    """Replace the user payload for an existing valid token."""
+    """Replace the user payload of an existing, still-stored token.
+
+    Updates the row in place and never re-creates it: a token another process revoked (deleted)
+    must stay revoked, even if this process still holds a copy in memory."""
     if not token:
         return
-    expires_at: int | None = None
     with _auth_tokens_lock:
         entry = _auth_tokens.get(token)
-        if entry and time.time() <= int(entry["expires_at"]):
-            expires_at = int(entry["expires_at"])
-            entry["user"] = user_data
-        elif entry:
+    if entry and time.time() > int(entry["expires_at"]):
+        with _auth_tokens_lock:
             _auth_tokens.pop(token, None)
-            return
+        return
+    try:
+        from utils.database import connect_db
 
-    if expires_at is None:
+        conn = connect_db()
         try:
-            from utils.database import connect_db
-
-            conn = connect_db()
-            try:
-                row = conn.run(select(T.c.expires_at).where(T.c.token_hash == _token_hash(token))).fetchone()
-                if not row:
-                    return
-                expires_at = int(row["expires_at"])
-                if time.time() > expires_at:
+            row = conn.run(select(T.c.expires_at).where(T.c.token_hash == _token_hash(token))).fetchone()
+            if not row or time.time() > int(row["expires_at"]):
+                if row:
                     conn.run(_delete_token(token))
                     conn.commit()
-                    return
                 with _auth_tokens_lock:
-                    _auth_tokens[token] = {"user": user_data, "expires_at": expires_at}
-            finally:
-                conn.close()
-        except Exception as exc:
-            logger.debug("Could not load token expiry for auth user update: %s", exc)
-            return
-
-    _save_token(token, user_data, expires_at)
+                    _auth_tokens.pop(token, None)
+                return
+            conn.run(update(T).where(T.c.token_hash == _token_hash(token)).values(
+                user_json=json.dumps(user_data, separators=(",", ":")),
+                user_id=_session_user_id(user_data),
+            ))
+            conn.commit()
+            _remember(token, user_data, int(row["expires_at"]))
+        finally:
+            conn.close()
+    except Exception as exc:
+        # Database outage: update the copy this process holds, if any; the row catches up later
+        logger.debug("Could not persist auth user update: %s", exc)
+        if entry:
+            _remember(token, user_data, int(entry["expires_at"]))
 
 
 def _payload_matches_discord_id(user: dict, discord_id: str) -> bool:

@@ -277,8 +277,11 @@ app.permanent_session_lifetime = timedelta(days=max(int(Config.FLASK_SESSION_DAY
 # reverse proxy (nginx, Cloudflare Tunnel, etc.) so that url_for(_external=True)
 # produces the correct https:// URL instead of http://.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
-app.config["SESSION_COOKIE_SAMESITE"] = "None"
+# Lax: the OAuth round trips are top-level GETs, which Lax cookies ride; None let any site's
+# form POST carry the legacy dashboard session to /dashboard/api/* (no CSRF token there).
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = True
+app.config["SESSION_COOKIE_HTTPONLY"] = True
 CORS(app, resources={r"/*": {"origins": Config.FRONTEND_ORIGINS}}, supports_credentials=True)
 
 # Register the mod-only web dashboard
@@ -324,7 +327,8 @@ def _start_request_timer():
 @app.before_request
 def _refuse_cross_site_cookie_writes():
     from utils.auth_session import cookie_csrf_problem
-    problem = cookie_csrf_problem(Config.FRONTEND_ORIGINS)
+    problem = cookie_csrf_problem(Config.FRONTEND_ORIGINS,
+                                  extra_cookies=(app.config.get("SESSION_COOKIE_NAME") or "session",))
     if problem:
         return jsonify({"ok": False, "error": problem, "code": "csrf"}), 403
 
@@ -652,9 +656,10 @@ def _current_auth_user(*, force_refresh: bool = False) -> dict | None:
         token = api_key_hdr.strip()
 
     if token:
+        # Only the dashboard secret: SYSBOT_API_KEY is what ChoBot sends *to* the bridge, so the
+        # bridge machine holds it too; it must not also unlock this API as admin-as-anyone.
         dash_secret = getattr(Config, "DASHBOARD_SECRET", "") or ""
-        sys_key = getattr(Config, "SYSBOT_API_KEY", "") or ""
-        if (dash_secret and _secrets.compare_digest(token, dash_secret)) or (sys_key and _secrets.compare_digest(token, sys_key)):
+        if dash_secret and _secrets.compare_digest(token, dash_secret):
             uid = request.headers.get("X-User-ID") or "bot_system"
             uname = request.headers.get("X-Username") or "ChorderBot"
             return {
@@ -668,7 +673,14 @@ def _current_auth_user(*, force_refresh: bool = False) -> dict | None:
             }
 
     from utils.auth_session import request_auth_token
-    token = request_auth_token()
+    return _auth_user_for_token(request_auth_token(), force_refresh=force_refresh)
+
+
+def _auth_user_for_token(token: str, *, force_refresh: bool = False) -> dict | None:
+    """The session's user, with roles and membership re-checked once REFRESH_SECONDS have passed.
+
+    Every route that trusts a session's roles goes through here (the Mod Console too), so a
+    demoted or banned user loses access within minutes instead of when the token expires."""
     if not token:
         return None
     user = get_auth_user(token)
@@ -1764,6 +1776,10 @@ def _build_island_response(
         else:
             dodo_code = raw_dodo
 
+    # Player names (IGNs) are staff-only, as on /api/islands/<name>/visitors; everyone gets the count
+    if not viewer_is_mod:
+        visitor_list = []
+
     gametime_data = live_telemetry.get("gametime") if live_telemetry else None
     gt_obj = gametime_data if isinstance(gametime_data, dict) else {}
     game_time = gt_obj.get("formatted") or gt_obj.get("game_time")
@@ -1850,9 +1866,10 @@ def auth_discord():
 
     from api.sub_islands import make_oauth_state
 
-    # Capture linking token if existing user is connecting their Discord
+    # Linking: the signed-in account comes from the session cookie (or Bearer), never a token in
+    # the URL, where Cloudflare/proxy logs, browser history and Referer headers would keep it
     from utils.auth_session import request_auth_token
-    auth_token = request.args.get("auth_token", "").strip() or request_auth_token()
+    auth_token = request_auth_token()
     active_user_id = None
     if auth_token:
         try:
