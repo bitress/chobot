@@ -45,7 +45,10 @@ def test_anonymous_sees_only_live_free_codes(telemetry):
     }
 
 
-def test_order_code_hidden_even_from_admins(telemetry):
-    codes = _codes({"roles": [], "is_admin": True})
-    assert codes["SINTA"] is None
-    assert codes["HIRAYA"] == "SUBB1"
+def test_order_and_sub_codes_hidden_even_from_admins(telemetry):
+    """Sub codes only come from POST /api/islands/<name>/dodo; telemetry just says a reveal is allowed."""
+    islands = catalog_map_service.build_telemetry_payload(viewer={"roles": [], "is_admin": True})["islands"]
+    assert islands["SINTA"]["dodo_code"] is None
+    assert islands["HIRAYA"]["dodo_code"] is None
+    assert islands["HIRAYA"]["dodo_accessible"] is True
+    assert islands["KILIG"]["dodo_code"] == "FREE1"

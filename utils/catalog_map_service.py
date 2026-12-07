@@ -514,23 +514,23 @@ def build_telemetry_payload(
         # Same rules as GET /api/islands (_process_island_data), so this public endpoint never
         # shows more than that one does:
         #   - The Order Bot island's code is bot-only and never sent, not even to mods.
-        #   - Sub island codes are never sent in bulk telemetry (except to mods): members
-        #     reveal them through POST /api/islands/<name>/dodo, which re-checks their live
-        #     Discord roles, rules acceptance and moderation status, and records the reveal for
-        #     the flight logger. `dodo_accessible` only tells the UI whether a reveal would be allowed.
+        #   - Sub island codes are never sent here, not even to mods or admins. The only way
+        #     to get one is POST /api/islands/<name>/dodo, which re-checks live Discord roles,
+        #     rules acceptance and moderation status, and records the reveal for the flight
+        #     logger. `dodo_accessible` only tells the UI whether a reveal would be allowed.
         #   - Free island codes only while the island is online and SysBot says the code is valid.
         is_order = norm_key == order_key
         if is_order:
             can_see_dodo = False
             dodo_accessible = False
-        elif not is_sub or viewer_is_mod or viewer_is_admin:
+        elif not is_sub:
             can_see_dodo = True
             dodo_accessible = True
         else:
             can_see_dodo = False
-            dodo_accessible = bool(viewer) and island_access.has_island_access(
+            dodo_accessible = viewer_is_mod or (bool(viewer) and island_access.has_island_access(
                 viewer_roles, None, False, island_name=name_clean, user=viewer,
-            )
+            ))
 
         code_is_live = is_online and bool(tel_entry.get("is_dodo_valid"))
         exposed_dodo = tel_entry.get("raw_dodo") if (can_see_dodo and code_is_live) else None
