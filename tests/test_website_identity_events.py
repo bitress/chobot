@@ -4,8 +4,8 @@ import pytest
 from sqlalchemy import select
 
 from utils.identity_events import (
-    WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED,
-    diff_saved_characters,
+    NICKNAME_CHANGE, SETUP_NICKNAME_WINDOW_SECONDS, WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED,
+    WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_IGN_SETUP, diff_saved_characters, drop_first_setup,
 )
 
 DISCORD_ID = "223456789012345678"
@@ -76,7 +76,7 @@ def test_saving_characters_logs_events(client):
     _save(client, [{**a, "isDefault": False}, {**b, "isDefault": True}])
     _save(client, [{**b, "isDefault": True}])
     assert _events() == [
-        (WEBSITE_IGN_ADDED, None, "Bit | Choco"),
+        (WEBSITE_IGN_SETUP, None, "Bit | Choco"),
         (WEBSITE_IGN_ADDED, None, "Ress | Paeng"),
         (WEBSITE_DEFAULT_CHANGED, "Bit | Choco", "Ress | Paeng"),
         (WEBSITE_IGN_REMOVED, "Bit | Choco", None),
@@ -93,3 +93,45 @@ def test_accounts_without_discord_are_not_logged(client):
         assert conn.run(select(E.id)).fetchall() == []
     finally:
         conn.close()
+
+
+def test_only_the_very_first_save_is_setup(client):
+    a = {"id": "char_a", "ign": "Bit", "islandName": "Choco", "isDefault": True}
+    _save(client, [a])
+    _save(client, [])  # cleared through the API: re-adding later is not a fresh setup
+    _save(client, [{**a, "ign": "Other"}])
+    assert _events() == [
+        (WEBSITE_IGN_SETUP, None, "Bit | Choco"),
+        (WEBSITE_IGN_REMOVED, "Bit | Choco", None),
+        (WEBSITE_IGN_ADDED, None, "Other | Choco"),
+    ]
+
+
+def ev(kind, new, at, old=None, user=1):
+    return {"event_type": kind, "old_display_name": old, "new_display_name": new, "created_at": at, "user_id": user}
+
+
+def test_first_setup_and_its_nickname_do_not_count():
+    setup = ev(WEBSITE_IGN_SETUP, "Bit | Choco", 1000)
+    synced = ev(NICKNAME_CHANGE, "Bit | Choco", 1005, old="bitress")
+    assert drop_first_setup([synced, setup]) == []
+    # Two characters set up: the synced "Bit | Choco | Ress | Paeng" is theirs too
+    both = [ev(WEBSITE_IGN_SETUP, "Ress | Paeng", 1000), setup]
+    assert drop_first_setup([ev(NICKNAME_CHANGE, "Bit | Choco | Ress | Paeng", 1004), *both]) == []
+
+
+def test_other_nickname_changes_still_count():
+    setup = ev(WEBSITE_IGN_SETUP, "Bit | Choco", 1000)
+    other_ign = ev(NICKNAME_CHANGE, "Sneaky | Choco", 1005)
+    late = ev(NICKNAME_CHANGE, "Bit | Choco", 1000 + SETUP_NICKNAME_WINDOW_SECONDS + 1)
+    before = ev(NICKNAME_CHANGE, "Bit | Choco", 990)
+    other_member = ev(NICKNAME_CHANGE, "Bit | Choco", 1005, user=2)
+    added = ev(WEBSITE_IGN_ADDED, "Ress | Paeng", 1010)
+    events = [other_ign, late, before, other_member, added, setup]
+    assert drop_first_setup(events) == [other_ign, late, before, other_member, added]
+
+
+def test_drop_first_setup_reads_rows_without_user_id():
+    rows = [{"event_type": NICKNAME_CHANGE, "new_display_name": "Bit | Choco", "created_at": 1005},
+            {"event_type": WEBSITE_IGN_SETUP, "new_display_name": "Bit | Choco", "created_at": 1000}]
+    assert drop_first_setup(rows, get=lambda r, k: r.get(k)) == []

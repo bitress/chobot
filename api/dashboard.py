@@ -87,6 +87,7 @@ def _visits_per_day(*where):
     day = local_day(V.c.timestamp).label("day")
     return select(day, func.count().label("count")).where(*where).group_by(day).order_by(day)
 from utils.discord_http import request as discord_request
+from utils.identity_events import drop_first_setup
 from utils.discord_membership import (
     DiscordMembershipUnavailable,
     DiscordNotGuildMember,
@@ -657,6 +658,11 @@ def _ts_to_str(ts):
         return str(ts)
 
 
+def _row_value(row, key):
+    """row[key], or None when the query didn't select that column."""
+    return row[key] if key in row.keys() else None
+
+
 def _optional_rows(db, stmt) -> list:
     """Rows of a query; every table exists now (migrations), so this is a plain read."""
     return db.run(stmt).fetchall()
@@ -917,7 +923,7 @@ def _recent_incident_payload(limit: int = 25) -> dict:
             ))
         actionable_identity_events = []
         suppressed_identity_events = []
-        for row in identity_events:
+        for row in drop_first_setup(identity_events, get=_row_value):
             cleared, authorized_at = _identity_event_cleared_by_authorization(db, row)
             payload = dict(row)
             payload["cleared_by_authorization"] = cleared
@@ -3227,7 +3233,7 @@ def api_user_trust_profile():
     latest_authorized_at = int(latest_authorized_visit["authorized_at"] or 0) if latest_authorized_visit else 0
     actionable_identity_events = [
         row
-        for row in identity_events
+        for row in drop_first_setup(identity_events, get=_row_value)
         if int(row["created_at"] or 0) > latest_authorized_at
     ]
     suppressed_identity_events = len(identity_events) - len(actionable_identity_events)

@@ -42,7 +42,8 @@ def _recent_reveals(island_clean: str, since: int, *columns):
 from utils.helpers import clean_text
 from utils import island_access
 from utils.identity_events import (
-    WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED,
+    WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_IGN_SETUP,
+    drop_first_setup,
 )
 from utils.flight_matching import (
     LEGACY_TWO_IDENTITY_CUTOFF_UTC,
@@ -97,6 +98,7 @@ WEBSITE_IDENTITY_LABELS = {
     WEBSITE_IGN_CHANGED: "Changed an IGN on the website",
     WEBSITE_IGN_REMOVED: "Removed an IGN on the website",
     WEBSITE_DEFAULT_CHANGED: "Changed their default IGN on the website",
+    WEBSITE_IGN_SETUP: "Set up their first IGN on the website",
 }
 MAX_HISTORY_ENTRIES = 10  # Max entries shown per section in !flighthistory
 MAX_DEBUG_CANDIDATES = 5  # Max closest-candidate entries shown in !fdebug
@@ -2755,7 +2757,8 @@ class FlightLoggerCog(commands.Cog):
         ign: str,
     ) -> tuple[list[dict], dict | None]:
         """Return recent identity events that happened after the latest linked authorization."""
-        recent_events = await self.get_recent_identity_events(user_id, guild_id)
+        # First-time IGN setup on the website (and the nickname the site set from it) is not a change
+        recent_events = drop_first_setup(await self.get_recent_identity_events(user_id, guild_id))
         authorized_target = await self._get_recent_authorized_target(ign, guild_id=guild_id)
         if authorized_target and int(authorized_target["user_id"]) == int(user_id):
             recent_events = filter_identity_events_after_authorization(
@@ -5155,7 +5158,7 @@ class FlightLoggerCog(commands.Cog):
             member_lines = []
             found_has_identity_flags = False
             for m in found:
-                events = await self.get_recent_identity_events(m.id, ctx.guild.id if ctx.guild else None)
+                events = drop_first_setup(await self.get_recent_identity_events(m.id, ctx.guild.id if ctx.guild else None))
                 _, reasons = summarize_recent_identity_events(events)
                 suffix = ""
                 if reasons:
@@ -5191,7 +5194,7 @@ class FlightLoggerCog(commands.Cog):
                     flags = []
                     if c["ign_match"]:    flags.append("IGN ✓")
                     if c["island_match"]: flags.append("Island ✓")
-                    events = await self.get_recent_identity_events(c["member"].id, ctx.guild.id if ctx.guild else None)
+                    events = drop_first_setup(await self.get_recent_identity_events(c["member"].id, ctx.guild.id if ctx.guild else None))
                     _, reasons = summarize_recent_identity_events(events)
                     if reasons:
                         flags.append(f"FLAG: {', '.join(reasons)}")
@@ -5844,7 +5847,7 @@ class FlightLoggerCog(commands.Cog):
             
         latest_authorized_at = int(_get_val(latest_authorized_visit, "authorized_at", 0))
         actionable_identity_events = [
-            row for row in identity_events
+            row for row in drop_first_setup(identity_events, get=lambda r, k: _get_val(r, k, None))
             if int(_get_val(row, "created_at", 0)) > latest_authorized_at
         ]
         

@@ -365,6 +365,18 @@ class OrderBotQueue(Base):
     )
 
 
+class OrderRating(Base):
+    """A thumbs up (1) or down (-1) from the website's "How was your order?" chip, one per order."""
+    __tablename__ = "order_ratings"
+
+    order_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    island_name: Mapped[str | None] = mapped_column(String(255))
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class OrderNotification(Base):
     __tablename__ = "order_notifications"
 

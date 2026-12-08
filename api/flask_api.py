@@ -49,7 +49,7 @@ from utils.db_models import (
     CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
     PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
     UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
-    UserTracker, MemberIdentityEvent,
+    UserTracker, MemberIdentityEvent, OrderRating,
 )
 
 V = IslandVisit.__table__
@@ -5496,6 +5496,48 @@ def cancel_order():
     return jsonify(result), code
 
 
+# ── Rate a Completed Order ───────────────────────────────────────────────────
+
+@app.route("/api/order/rating", methods=["POST"])
+def rate_order():
+    """
+    Thumbs up / down for a completed order, from the website's "How was your order?" chip.
+    Body: { "id": "order_id", "rating": "up" | "down" }. Rating again replaces the earlier one.
+    Guest orders: send the order's guest_token as X-Order-Token instead of signing in.
+    """
+    body = request.get_json(silent=True) or {}
+    order_id = str(body.get("id") or body.get("order_id") or "").strip()
+    rating = {"up": 1, "down": -1}.get(str(body.get("rating") or "").strip().lower())
+    if not order_id or rating is None:
+        return jsonify({"success": False, "error": "id and rating (up or down) are required."}), 400
+
+    auth_user = _current_auth_user()
+    if not _order_access_ok(order_id, auth_user):
+        return jsonify({"success": False, "error": "Order not found."}), 404
+
+    now = int(time.time())
+    db = get_db()
+    try:
+        order = db.run(select(OrderBotQueue.user_id, OrderBotQueue.island_name, OrderBotQueue.status)
+                       .where(OrderBotQueue.id == order_id)).fetchone()
+        if not order:
+            return jsonify({"success": False, "error": "Order not found."}), 404
+        if order["status"] != "completed":
+            return jsonify({"success": False, "error": "Only a completed order can be rated."}), 409
+        db.run(upsert(OrderRating, {
+            "order_id": order_id, "user_id": order["user_id"], "island_name": order["island_name"],
+            "rating": rating, "created_at": now, "updated_at": now,
+        }, key=["order_id"], update=["rating", "updated_at"]))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("[OrderBot] Could not save rating for %s: %s", order_id, exc)
+        return jsonify({"success": False, "error": _safe_error(exc)}), 500
+    finally:
+        db.close()
+    return jsonify({"success": True, "rating": "up" if rating > 0 else "down"})
+
+
 # ── User Order History ───────────────────────────────────────────────────────
 
 @app.route("/api/order/user-history", methods=["GET"])
@@ -6617,7 +6659,9 @@ def _record_website_identity_events(conn, user: dict, previous: list[dict], save
     Keyed by Discord id like the bot's own events, so an account without Discord is not logged.
     Best effort: the characters are already saved.
     """
-    from utils.identity_events import diff_saved_characters
+    from utils.identity_events import (
+        WEBSITE_EVENT_TYPES, WEBSITE_IGN_ADDED, WEBSITE_IGN_SETUP, diff_saved_characters,
+    )
     discord_id = str(user.get("discord_id") or user.get("user_id") or "").strip()
     if not discord_id.isdigit():
         return
@@ -6627,6 +6671,14 @@ def _record_website_identity_events(conn, user: dict, previous: list[dict], save
     guild = str(Config.GUILD_ID or "").strip()
     now = int(time.time())
     try:
+        # The account's first characters are setup, not an identity change. Only the very first:
+        # clearing the list and saving new names later is an addition like any other.
+        if not previous and not conn.run(
+            select(MemberIdentityEvent.id).where(MemberIdentityEvent.user_id == int(discord_id),
+                                                 MemberIdentityEvent.event_type.in_(WEBSITE_EVENT_TYPES)).limit(1)
+        ).fetchone():
+            events = [(WEBSITE_IGN_SETUP if kind == WEBSITE_IGN_ADDED else kind, old, new)
+                      for kind, old, new in events]
         conn.run(insert(MemberIdentityEvent), [
             {"user_id": int(discord_id), "guild_id": int(guild) if guild.isdigit() else None,
              "event_type": kind, "old_display_name": old, "new_display_name": new, "created_at": now}

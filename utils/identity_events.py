@@ -13,10 +13,15 @@ WEBSITE_IGN_ADDED = "website_ign_added"
 WEBSITE_IGN_CHANGED = "website_ign_changed"
 WEBSITE_IGN_REMOVED = "website_ign_removed"
 WEBSITE_DEFAULT_CHANGED = "website_default_changed"
+# The account's first characters ever: setting up, not changing identity, so never flagged
+WEBSITE_IGN_SETUP = "website_ign_setup"
 
 WEBSITE_EVENT_TYPES = frozenset({
-    WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_DEFAULT_CHANGED,
+    WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_SETUP,
 })
+
+# The website sets the Discord nickname right after a save; the bot sees that change seconds later
+SETUP_NICKNAME_WINDOW_SECONDS = 10 * 60
 
 
 def character_label(ign: str | None, island: str | None) -> str:
@@ -71,3 +76,40 @@ def diff_saved_characters(old: list[dict], new: list[dict]) -> list[tuple[str, s
                            character_label(old_default.get("ign"), old_default.get("island")),
                            character_label(new_default.get("ign"), new_default.get("island"))))
     return events
+
+
+def _ign_of(label: str | None) -> str:
+    return clean_text(str(label or "").split("|", 1)[0])
+
+
+def drop_first_setup(events: list, get=None) -> list:
+    """The events that should flag a flight: without first-time setup on the website.
+
+    Drops website_ign_setup events, and the Discord nickname change the website's nickname sync
+    made from them: a nickname_change shortly after a setup whose nickname names only IGNs that
+    were just set up. Any other nickname change stays. Events are dicts with event_type,
+    new_display_name, created_at and (when several members are mixed) user_id; pass get(event, key)
+    to read database rows instead.
+    """
+    if get is None:
+        def get(ev, key):
+            return ev.get(key)
+    from utils.flight_matching import parse_member_nick
+
+    setups: dict = {}
+    for ev in events:
+        if get(ev, "event_type") == WEBSITE_IGN_SETUP:
+            setups.setdefault(get(ev, "user_id"), []).append(ev)
+
+    def from_setup(ev: dict) -> bool:
+        if get(ev, "event_type") != NICKNAME_CHANGE:
+            return False
+        at = int(get(ev, "created_at") or 0)
+        recent = [s for s in setups.get(get(ev, "user_id"), [])
+                  if 0 <= at - int(get(s, "created_at") or 0) <= SETUP_NICKNAME_WINDOW_SECONDS]
+        if not recent:
+            return False
+        igns, _islands = parse_member_nick(get(ev, "new_display_name") or "")
+        return bool(igns) and set(igns) <= {_ign_of(get(s, "new_display_name")) for s in recent}
+
+    return [ev for ev in events if get(ev, "event_type") != WEBSITE_IGN_SETUP and not from_setup(ev)]
