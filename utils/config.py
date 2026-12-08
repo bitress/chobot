@@ -438,6 +438,20 @@ class Config:
         if cls.IS_PRODUCTION and not (cls._FLASK_SECRET_ENV or cls.DASHBOARD_SECRET):
             raise ValueError("FLASK_SECRET_KEY or DASHBOARD_SECRET is required in production")
 
+        # Warnings, not errors: a running deployment must not stop starting over them.
+        # DASHBOARD_SECRET is a bearer password (admin, acting for any mod, OTA update) that can be
+        # tried on any route, so only its length keeps guessing it out of reach.
+        if cls.IS_PRODUCTION and cls.DASHBOARD_SECRET and len(cls.DASHBOARD_SECRET) < 32:
+            logging.getLogger("Config").warning(
+                "DASHBOARD_SECRET is %d characters; use 32+ random ones "
+                "(python -c \"import secrets; print(secrets.token_urlsafe(32))\")",
+                len(cls.DASHBOARD_SECRET))
+        if cls.IS_PRODUCTION and not cls._FLASK_SECRET_ENV:
+            logging.getLogger("Config").warning(
+                "FLASK_SECRET_KEY is not set, so session cookies are signed with DASHBOARD_SECRET. "
+                "Set a separate FLASK_SECRET_KEY (and TOKEN_ENC_KEY first if it isn't set: stored "
+                "Patreon/Twitch tokens are encrypted with a key derived from these secrets).")
+
         if cls.DB_BACKEND not in {"sqlite", "mysql", "mariadb"}:
             raise ValueError("DB_BACKEND must be one of: sqlite, mysql, mariadb")
 

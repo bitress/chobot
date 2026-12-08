@@ -329,8 +329,19 @@ def _upload_map_thumbnail(client, file_bytes: bytes, island_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Auth helpers
 # ---------------------------------------------------------------------------
+# The legacy dashboard login (secret key or /dashboard/oauth2) lives in Flask's signed cookie,
+# which the server can't revoke: logging out only clears this browser's copy. So it ends a fixed
+# time after login, whatever the cookie's own expiry says; that also bounds how long a session
+# from before a DASHBOARD_SECRET rotation keeps working.
+LEGACY_SESSION_MAX_AGE = 12 * 3600
+
+
 def _check_session():
     if not session.get("mod_logged_in"):
+        return False
+    logged_in_at = int(session.get("mod_logged_in_at") or 0)
+    if time.time() - logged_in_at > LEGACY_SESSION_MAX_AGE:
+        _clear_dashboard_session()
         return False
     user_id = session.get("discord_user_id")
     if not user_id:
@@ -1279,13 +1290,66 @@ def api_session():
     })
 
 
+# Failed secret-key logins, per client IP and in total. The secret is the master key (admin,
+# acting for any mod, OTA update), so guessing it must be slow: 5 misses per IP per 15 minutes,
+# and 50 across everyone (so rotating IPs doesn't help). Success clears that IP's count.
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_LOGIN_MAX_FAILS_PER_IP = 5
+_LOGIN_MAX_FAILS_TOTAL = 50
+_login_fails: dict[str, list[float]] = {}
+_login_fails_lock = threading.Lock()
+
+
+def _login_client_ip() -> str:
+    # Not X-Forwarded-For: its first entry is whatever the client sent. CF-Connecting-IP is set by
+    # Cloudflare (the API is only reachable through the tunnel); remote_addr is ProxyFix-resolved.
+    return (request.headers.get("CF-Connecting-IP") or "").strip() or request.remote_addr or ""
+
+
+def _secret_login_retry_after(ip: str) -> int:
+    """Seconds until this IP may try again, or 0."""
+    now = time.time()
+    with _login_fails_lock:
+        for key in list(_login_fails):
+            _login_fails[key] = [t for t in _login_fails[key] if now - t < _LOGIN_WINDOW_SECONDS]
+            if not _login_fails[key]:
+                del _login_fails[key]
+        mine = _login_fails.get(ip, [])
+        everyone = sorted(t for times in _login_fails.values() for t in times)
+    waits = []
+    if len(mine) >= _LOGIN_MAX_FAILS_PER_IP:
+        waits.append(mine[-_LOGIN_MAX_FAILS_PER_IP] + _LOGIN_WINDOW_SECONDS - now)
+    if len(everyone) >= _LOGIN_MAX_FAILS_TOTAL:
+        waits.append(everyone[-_LOGIN_MAX_FAILS_TOTAL] + _LOGIN_WINDOW_SECONDS - now)
+    return max(int(max(waits)) + 1, 1) if waits else 0
+
+
+def _secret_login_failed(ip: str) -> None:
+    with _login_fails_lock:
+        _login_fails.setdefault(ip, []).append(time.time())
+
+
+def _secret_login_succeeded(ip: str) -> None:
+    with _login_fails_lock:
+        _login_fails.pop(ip, None)
+
+
 @dashboard.route("/api/login", methods=["POST"])
 def api_login():
     """Secret-key login endpoint for a React dashboard."""
+    ip = _login_client_ip()
+    wait = _secret_login_retry_after(ip)
+    if wait:
+        resp = jsonify({"ok": False, "error": "Too many failed attempts. Try again later.", "code": "rate_limited"})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(wait)
+        return resp
     payload = request.get_json(silent=True) or {}
     secret = payload.get("secret") or request.form.get("secret", "")
     if secret and Config.DASHBOARD_SECRET and secrets.compare_digest(secret, Config.DASHBOARD_SECRET):
+        _secret_login_succeeded(ip)
         session["mod_logged_in"] = True
+        session["mod_logged_in_at"] = int(time.time())
         session["mod_role"] = "admin"
         session.permanent = True
         return jsonify({
@@ -1293,6 +1357,8 @@ def api_login():
             "role": "admin",
             "csrf_token": _csrf_token(),
         })
+    _secret_login_failed(ip)
+    logger.warning("Dashboard secret login failed from %s", ip)
     return jsonify({"ok": False, "error": "Invalid secret key"}), 401
 
 
@@ -1305,6 +1371,7 @@ def api_logout():
 
 def _clear_dashboard_session() -> None:
     session.pop("mod_logged_in",       None)
+    session.pop("mod_logged_in_at",    None)
     session.pop("mod_role",            None)
     session.pop("discord_user_id",     None)
     session.pop("discord_username",    None)
@@ -1479,6 +1546,7 @@ def oauth2_callback():
         pass  # Non-critical — display info is optional
 
     session["mod_logged_in"]      = True
+    session["mod_logged_in_at"]   = int(time.time())
     session["mod_role"]           = role
     session["discord_user_id"]    = discord_user_id
     session["discord_username"]   = discord_username
@@ -3846,6 +3914,9 @@ def api_island_delete(name):
 def api_island_upload_map(name):
     """Upload an island map image to Cloudflare R2 and store the URL."""
     island_id = name.lower()
+    # The app-wide body cap (flask_api MAX_CONTENT_LENGTH) is smaller than a map: raise it for this
+    # route only, before the form is parsed. Oversized bodies are refused while being read.
+    request.max_content_length = MAX_MAP_SIZE + 1024 * 1024
 
     if "map" not in request.files:
         return jsonify({"error": "No file part named 'map'"}), 400

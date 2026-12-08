@@ -282,6 +282,10 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = True
 app.config["SESSION_COOKIE_HTTPONLY"] = True
+# Request bodies over this are refused (413) while being read, before any handler buffers them.
+# The largest normal bodies are JSON lists (a full catalog collection is a few hundred KB); the
+# island map upload raises its own limit (dashboard.api_island_upload_map).
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 CORS(app, resources={r"/*": {"origins": Config.FRONTEND_ORIGINS}}, supports_credentials=True)
 
 # Register the mod-only web dashboard
