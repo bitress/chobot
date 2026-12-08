@@ -41,6 +41,9 @@ def _recent_reveals(island_clean: str, since: int, *columns):
             .order_by(RV.c.created_at.desc()).limit(40))
 from utils.helpers import clean_text
 from utils import island_access
+from utils.identity_events import (
+    WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED,
+)
 from utils.flight_matching import (
     LEGACY_TWO_IDENTITY_CUTOFF_UTC,
     LEGACY_TWO_IDENTITY_LIMIT,
@@ -88,6 +91,13 @@ WARN_EXPIRY_DAYS = 3
 RECENT_IDENTITY_WINDOW_SECONDS = 24 * 60 * 60
 IDENTITY_EVENT_NICKNAME_CHANGE = "nickname_change"
 IDENTITY_EVENT_MEMBER_JOIN = "member_join"
+# Saved-character changes made on the website (api.flask_api writes them on save)
+WEBSITE_IDENTITY_LABELS = {
+    WEBSITE_IGN_ADDED: "Added an IGN on the website",
+    WEBSITE_IGN_CHANGED: "Changed an IGN on the website",
+    WEBSITE_IGN_REMOVED: "Removed an IGN on the website",
+    WEBSITE_DEFAULT_CHANGED: "Changed their default IGN on the website",
+}
 MAX_HISTORY_ENTRIES = 10  # Max entries shown per section in !flighthistory
 MAX_DEBUG_CANDIDATES = 5  # Max closest-candidate entries shown in !fdebug
 
@@ -139,6 +149,13 @@ def summarize_recent_identity_events(events: list[dict], max_events: int = 5) ->
                 reasons.append("Recently joined server")
             new_name = _format_display_name_for_audit(event.get("new_display_name"))
             lines.append(f"**Recently joined server** {when}\nDisplay name: {new_name}")
+        elif event_type in WEBSITE_IDENTITY_LABELS:
+            if "Recent website IGN change" not in reasons:
+                reasons.append("Recent website IGN change")
+            old_raw, new_raw = event.get("old_display_name"), event.get("new_display_name")
+            change = (f"{_format_display_name_for_audit(old_raw)} -> {_format_display_name_for_audit(new_raw)}"
+                      if old_raw and new_raw else _format_display_name_for_audit(new_raw or old_raw))
+            lines.append(f"**{WEBSITE_IDENTITY_LABELS[event_type]}** {when}\n{change}")
         else:
             if "Recent identity activity" not in reasons:
                 reasons.append("Recent identity activity")
@@ -766,7 +783,11 @@ def _investigation_embed(visit_id: int, data: dict, claim_note: str | None = Non
             lines.append(f"Nickname `{ev.get('old') or '?'}` → `{ev.get('new') or '?'}` <t:{int(ev.get('at') or 0)}:R>")
         elif ev.get("type") == "member_join":
             lines.append(f"Joined the server <t:{int(ev.get('at') or 0)}:R>")
-    reveal = detail.get("dodo_reveal") or {}
+        elif ev.get("type") in WEBSITE_IDENTITY_LABELS:
+            old, new = ev.get("old"), ev.get("new")
+            change = f"`{old}` → `{new}`" if old and new else f"`{new or old or '?'}`"
+            lines.append(f"{WEBSITE_IDENTITY_LABELS[ev['type']]}: {change} <t:{int(ev.get('at') or 0)}:R>")
+    reveal =detail.get("dodo_reveal") or {}
     if reveal.get("checked"):
         if reveal.get("by_traveler"):
             lines.append(f"Dodo code: revealed by them <t:{int(reveal['by_traveler'].get('created_at') or 0)}:t>")
@@ -3230,7 +3251,7 @@ class FlightLoggerCog(commands.Cog):
             visit_id,
             "recent_identity_change",
             {
-                "reason": f"Recent nickname/join activity: {reason_text}",
+                "reason": f"Recent identity activity: {reason_text}",
                 "member": {"id": str(member.id), "name": member.display_name},
                 "identity_reasons": identity_reasons,
                 "identity_events": identity_events_for_detail(recent_identity_events),
@@ -3246,7 +3267,7 @@ class FlightLoggerCog(commands.Cog):
                 description=(
                     f"### <a:CampWarning:1172346431542140961> Recent Identity Activity\n"
                     f"Member {_format_user_for_embed(member)} matched this flight for **{destination_link}**, "
-                    f"but they have recent nickname/join activity.\n"
+                    f"but they have recent nickname, join or IGN activity.\n"
                     f"**Reason:** {reason_text}\n"
                     f"Use the buttons below to take action."
                 ),

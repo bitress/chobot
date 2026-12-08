@@ -49,7 +49,7 @@ from utils.db_models import (
     CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
     PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
     UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
-    UserTracker,
+    UserTracker, MemberIdentityEvent,
 )
 
 V = IslandVisit.__table__
@@ -6557,7 +6557,14 @@ def api_user_characters():
         now_iso = datetime.utcnow().isoformat()
         # Clear existing across all candidate alias IDs and replace with new state
         theirs = UserSavedCharacter.user_id.in_(cand_user_ids)
-        previous_igns = {clean_text(r[0]) for r in conn.run(select(UserSavedCharacter.ign).where(theirs)).fetchall()}
+        previous = [
+            {"id": r[0], "ign": r[1], "island": r[2], "is_default": bool(r[3])}
+            for r in conn.run(select(UserSavedCharacter.id, UserSavedCharacter.ign, UserSavedCharacter.island_name,
+                                     UserSavedCharacter.is_default).where(theirs)
+                              .order_by(UserSavedCharacter.is_default.desc(), UserSavedCharacter.updated_at.desc())).fetchall()
+        ]
+        previous_igns = {clean_text(c["ign"]) for c in previous}
+        saved: list[dict] = []
         conn.run(delete(UserSavedCharacter).where(theirs))
         for idx, item in enumerate(char_list[:3]):
             c_id = str(item.get("id") or f"char_{int(time.time()*1000)}_{idx}")
@@ -6574,8 +6581,12 @@ def api_user_characters():
                 "user_id": primary_uid, "id": c_id, "ign": ign, "island_name": island, "title": title,
                 "icon": icon, "is_default": is_def, "created_at": created_at, "updated_at": now_iso,
             }, key=["user_id", "id"]))
+            saved.append({"id": c_id, "ign": ign, "island": island, "is_default": bool(is_def)})
 
         conn.commit()
+
+        if auth_user:
+            _record_website_identity_events(conn, auth_user, previous, saved)
 
         if auth_user:
             new_igns = [
@@ -6598,6 +6609,32 @@ def api_user_characters():
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
     finally:
         conn.close()
+
+
+def _record_website_identity_events(conn, user: dict, previous: list[dict], saved: list[dict]) -> None:
+    """Log saved-character changes to member_identity_events, where flight-log triage reads them.
+
+    Keyed by Discord id like the bot's own events, so an account without Discord is not logged.
+    Best effort: the characters are already saved.
+    """
+    from utils.identity_events import diff_saved_characters
+    discord_id = str(user.get("discord_id") or user.get("user_id") or "").strip()
+    if not discord_id.isdigit():
+        return
+    events = diff_saved_characters(previous, saved)
+    if not events:
+        return
+    guild = str(Config.GUILD_ID or "").strip()
+    now = int(time.time())
+    try:
+        conn.run(insert(MemberIdentityEvent), [
+            {"user_id": int(discord_id), "guild_id": int(guild) if guild.isdigit() else None,
+             "event_type": kind, "old_display_name": old, "new_display_name": new, "created_at": now}
+            for kind, old, new in events
+        ])
+        conn.commit()
+    except Exception as exc:
+        logger.warning("Could not record website identity events for %s: %s", discord_id, exc)
 
 
 def _flag_banned_passport_igns(user: dict, igns: list[str]) -> None:
