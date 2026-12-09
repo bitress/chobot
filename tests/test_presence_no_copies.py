@@ -1,5 +1,7 @@
 """The roster reads passport facts live instead of copying them into presence rows, with the same output."""
 
+import json
+
 import pytest
 
 from utils import database
@@ -43,10 +45,11 @@ def api(tmp_path, monkeypatch):
     flask_api._privacy_cache.clear()
 
 
-def _passport(uid, handle, public, fruit):
+def _passport(uid, handle, public, fruit, visibility=None):
     conn = connect_db()
     conn.execute("INSERT INTO user_public_passports (user_id, username, is_public, show_character_and_island, "
-                 "native_fruit, updated_at) VALUES (%s, %s, %s, 1, %s, 'x')", (uid, handle, public, fruit))
+                 "native_fruit, profile_visibility, updated_at) VALUES (%s, %s, %s, 1, %s, %s, 'x')",
+                 (uid, handle, public, fruit, json.dumps(visibility) if visibility is not None else None))
     conn.commit()
     conn.close()
 
@@ -72,6 +75,14 @@ def test_roster_reads_passport_facts_live(api):
     conn.close()
     api.mod._invalidate_presence_cache()
     assert api.roster(BOB)["alice"]["nativeFruit"] == "Orange"
+
+
+def test_roster_honours_hidden_passport_fruit(api):
+    visibility = {"nativeFruit": False}
+    _passport(ALICE["user_id"], "alicepass", 1, "Cherry", visibility)
+    api.beat(ALICE, fruit="Cherry")
+
+    assert api.roster(BOB)["alice"]["nativeFruit"] == ""
 
 
 def test_subscribers_still_sort_ahead_of_members(api):

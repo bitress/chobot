@@ -729,6 +729,8 @@ def _define_tables() -> None:
         sa.Column('username', sa.String(length=255), nullable=False),
         sa.Column('is_public', sa.Integer(), server_default='0', nullable=False),
         sa.Column('show_character_and_island', sa.Integer(), server_default='1', nullable=False),
+        sa.Column('profile_visibility', sa.Text(), nullable=True),
+        sa.Column('featured_islands', sa.Text(), nullable=True),
         sa.Column('pronouns', sa.String(length=64), nullable=True),
         sa.Column('birth_day', sa.String(length=16), nullable=True),
         sa.Column('birth_month', sa.String(length=32), nullable=True),

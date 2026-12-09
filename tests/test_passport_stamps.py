@@ -1,4 +1,4 @@
-"""Passport stamps: daily streak rules, grace tickets, milestone stamps and frames."""
+"""Passport stamps: daily streak rules, grace tickets and milestone stamps."""
 
 from datetime import date, datetime, timedelta, timezone
 
@@ -86,7 +86,6 @@ def test_critter_wings_match_the_website_dataset():
     wings = ps.critter_categories()
     assert {k: len(v) for k, v in wings.items()} == {"fish": 80, "bugs": 80, "sea": 40}
     assert {s.goal for s in ps.STAMPS if s.metric in wings} == {80, 40}
-    assert all(s.frame in ps.FRAMES for s in ps.STAMPS if s.frame)
 
 
 # ── API ─────────────────────────────────────────────────────────────────────
@@ -129,7 +128,7 @@ def test_needs_sign_in(client):
     client.who["user"] = None
     assert client.get("/api/user/passport-stamps").status_code == 401
     assert client.post("/api/user/passport-stamps/check-in", json={}).status_code == 401
-    assert client.put("/api/user/passport-stamps/frame", json={"frame": None}).status_code == 401
+    assert client.put("/api/user/passport-stamps/frame", json={"frame": None}).status_code == 404
     client.who["user"] = {"user_id": "bot_system", "_internal_secret_auth": True}
     assert client.get("/api/user/passport-stamps").status_code == 401
 
@@ -138,7 +137,8 @@ def test_new_member_sees_an_empty_passport(client):
     body = client.get(f"/api/user/passport-stamps?date={_today()}").get_json()
     assert body["streak"]["status"] == "new" and body["streak"]["current"] == 0
     assert body["streak"]["graceTickets"] == 1 and len(body["streak"]["recent"]) == ps.RECENT_DAYS
-    assert all(not s["earned"] for s in body["stamps"]) and body["frames"]["equipped"] is None
+    assert all(not s["earned"] for s in body["stamps"])
+    assert "frames" not in body and all("frame" not in stamp for stamp in body["stamps"])
     assert client.get("/api/user/passport-stamps?date=1999-01-01").status_code == 400
 
 
@@ -258,17 +258,3 @@ def test_epoch_reads_every_stored_format():
     assert ps._epoch("2025-03-14T18:30:00.123456") == _ts("2025-03-14T18:30:00")
     assert ps._epoch(datetime(2025, 3, 14, 18, 30)) == _ts("2025-03-14T18:30:00")
     assert ps._epoch(None) is None and ps._epoch("soon") is None
-
-
-def test_frames_must_be_unlocked(client):
-    put = lambda f: client.put("/api/user/passport-stamps/frame", json={"frame": f})
-    assert put("nope").status_code == 400
-    assert put("leaf").status_code == 403
-
-    _sql("INSERT INTO user_achievements (user_id, achievement_id, earned_at) VALUES (%s, 'collector_100', 1)",
-         (USER["user_id"],))
-    assert put("leaf").get_json() == {"ok": True, "equipped": "leaf"}
-    body = client.get("/api/user/passport-stamps").get_json()
-    assert body["frames"]["equipped"] == "leaf"
-    assert {f["id"] for f in body["frames"]["available"] if f["unlocked"]} == {"leaf"}
-    assert put(None).get_json() == {"ok": True, "equipped": None}

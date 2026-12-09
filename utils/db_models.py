@@ -319,6 +319,8 @@ class UserPublicPassport(Base):
     username: Mapped[str] = mapped_column(String(255), nullable=False)
     is_public: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     show_character_and_island: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    profile_visibility: Mapped[str | None] = mapped_column(Text)
+    featured_islands: Mapped[str | None] = mapped_column(Text)
     pronouns: Mapped[str | None] = mapped_column(String(64))
     birth_day: Mapped[str | None] = mapped_column(String(16))
     birth_month: Mapped[str | None] = mapped_column(String(32))

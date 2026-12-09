@@ -1,8 +1,7 @@
-"""Passport stamps API: daily check-in streak, milestone stamps and passport frames.
+"""Passport stamps API: daily check-in streak and milestone stamps.
 
-    GET /api/user/passport-stamps?date=YYYY-MM-DD    streak, recent days, stamps, frames (awards any now due)
+    GET /api/user/passport-stamps?date=YYYY-MM-DD    streak, recent days and stamps (awards any now due)
     POST /api/user/passport-stamps/check-in           {"date": "YYYY-MM-DD"} stamp today's passport
-    PUT /api/user/passport-stamps/frame               {"frame": "<id>" | null} equip an unlocked frame
 
 `date` is the member's local calendar date; it must be within a day of the server's UTC date.
 Rules and storage live in utils/passport_stamps.py.
@@ -90,8 +89,7 @@ def post_check_in():
     conn = connect_db()
     try:
         result = ps.check_in(conn, uid, today)
-        _, frame = ps.load_streak(conn, uid)
-        payload, new = ps.refresh(conn, uid, _order_ids(user, uid), today, result.streak, frame)
+        payload, new = ps.refresh(conn, uid, _order_ids(user, uid), today, result.streak)
         conn.commit()
     except Exception as exc:
         logger.warning("Passport check-in failed for %s: %s", uid, exc)
@@ -106,29 +104,3 @@ def post_check_in():
         "newStamps": [s.id for s in new],
     })
     return jsonify(payload)
-
-
-@passport_stamps_bp.put("/frame")
-def put_frame():
-    user, uid = _member()
-    if not user:
-        return _unauthorized()
-    if not request.is_json:
-        return jsonify({"ok": False, "error": "JSON body required"}), 415
-    data = request.get_json(silent=True) or {}
-    frame = data.get("frame")
-    if frame is not None and (not isinstance(frame, str) or frame not in ps.FRAMES):
-        return jsonify({"ok": False, "error": "Unknown frame"}), 400
-
-    conn = connect_db()
-    try:
-        if frame is not None and frame not in ps.unlocked_frames(ps.earned_stamps(conn, uid)):
-            return jsonify({"ok": False, "error": "Earn the matching stamp to unlock this frame"}), 403
-        ps.set_frame(conn, uid, frame)
-        conn.commit()
-    except Exception as exc:
-        logger.warning("Passport frame update failed for %s: %s", uid, exc)
-        return jsonify({"ok": False, "error": "Could not change your frame"}), 500
-    finally:
-        conn.close()
-    return jsonify({"ok": True, "equipped": frame})

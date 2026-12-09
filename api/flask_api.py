@@ -48,8 +48,8 @@ from utils.db_models import (
     WebsiteLoginEvent,
     CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
     PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
-    UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
-    UserTracker, MemberIdentityEvent, OrderRating,
+    UserAchievement, UserInAppNotification, UserOnlinePresence, UserPocketState,
+    UserPublicPassport, UserSavedCharacter, UserTracker, MemberIdentityEvent, OrderRating,
     UserOnlinePresence,
 )
 
@@ -7328,6 +7328,194 @@ def _passport_derived(conn, user_id: str) -> dict:
     }
 
 
+_PASSPORT_VISIBILITY_FIELDS = (
+    "pronouns", "birthday", "nativeFruit", "favouriteColour", "favouriteSong", "country",
+    "language", "personality", "hobbies", "favouriteShowsFilms", "aboutYou", "favouriteVillagers",
+    "featuredItems", "showcase", "favoriteIslands",
+)
+_PASSPORT_NEW_SECTION_FIELDS = frozenset({"showcase", "favoriteIslands"})
+
+
+def _strip_featured_items_meta(raw: str) -> str:
+    """Keep skin and pattern metadata while removing concealed item names from the public response."""
+    marker = "[vibe:"
+    start = raw.find(marker)
+    while start >= 0:
+        end = raw.find("]", start + len(marker))
+        if end < 0:
+            break
+        params = urllib.parse.parse_qs(
+            raw[start + len(marker):end].replace(";", "&"),
+            keep_blank_values=True,
+        )
+        parts = [
+            f"{key}={urllib.parse.quote(params[key][0], safe='')}"
+            for key in ("skin", "pat")
+            if params.get(key)
+        ]
+        replacement = f"{marker}{';'.join(parts)}]" if parts else ""
+        raw = raw[:start] + replacement + raw[end + 1:]
+        start = raw.find(marker, start + len(replacement))
+    return raw
+
+
+def _passport_vibe_metadata(raw: str) -> dict:
+    metadata = {"featuredItems": []}
+    marker = "[vibe:"
+    start = raw.find(marker)
+    if start < 0:
+        return metadata
+    end = raw.find("]", start + len(marker))
+    if end < 0:
+        return metadata
+    params = urllib.parse.parse_qs(raw[start + len(marker):end].replace(";", "&"))
+    if params.get("skin"):
+        metadata["passportSkin"] = params["skin"][0]
+    if params.get("pat"):
+        metadata["passportPattern"] = params["pat"][0]
+    if params.get("items"):
+        metadata["featuredItems"] = [item for item in params["items"][0].split(",") if item][:3]
+    return metadata
+
+
+def _passport_visibility(raw, default_visible: bool = True) -> dict[str, bool]:
+    """Keep legacy profile fields visible while leaving newly added sections opt-in."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = None
+    if not isinstance(raw, dict):
+        return {
+            field: default_visible and field not in _PASSPORT_NEW_SECTION_FIELDS
+            for field in _PASSPORT_VISIBILITY_FIELDS
+        }
+    return {field: raw.get(field) is True for field in _PASSPORT_VISIBILITY_FIELDS}
+
+
+def _passport_showcase(conn, user_id: str) -> dict[str, int]:
+    """Return only aggregate counts; individual collection, critter and stamp records stay private."""
+    from utils import user_items
+    collection_count = user_items.count(conn, user_id, user_items.COLLECTION)
+    critter_count = conn.run(
+        select(func.count(func.distinct(func.lower(UserCaughtCritter.critter_name))))
+        .where(UserCaughtCritter.user_id == user_id)
+    ).scalar() or 0
+    stamp_count = conn.run(
+        select(func.count(func.distinct(UserAchievement.achievement_id)))
+        .where(UserAchievement.user_id == user_id)
+    ).scalar() or 0
+    return {
+        "collectionCount": int(collection_count),
+        "critterCount": int(critter_count),
+        "stampCount": int(stamp_count),
+    }
+
+
+def _passport_island_ids(raw) -> list[str]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(raw, list):
+        return []
+    ids = []
+    seen = set()
+    for entry in raw:
+        value = entry.get("id") if isinstance(entry, dict) else entry
+        island_id = str(value or "").strip().lower()[:64]
+        if island_id and island_id not in seen:
+            seen.add(island_id)
+            ids.append(island_id)
+        if len(ids) == 3:
+            break
+    return ids
+
+
+def _passport_favorite_island_ids(conn, user_id: str, raw) -> list[str]:
+    selected_ids = _passport_island_ids(raw)
+    if not selected_ids:
+        return []
+    favorite_ids = {
+        str(row["island_id"] or "").strip().lower()
+        for row in conn.run(
+            select(UserFavoriteIsland.island_id).where(UserFavoriteIsland.user_id == user_id)
+        ).fetchall()
+    }
+    return [island_id for island_id in selected_ids if island_id in favorite_ids]
+
+
+def _passport_featured_islands(conn, user_id: str, raw) -> list[dict[str, str]]:
+    selected_ids = _passport_favorite_island_ids(conn, user_id, raw)
+    if not selected_ids:
+        return []
+    rows = conn.run(
+        select(
+            Island.id, Island.name, Island.display_name, Island.cat, Island.type,
+            Island.required_roles, Island.is_visible,
+        ).where(func.lower(Island.id).in_(selected_ids))
+    ).fetchall()
+    by_id = {str(row["id"] or "").lower(): row for row in rows}
+
+    featured = []
+    for island_id in selected_ids:
+        row = by_id.get(island_id)
+        if not row or (row["is_visible"] is not None and not bool(row["is_visible"])):
+            continue
+        category = str(row["cat"] or "public").strip().lower()
+        island_type = str(row["type"] or "").strip()
+        island_name = str(row["name"] or "")
+        if category != "public" or _is_member_island(category, island_type, island_name):
+            continue
+        if island_type.lower() in {"order", "order island"}:
+            continue
+        try:
+            raw_roles = json.loads(row["required_roles"] or "[]")
+        except (TypeError, ValueError):
+            raw_roles = []
+        if _effective_island_required_roles(category, raw_roles, island_type, island_name):
+            continue
+        featured.append({
+            "id": str(row["id"]),
+            "name": str(row["display_name"] or row["name"] or row["id"]),
+        })
+    return featured[:3]
+
+
+def _hide_private_passport_fields(passport: dict, visibility: dict[str, bool]) -> None:
+    field_map = {
+        "pronouns": ("pronouns",),
+        "birthday": ("birthDay", "birthMonth"),
+        "nativeFruit": ("nativeFruit",),
+        "favouriteColour": ("favouriteColour",),
+        "favouriteSong": ("favouriteSong",),
+        "country": ("country",),
+        "language": ("language",),
+        "personality": ("personality",),
+        "hobbies": ("hobbies",),
+        "favouriteShowsFilms": ("favouriteShowsFilms",),
+        "aboutYou": ("aboutYou",),
+        "favouriteVillagers": ("favouriteVillagers",),
+        "featuredItems": ("featuredItems",),
+        "showcase": ("showcase",),
+        "favoriteIslands": ("featuredIslands",),
+    }
+    for visibility_field, passport_fields in field_map.items():
+        if not visibility.get(visibility_field, True):
+            for passport_field in passport_fields:
+                if visibility_field in _PASSPORT_NEW_SECTION_FIELDS:
+                    passport.pop(passport_field, None)
+                elif passport_field in ("favouriteVillagers", "featuredItems"):
+                    passport[passport_field] = []
+                else:
+                    passport[passport_field] = ""
+            if visibility_field == "featuredItems":
+                passport["favouriteShowsFilms"] = _strip_featured_items_meta(
+                    str(passport.get("favouriteShowsFilms") or "")
+                )
+
+
 def _handle_problem(conn, handle: str, user_id: str) -> tuple[str, int] | None:
     """Why this public handle can't be used by this user, as (message, http status), or None if fine."""
     PP = UserPublicPassport
@@ -7395,26 +7583,34 @@ def api_user_passport():
             row = conn.run(select(PP).where(PP.c.user_id == user_id)).fetchone()
 
             if not row:
-                return jsonify({"ok": True, "passport": None})
+                response = {"ok": True, "passport": None}
+                if auth_user:
+                    response["showcase"] = _passport_showcase(conn, user_id)
+                return jsonify(response)
 
+            visibility = _passport_visibility(row["profile_visibility"])
             passport = {
                 "username": row["username"],
                 "isPublic": bool(row["is_public"]),
                 "showCharacterAndIsland": bool(row["show_character_and_island"]),
+                "profileVisibility": visibility,
                 "pronouns": row["pronouns"] or "",
-                "birthDay": row["birth_day"] or "1",
-                "birthMonth": row["birth_month"] or "January",
-                "nativeFruit": row["native_fruit"] or "Apple",
-                "favouriteColour": row["favourite_colour"] or "#37b06d",
-                "favouriteSong": row["favourite_song"] or "K.K. Cruisin'",
-                "country": row["country"] or "Island Paradise",
-                "language": row["language"] or "English",
-                "personality": row["personality"] or "Normal",
+                "birthDay": row["birth_day"] or "",
+                "birthMonth": row["birth_month"] or "",
+                "nativeFruit": row["native_fruit"] or "",
+                "favouriteColour": row["favourite_colour"] or "",
+                "favouriteSong": row["favourite_song"] or "",
+                "country": row["country"] or "",
+                "language": row["language"] or "",
+                "personality": row["personality"] or "",
                 "hobbies": row["hobbies"] or "",
                 "favouriteShowsFilms": row["favourite_shows_films"] or "",
                 "aboutYou": row["about_you"] or "",
                 "favouriteVillagers": json.loads(row["favourite_villagers"] or "[]"),
+                **_passport_vibe_metadata(row["favourite_shows_films"] or ""),
                 **_passport_derived(conn, user_id),
+                "showcase": _passport_showcase(conn, user_id),
+                "featuredIslands": _passport_featured_islands(conn, user_id, row["featured_islands"]),
                 "updatedAt": row["updated_at"],
             }
             return jsonify({"ok": True, "passport": passport})
@@ -7432,25 +7628,41 @@ def api_user_passport():
             return jsonify({"ok": False, "success": False, "error": problem[0]}), problem[1]
         is_pub = 1 if bool(p.get("isPublic") or p.get("is_public")) else 0
         show_char = 1 if bool(p.get("showCharacterAndIsland", p.get("show_character_and_island", True))) else 0
+        visibility_input = p.get("profileVisibility", p.get("profile_visibility"))
+        if visibility_input is None:
+            existing_visibility = conn.run(
+                select(UserPublicPassport.profile_visibility).where(UserPublicPassport.user_id == user_id)
+            ).scalar()
+            visibility = _passport_visibility(existing_visibility)
+        else:
+            visibility = _passport_visibility(visibility_input, default_visible=False)
         pronouns = str(p.get("pronouns") or "")[:40]
-        b_day = str(p.get("birthDay") or p.get("birth_day") or "1")[:5]
-        b_month = str(p.get("birthMonth") or p.get("birth_month") or "January")[:20]
-        fruit = str(p.get("nativeFruit") or p.get("native_fruit") or "Apple")[:20]
-        colour = str(p.get("favouriteColour") or p.get("favourite_colour") or "#37b06d")[:20]
-        song = str(p.get("favouriteSong") or p.get("favourite_song") or "K.K. Cruisin'")[:60]
-        country = str(p.get("country") or "Island Paradise")[:60]
-        lang = str(p.get("language") or "English")[:40]
-        personality = str(p.get("personality") or "Normal")[:30]
+        b_day = str(p.get("birthDay") or p.get("birth_day") or "")[:5]
+        b_month = str(p.get("birthMonth") or p.get("birth_month") or "")[:20]
+        fruit = str(p.get("nativeFruit") or p.get("native_fruit") or "")[:20]
+        colour = str(p.get("favouriteColour") or p.get("favourite_colour") or "")[:20]
+        song = str(p.get("favouriteSong") or p.get("favourite_song") or "")[:60]
+        country = str(p.get("country") or "")[:60]
+        lang = str(p.get("language") or "")[:40]
+        personality = str(p.get("personality") or "")[:30]
         hobbies = str(p.get("hobbies") or "")[:120]
         shows = str(p.get("favouriteShowsFilms") or p.get("favourite_shows_films") or "")[:120]
         about = str(p.get("aboutYou") or p.get("about_you") or "")[:200]
         villagers = json.dumps(p.get("favouriteVillagers") or p.get("favourite_villagers") or [])
+        featured_islands_input = p.get("featuredIslands", p.get("featured_islands"))
+        if featured_islands_input is None:
+            featured_islands_input = conn.run(
+                select(UserPublicPassport.featured_islands).where(UserPublicPassport.user_id == user_id)
+            ).scalar()
+        featured_island_ids = _passport_favorite_island_ids(conn, user_id, featured_islands_input)
         # Avatar, tier and character are not saved: they are read from the account when shown
         now_iso = datetime.utcnow().isoformat()
 
         conn.run(upsert(UserPublicPassport, {
             "user_id": user_id, "username": uname, "is_public": is_pub,
-            "show_character_and_island": show_char, "pronouns": pronouns,
+            "show_character_and_island": show_char, "profile_visibility": json.dumps(visibility),
+            "featured_islands": json.dumps(featured_island_ids),
+            "pronouns": pronouns,
             "birth_day": b_day, "birth_month": b_month, "native_fruit": fruit,
             "favourite_colour": colour, "favourite_song": song, "country": country,
             "language": lang, "personality": personality, "hobbies": hobbies,
@@ -7458,6 +7670,7 @@ def api_user_passport():
             "favourite_villagers": villagers, "updated_at": now_iso,
         }, key=["user_id"]))
         conn.commit()
+        _invalidate_presence_cache()
 
         return jsonify({
             "ok": True,
@@ -7466,6 +7679,7 @@ def api_user_passport():
                 "username": uname,
                 "isPublic": bool(is_pub),
                 "showCharacterAndIsland": bool(show_char),
+                "profileVisibility": visibility,
                 "pronouns": pronouns,
                 "birthDay": b_day,
                 "birthMonth": b_month,
@@ -7479,7 +7693,10 @@ def api_user_passport():
                 "favouriteShowsFilms": shows,
                 "aboutYou": about,
                 "favouriteVillagers": json.loads(villagers),
+                **_passport_vibe_metadata(shows),
                 **_passport_derived(conn, user_id),
+                "showcase": _passport_showcase(conn, user_id),
+                "featuredIslands": _passport_featured_islands(conn, user_id, featured_island_ids),
                 "updatedAt": now_iso,
             }
         })
@@ -7515,6 +7732,7 @@ def api_public_passport_get(username: str):
         is_owner = str(row["user_id"]) in owner_ids
         if not bool(row["is_public"]) and not is_owner:
             return jsonify({"error": "This profile is private", "isPrivate": True}), 403
+        visibility = _passport_visibility(row["profile_visibility"])
         derived = _passport_derived(conn, str(row["user_id"]))
         if not bool(row["show_character_and_island"]) and not is_owner:
             derived["primaryIgn"] = derived["primaryIsland"] = ""
@@ -7524,22 +7742,37 @@ def api_public_passport_get(username: str):
             "isPublic": bool(row["is_public"]),
             "showCharacterAndIsland": bool(row["show_character_and_island"]),
             "pronouns": row["pronouns"] or "",
-            "birthDay": row["birth_day"] or "1",
-            "birthMonth": row["birth_month"] or "January",
-            "nativeFruit": row["native_fruit"] or "Apple",
-            "favouriteColour": row["favourite_colour"] or "#37b06d",
-            "favouriteSong": row["favourite_song"] or "K.K. Cruisin'",
-            "country": row["country"] or "Island Paradise",
-            "language": row["language"] or "English",
-            "personality": row["personality"] or "Normal",
+            "birthDay": row["birth_day"] or "",
+            "birthMonth": row["birth_month"] or "",
+            "nativeFruit": row["native_fruit"] or "",
+            "favouriteColour": row["favourite_colour"] or "",
+            "favouriteSong": row["favourite_song"] or "",
+            "country": row["country"] or "",
+            "language": row["language"] or "",
+            "personality": row["personality"] or "",
             "hobbies": row["hobbies"] or "",
             "favouriteShowsFilms": row["favourite_shows_films"] or "",
             "aboutYou": row["about_you"] or "",
             "favouriteVillagers": json.loads(row["favourite_villagers"] or "[]"),
+            **_passport_vibe_metadata(row["favourite_shows_films"] or ""),
             **derived,
             "isOwner": bool(is_owner),
             "updatedAt": row["updated_at"],
         }
+        if is_owner:
+            passport["profileVisibility"] = visibility
+            passport["showcase"] = _passport_showcase(conn, str(row["user_id"]))
+            passport["featuredIslands"] = _passport_featured_islands(
+                conn, str(row["user_id"]), row["featured_islands"]
+            )
+        else:
+            _hide_private_passport_fields(passport, visibility)
+            if visibility.get("showcase"):
+                passport["showcase"] = _passport_showcase(conn, str(row["user_id"]))
+            if visibility.get("favoriteIslands"):
+                passport["featuredIslands"] = _passport_featured_islands(
+                    conn, str(row["user_id"]), row["featured_islands"]
+                )
         return jsonify({"ok": True, "passport": passport})
     except Exception as exc:
         logger.warning("Error fetching public passport for %s: %s", clean_uname, exc)
@@ -7556,8 +7789,8 @@ def api_public_passport_get(username: str):
 # avatar, role and tier columns are a snapshot of that tab's live session (refreshed from Discord),
 # not copies of stored account data. Visitors' IP addresses are not stored. Whether the member has
 # a public passport, and that passport's native fruit, are read from user_public_passports when the
-# roster is built. native_fruit here is only what a guest's browser sends (members' and hidden
-# members' browsers send their own passport's), and is_subscriber is sub_tier > 0.
+# roster is built. native_fruit here is only what a guest's browser sends; public members use their saved
+# passport fruit, and a member who hides that field gets no fruit value in the roster.
 
 
 WAVE_TTL_SECONDS = 120
@@ -8450,6 +8683,7 @@ def api_presence_online():
         passport_handles: dict[str, str] = {}
         # A public passport's native fruit (a private passport's stays private)
         passport_fruits: dict[str, str] = {}
+        passport_hidden_fruits: set[str] = set()
         member_ids = sorted({str(r.get("user_id")) for r in people if r.get("user_id") and not r.get("is_guest")})
         if signed_in and member_ids:
             try:
@@ -8457,17 +8691,28 @@ def api_presence_online():
                     chunk = member_ids[i:i + 500]
                     PP = UserPublicPassport
                     for row in conn.run(
-                        select(PP.user_id, PP.username, PP.is_public, PP.native_fruit).where(PP.user_id.in_(list(chunk)))
+                        select(PP.user_id, PP.username, PP.is_public, PP.native_fruit, PP.profile_visibility)
+                        .where(PP.user_id.in_(list(chunk)))
                     ).fetchall():
                         if int(row["is_public"] or 0):
-                            passport_handles[str(row["user_id"])] = str(row["username"])
-                            if row["native_fruit"]:
-                                passport_fruits[str(row["user_id"])] = str(row["native_fruit"])
+                            uid = str(row["user_id"])
+                            passport_handles[uid] = str(row["username"])
+                            if _passport_visibility(row["profile_visibility"])["nativeFruit"]:
+                                if row["native_fruit"]:
+                                    passport_fruits[uid] = str(row["native_fruit"])
+                            else:
+                                passport_hidden_fruits.add(uid)
             except Exception as handle_err:
                 logger.debug("[Presence] Passport lookup failed: %s", handle_err)
 
         def to_resident(r: dict) -> dict:
             minutes_ago = max(0, int((now - (r["created_at"] or now)) / 60))
+            user_id = str(r.get("user_id") or "")
+            native_fruit = (
+                ""
+                if user_id in passport_hidden_fruits
+                else passport_fruits.get(user_id) or r["native_fruit"] or "Peach"
+            )
             is_self = (bool(viewer_session) and r["session_id"] == viewer_session) or (
                 bool(viewer_uid) and str(r.get("user_id") or "") == viewer_uid
             )
@@ -8479,7 +8724,7 @@ def api_presence_online():
                 "avatarUrl": r["avatar_url"] or "https://acnhcdn.com/latest/NpcIcon/der00.png",
                 "ign": r["ign"] or "",
                 "islandName": r["island_name"] or "",
-                "nativeFruit": passport_fruits.get(str(r.get("user_id") or "")) or r["native_fruit"] or "Peach",
+                "nativeFruit": native_fruit,
                 "role": r["role"] or "resident",
                 "status": r["status"] or "online",
                 "currentActivity": r["current_activity"] or "Browsing ChoPaeng",

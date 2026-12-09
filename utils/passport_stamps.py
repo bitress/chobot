@@ -5,7 +5,6 @@ and shows the streak and stamps on /me. Everything is decided here, on the serve
 
     user_checkins            one row per stamped day (unique per member and day); the streak, its
                              totals and the grace tickets are replayed from these (replay_streak)
-    user_settings            the equipped frame (passport_frame)
     user_achievements        stamps earned, kept forever once earned
 
 Streak rules
@@ -53,12 +52,6 @@ _CRITTER_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 # ── Catalog ─────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
-class Frame:
-    id: str
-    label: str
-
-
-@dataclass(frozen=True)
 class Stamp:
     id: str
     title: str
@@ -67,32 +60,19 @@ class Stamp:
     color: str         # stamp art colour name the website maps to a palette
     metric: str        # which number this stamp counts
     goal: int
-    frame: str | None = None   # passport frame this stamp unlocks
 
-
-FRAMES: dict[str, Frame] = {f.id: f for f in (
-    Frame("dodo", "Dodo Airlines"),
-    Frame("leaf", "Leaf"),
-    Frame("gold", "Golden"),
-    Frame("ocean", "Ocean"),
-    Frame("meadow", "Meadow"),
-    Frame("coral", "Coral reef"),
-    Frame("sunrise", "Sunrise"),
-    Frame("starry", "Starry night"),
-    Frame("rainbow", "Rainbow"),
-)}
 
 STAMPS: tuple[Stamp, ...] = (
     Stamp("first_flight", "First flight", "Complete your first order.", "plane-departure", "sky", "orders", 1),
-    Stamp("frequent_flyer", "Frequent flyer", "Complete 10 orders.", "plane", "sky", "orders", 10, "dodo"),
-    Stamp("collector_100", "Collector", "Collect 100 items.", "box-open", "leaf", "collection", 100, "leaf"),
-    Stamp("collector_1000", "Curator", "Collect 1,000 items.", "crown", "gold", "collection", 1000, "gold"),
-    Stamp("museum_fish", "Fish wing", "Catch every fish.", "fish", "sea", "fish", 80, "ocean"),
-    Stamp("museum_bugs", "Bug wing", "Catch every bug.", "bug", "leaf", "bugs", 80, "meadow"),
-    Stamp("museum_sea", "Deep sea wing", "Catch every sea creature.", "water", "coral", "sea", 40, "coral"),
-    Stamp("streak_7", "Week of stamps", "Stamp your passport 7 days in a row.", "fire", "sun", "streak", 7, "sunrise"),
-    Stamp("streak_30", "Island regular", "Stamp your passport 30 days in a row.", "fire-flame-curved", "sun", "streak", 30, "starry"),
-    Stamp("streak_100", "Resident legend", "Stamp your passport 100 days in a row.", "star", "gold", "streak", 100, "rainbow"),
+    Stamp("frequent_flyer", "Frequent flyer", "Complete 10 orders.", "plane", "sky", "orders", 10),
+    Stamp("collector_100", "Collector", "Collect 100 items.", "box-open", "leaf", "collection", 100),
+    Stamp("collector_1000", "Curator", "Collect 1,000 items.", "crown", "gold", "collection", 1000),
+    Stamp("museum_fish", "Fish wing", "Catch every fish.", "fish", "sea", "fish", 80),
+    Stamp("museum_bugs", "Bug wing", "Catch every bug.", "bug", "leaf", "bugs", 80),
+    Stamp("museum_sea", "Deep sea wing", "Catch every sea creature.", "water", "coral", "sea", 40),
+    Stamp("streak_7", "Week of stamps", "Stamp your passport 7 days in a row.", "fire", "sun", "streak", 7),
+    Stamp("streak_30", "Island regular", "Stamp your passport 30 days in a row.", "fire-flame-curved", "sun", "streak", 30),
+    Stamp("streak_100", "Resident legend", "Stamp your passport 100 days in a row.", "star", "gold", "streak", 100),
 )
 STAMPS_BY_ID = {s.id: s for s in STAMPS}
 
@@ -248,17 +228,15 @@ def _to_day(value: Any) -> date | None:
         return None
 
 
-def load_streak(conn, user_id: str) -> tuple[Streak, str | None]:
-    """(streak, equipped frame id) for a member; defaults when they have never stamped."""
-    from utils import user_settings
-
+def load_streak(conn, user_id: str) -> Streak:
+    """Load a member's check-in history and replay its streak."""
     rows = conn.run(select(UserCheckin.day, UserCheckin.is_grace).where(UserCheckin.user_id == user_id)).fetchall()
-    return replay_streak((r[0], r[1]) for r in rows), user_settings.passport_frame(conn, user_id)
+    return replay_streak((r[0], r[1]) for r in rows)
 
 
 def check_in(conn, user_id: str, day: date) -> CheckinResult:
     """Stamp `day`. The unique (user_id, day) row makes a double tap or second tab a no-op. Caller commits."""
-    streak, _ = load_streak(conn, user_id)
+    streak = load_streak(conn, user_id)
     if streak.last_day is not None and day <= streak.last_day:
         return CheckinResult(streak, checked_in=False)
 
@@ -423,17 +401,6 @@ def award_stamps(conn, user_id: str, metrics: dict[str, int], earned: dict[str, 
     return new
 
 
-def unlocked_frames(earned: dict[str, int]) -> list[str]:
-    return [s.frame for s in STAMPS if s.frame and s.id in earned]
-
-
-def set_frame(conn, user_id: str, frame: str | None) -> None:
-    """Equip a frame (or None to remove it). Caller has checked the member unlocked it, and commits."""
-    from utils import user_settings
-
-    user_settings.set_passport_frame(conn, user_id, frame)
-
-
 def notify_new_stamps(user_id: str, stamps: list[Stamp]) -> None:
     """One bell notice for the stamps just earned. Call after committing: it opens its own connection."""
     if not stamps:
@@ -444,7 +411,7 @@ def notify_new_stamps(user_id: str, stamps: list[Stamp]) -> None:
         if len(stamps) == 1:
             s = stamps[0]
             title = f"New passport stamp: {s.title}"
-            body = s.description + (f" You unlocked the {FRAMES[s.frame].label} passport frame." if s.frame else "")
+            body = s.description
         else:
             title = f"{len(stamps)} new passport stamps"
             body = ", ".join(s.title for s in stamps) + ". See them on your passport."
@@ -455,10 +422,9 @@ def notify_new_stamps(user_id: str, stamps: list[Stamp]) -> None:
 
 # ── Response ────────────────────────────────────────────────────────────────
 
-def build_payload(conn, user_id: str, today: date, streak: Streak, frame: str | None,
+def build_payload(conn, user_id: str, today: date, streak: Streak,
                   metrics: dict[str, int], earned: dict[str, int]) -> dict[str, Any]:
     status, shown = streak_status(streak, today)
-    unlocked = unlocked_frames(earned)
     return {
         "ok": True,
         "today": today.isoformat(),
@@ -484,24 +450,18 @@ def build_payload(conn, user_id: str, today: date, streak: Streak, frame: str | 
                 "progress": min(metrics.get(s.metric, 0), s.goal),
                 "earned": s.id in earned,
                 "earnedAt": earned.get(s.id),
-                "frame": s.frame,
             }
             for s in STAMPS
         ],
-        "frames": {
-            "available": [{"id": f.id, "label": f.label, "unlocked": f.id in unlocked} for f in FRAMES.values()],
-            # A frame whose stamp is somehow gone is not shown.
-            "equipped": frame if frame in unlocked else None,
-        },
     }
 
 
 def refresh(conn, user_id: str, order_user_ids: list[str], today: date,
-            streak: Streak | None = None, frame: str | None = None) -> tuple[dict[str, Any], list[Stamp]]:
+            streak: Streak | None = None) -> tuple[dict[str, Any], list[Stamp]]:
     """Award any stamps now due and build the response. Caller commits, then calls notify_new_stamps."""
     if streak is None:
-        streak, frame = load_streak(conn, user_id)
+        streak = load_streak(conn, user_id)
     metrics = gather_metrics(conn, user_id, order_user_ids, streak)
     earned = earned_stamps(conn, user_id)
     new = award_stamps(conn, user_id, metrics, earned, order_user_ids)
-    return build_payload(conn, user_id, today, streak, frame, metrics, earned), new
+    return build_payload(conn, user_id, today, streak, metrics, earned), new
