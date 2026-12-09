@@ -1,4 +1,4 @@
-"""/api/user/preferences: the website's Festive effects switch, saved to the member's account."""
+"""/api/user/preferences: website preferences saved to the member's account."""
 
 import pytest
 
@@ -17,7 +17,9 @@ def client(monkeypatch):
 
 
 def test_unset_until_chosen_and_needs_sign_in(client):
-    assert client.get("/api/user/preferences").get_json() == {"ok": True, "festive_effects": None}
+    assert client.get("/api/user/preferences").get_json() == {
+        "ok": True, "festive_effects": None, "ui_language": None,
+    }
     client.who["user"] = None
     assert client.get("/api/user/preferences").status_code == 401
     assert client.put("/api/user/preferences", json={"festive_effects": False}).status_code == 401
@@ -37,8 +39,22 @@ def test_put_validates_and_ignores_other_keys(client):
     assert client.put("/api/user/preferences", json=["festive_effects"]).status_code == 400
     assert client.put("/api/user/preferences", json={"festive_effects": "off"}).status_code == 400
     assert client.put("/api/user/preferences", json={"festive_effects": 0}).status_code == 400
+    assert client.put("/api/user/preferences", json={"ui_language": "xx"}).status_code == 400
+    assert client.put("/api/user/preferences", json={"ui_language": 1}).status_code == 400
     # A PUT without the key leaves the saved choice alone
     assert client.put("/api/user/preferences", json={}).get_json()["festive_effects"] is False
+
+
+def test_saves_ui_language_and_preserves_other_preferences(client):
+    from utils import user_settings
+
+    response = client.put("/api/user/preferences", json={"ui_language": "jPja"})
+    assert response.status_code == 200
+    assert response.get_json()["ui_language"] == "jPja"
+    assert client.get("/api/user/preferences").get_json()["ui_language"] == "jPja"
+    assert user_settings.ui_language(USER["user_id"]) == "jPja"
+
+    assert client.put("/api/user/preferences", json={"festive_effects": False}).get_json()["ui_language"] == "jPja"
 
 
 def test_shares_the_row_with_other_settings(client):

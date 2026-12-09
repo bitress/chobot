@@ -767,6 +767,7 @@ def _define_tables() -> None:
         sa.Column('order_rules_accepted_at', sa.String(length=64), nullable=True),
         sa.Column('hide_presence', sa.Integer(), server_default='0', nullable=False),
         sa.Column('catalog_language', sa.String(length=16), nullable=True),
+        sa.Column('ui_language', sa.String(length=16), nullable=True),
         sa.Column('passport_frame', sa.String(length=32), nullable=True),
         sa.Column('updated_at', sa.BigInteger(), server_default='0', nullable=False),
         sa.PrimaryKeyConstraint('user_id')

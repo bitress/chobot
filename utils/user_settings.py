@@ -1,4 +1,4 @@
-"""One row of settings per user id: rule acceptances, Who's online privacy, catalog language,
+"""One row of settings per user id: rule acceptances, Who's online privacy, catalog and UI languages,
 passport frame, festive effects.
 
 Replaces one-row-per-user tables, whose rows are copied in once and the old tables then
@@ -205,6 +205,21 @@ def set_catalog_language(user_id, language: str) -> None:
     with connect_db() as conn:
         _ensure(conn)
         _set(conn, user_id, "catalog_language", language)
+        conn.commit()
+
+
+# ── UI language ───────────────────────────────────────────────────────────────
+
+def ui_language(user_id) -> Optional[str]:
+    with connect_db() as conn:
+        _ensure(conn)
+        return conn.run(select(S.c.ui_language).where(S.c.user_id == str(user_id))).scalar()
+
+
+def set_ui_language(user_id, language: str) -> None:
+    with connect_db() as conn:
+        _ensure(conn)
+        _set(conn, user_id, "ui_language", language)
         conn.commit()
 
 

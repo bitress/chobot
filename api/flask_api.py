@@ -9885,8 +9885,9 @@ def api_user_privacy():
 def api_user_preferences():
     """The signed-in member's website preferences, saved to their account (user_settings).
 
-    {"festive_effects": true | false | null}: the seasonal decorations switch. null means never
-    chosen, and each device keeps its own switch. PUT changes only the keys it sends.
+    {"festive_effects": true | false | null, "ui_language": "en" | "jPja" | ...}.
+    null festive effects means never chosen, and each device keeps its own switch. PUT changes only
+    the keys it sends.
     """
     auth_user = _current_auth_user()
     uid = _privacy_user_id(auth_user)
@@ -9906,7 +9907,17 @@ def api_user_preferences():
                 if value is not None and not isinstance(value, bool):
                     return jsonify({"ok": False, "error": "festive_effects must be true, false or null"}), 400
                 user_settings.set_festive_effects(uid, value)
-        return jsonify({"ok": True, "festive_effects": user_settings.festive_effects(uid)})
+            if "ui_language" in data:
+                language = data["ui_language"]
+                supported_languages = {"en", "jPja", "kRko", "cNzh", "tWzh", "eUde", "eUfr", "eUes", "eUit", "eUnl", "eUru"}
+                if not isinstance(language, str) or language not in supported_languages:
+                    return jsonify({"ok": False, "error": "ui_language must be a supported language code"}), 400
+                user_settings.set_ui_language(uid, language)
+        return jsonify({
+            "ok": True,
+            "festive_effects": user_settings.festive_effects(uid),
+            "ui_language": user_settings.ui_language(uid),
+        })
     except Exception as exc:
         logger.warning("Error in user preferences API: %s", exc)
         return jsonify({"ok": False, "error": _safe_error(exc)}), 500
