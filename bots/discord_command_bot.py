@@ -5704,7 +5704,7 @@ class DiscordCommandCog(commands.Cog):
             cmd = "!order " + " ".join(["114A"] * 40)
             title = "💰 40× 99k Bells (Max Bells)"
         elif query in ["gold", "golds", "goldnugget", "nuggets"]:
-            cmd = "!order " + " ".join(["0CE1"] * 40)
+            cmd = "!order " + " ".join(["09C9"] * 40)
             title = "🪙 40× Gold Nuggets"
         elif query in ["goldentools", "goldtools", "tools"]:
             cmd = "!order 1462 1463 1464 1465 1466 1467"
