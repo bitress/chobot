@@ -2403,6 +2403,77 @@ def auth_logout():
     return resp
 
 
+@app.route("/api/auth/logout-all", methods=["POST"])
+def auth_logout_all():
+    """Sign the account out on every device: revoke every session of the account and its linked logins."""
+    from utils.auth_session import clear_session_cookie
+    from utils.auth_tokens import revoke_user_auth_tokens
+    from utils.unified_auth import resolve_all_user_ids
+
+    auth_user = _current_auth_user()
+    if not auth_user or auth_user.get("_internal_secret_auth"):
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+    ids = {str(i).strip() for i in resolve_all_user_ids(auth_user)} | {_privacy_user_id(auth_user)}
+    revoked = sum(revoke_user_auth_tokens(i) for i in sorted(ids - {""}))
+    resp = jsonify({"ok": True, "sessions": revoked})
+    clear_session_cookie(resp)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+# GDPR right of access: a few archives per member per hour (each one reads every user table)
+_EXPORT_LIMIT, _EXPORT_WINDOW = 3, 3600
+_export_hits: dict[str, list[float]] = {}
+_export_lock = threading.Lock()
+
+
+@app.route("/api/user/export", methods=["GET"])
+def api_user_export():
+    """Download everything the member's account holds as one JSON file (utils/user_export.py)."""
+    from utils import user_export
+    from utils.unified_auth import resolve_all_user_ids
+
+    auth_user = _current_auth_user()
+    uid = _privacy_user_id(auth_user)
+    if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+
+    now = time.time()
+    with _export_lock:
+        hits = [t for t in _export_hits.get(uid, []) if now - t < _EXPORT_WINDOW]
+        if len(hits) >= _EXPORT_LIMIT:
+            wait = int(_EXPORT_WINDOW - (now - hits[0])) + 1
+            resp = jsonify({"ok": False, "error": f"You've downloaded your data {_EXPORT_LIMIT} times this hour. "
+                                                  f"Try again in {max(1, wait // 60)} min."})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(wait)
+            return resp
+        _export_hits[uid] = hits + [now]
+
+    ids = [uid, *(str(i) for i in resolve_all_user_ids(auth_user))]
+    conn = get_db()
+    try:
+        try:
+            _ensure_friends_table(conn)
+            friends = list(_friend_names(conn, int(now), uid))
+        except Exception as exc:
+            logger.warning("[Export] Could not read friends for %s: %s", uid, exc)
+            friends = []
+        archive = user_export.build_export(conn, auth_user, ids, friends=friends)
+    except Exception as exc:
+        logger.warning("[Export] Could not build data export for %s: %s", uid, exc)
+        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
+    finally:
+        conn.close()
+
+    body = json.dumps(archive, ensure_ascii=False, indent=2, default=str)
+    resp = app.response_class(body, mimetype="application/json")
+    stamp = time.strftime("%Y-%m-%d", time.gmtime(now))
+    resp.headers["Content-Disposition"] = f'attachment; filename="chopaeng-my-data-{stamp}.json"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/api/auth/session", methods=["POST"])
 def auth_session_start():
     """Put the sign-in into the HttpOnly session cookie.
