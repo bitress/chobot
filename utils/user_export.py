@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import delete, desc, or_, select
 
 from utils.db_models import (
     OrderBotQueue,
@@ -166,3 +166,12 @@ def build_export(conn, auth_user: dict, ids: list[str], *, friends: list[str] | 
     following = conn.run(select(UserFriend.created_at).where(UserFriend.user_id.in_(ids))).fetchall()
     out["friends"] = {"count": len(following), "names": sorted(friends or [])}
     return out
+
+
+def delete_exported_user_data(conn, ids: list[str]) -> None:
+    """Delete the account-owned rows from every table included in the member's export."""
+    ids = [i for i in dict.fromkeys(str(i).strip() for i in ids) if i]
+    if not ids:
+        return
+    for _key, model, _skip, _newest, _cap in _USER_TABLES:
+        conn.run(delete(model).where(model.user_id.in_(ids)))

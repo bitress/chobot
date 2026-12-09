@@ -52,6 +52,8 @@ def test_rates_and_rerates_a_completed_order(client):
     assert r.status_code == 200 and r.get_json()["rating"] == "down"
     assert client.post("/api/order/rating", json={"id": "ord_1", "rating": "up"}).status_code == 200
     assert _ratings() == [("ord_1", 1, "Sinta")]
+    history = client.get("/api/order/user-history")
+    assert history.status_code == 200 and history.get_json()["orders"][0]["rating"] == 1
 
 
 def test_refuses_bad_input_unfinished_and_other_peoples_orders(client):

@@ -4,6 +4,7 @@ import json
 import time
 
 import pytest
+from sqlalchemy import insert, select
 
 DISCORD = "423456789012345678"
 OTHER = "523456789012345678"
@@ -85,3 +86,97 @@ def test_export_is_rate_limited(client):
         assert client.get("/api/user/export").status_code == 200
     r = client.get("/api/user/export")
     assert r.status_code == 429 and int(r.headers["Retry-After"]) > 0
+
+
+def test_sign_in_history_returns_only_the_members_last_ten_events(client):
+    from utils.database import connect_db
+    from utils.db_models import WebsiteLoginEvent
+
+    conn = connect_db()
+    try:
+        for i in range(12):
+            conn.run(insert(WebsiteLoginEvent).values(
+                user_id=DISCORD, provider="discord", username=f"login-{i}",
+                ip_address=f"192.0.2.{i}", user_agent=f"Browser/{i}",
+                created_at=f"2026-12-01T00:{i:02d}:00Z", return_to="/private",
+            ))
+        conn.run(insert(WebsiteLoginEvent).values(
+            user_id=OTHER, provider="twitch", username="someone-else",
+            ip_address="198.51.100.1", user_agent="Other/1",
+            created_at="2026-12-01T01:00:00Z",
+        ))
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = client.get("/api/user/sign-ins")
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+    events = r.get_json()["sign_ins"]
+    assert len(events) == 10
+    assert events[0]["username"] == "login-11"
+    assert events[-1]["username"] == "login-2"
+    assert "user_id" not in events[0] and "return_to" not in events[0]
+
+
+def test_account_deletion_clears_exported_data_but_keeps_moderation_and_revokes_sessions(client):
+    from utils.auth_tokens import get_auth_user, make_auth_token
+    from utils.database import connect_db
+    from utils.db_models import UserModerationStatus, Warning
+
+    _seed()
+    conn = connect_db()
+    try:
+        conn.run(insert(Warning).values(
+            user_id=int(DISCORD), web_user_id=DISCORD, reason="Keep ban history",
+            timestamp=int(time.time()), action_type="WARN",
+        ))
+        conn.run(insert(UserModerationStatus).values(
+            user_id=DISCORD, discord_id=DISCORD, action_type="BAN", reason="Keep sanction",
+            mod_id="mod", created_at=int(time.time()), is_active=1,
+        ))
+        conn.commit()
+    finally:
+        conn.close()
+    token = make_auth_token(dict(USER))
+
+    assert client.post("/api/user/delete-account", json={"confirm": "no"}).status_code == 400
+    r = client.post("/api/user/delete-account", json={"confirm": "DELETE"})
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+    assert get_auth_user(token) is None
+
+    conn = connect_db()
+    try:
+        from utils.db_models import OrderBotQueue, UserPublicPassport, UserSettings
+        assert conn.run(select(UserPublicPassport.user_id).where(UserPublicPassport.user_id == DISCORD)).fetchone() is None
+        assert conn.run(select(UserSettings.user_id).where(UserSettings.user_id == DISCORD)).fetchone() is None
+        assert conn.run(select(OrderBotQueue.id).where(OrderBotQueue.user_id == DISCORD)).fetchone() is None
+        assert conn.run(select(Warning.id).where(Warning.web_user_id == DISCORD)).fetchone() is not None
+        assert conn.run(select(UserModerationStatus.id).where(UserModerationStatus.user_id == DISCORD)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def test_account_deletion_waits_for_active_orders(client):
+    from utils.database import connect_db
+    from utils.db_core import upsert
+    from utils.db_models import OrderBotQueue, UserSettings
+
+    _seed()
+    conn = connect_db()
+    try:
+        now = int(time.time())
+        conn.run(upsert(OrderBotQueue, {
+            "id": "ord_open", "user_id": DISCORD, "command": "Turnips",
+            "status": "ready", "created_at": now, "updated_at": now,
+        }, key=["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = client.post("/api/user/delete-account", json={"confirm": "DELETE"})
+    assert r.status_code == 409
+    conn = connect_db()
+    try:
+        assert conn.run(select(UserSettings.user_id).where(UserSettings.user_id == DISCORD)).fetchone() is not None
+    finally:
+        conn.close()

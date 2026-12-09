@@ -43,13 +43,14 @@ from sqlalchemy import column as sa_column, table as sa_table
 from utils.database import connect_db, create_model_table
 from utils.db_core import insert_ignore, upsert
 from utils.db_models import (
-    CommandSearchEvent, CommunityLoadout, UnifiedAccount, DodoQueueEntry, IslandDropsLog, VillagerInjectionsLog, DashboardAuditEvent, DodoRevealMessage, Island, IslandEventLog, IslandVisit,
+    AuthToken, CommandSearchEvent, CommunityLoadout, ProviderToken, UnifiedAccount, DodoQueueEntry, IslandDropsLog, VillagerInjectionsLog, DashboardAuditEvent, DodoRevealMessage, Island, IslandEventLog, IslandVisit,
     PocketBundle, SearchAlias, SharedPocket, UserModerationStatus, UserProviderLink, UserWave, Warning,
     WebsiteLoginEvent,
     CommunityLoadoutUpvote, CommunityLoadoutView, IslandSubscription, OrderBotQueue, PocketBundleOrder,
     PocketBundleView, UserCaughtCritter, UserCustomPreset, UserFavoriteIsland, UserFeatureSeen, UserFriend,
     UserInAppNotification, UserOnlinePresence, UserPocketState, UserPublicPassport, UserSavedCharacter,
     UserTracker, MemberIdentityEvent, OrderRating,
+    UserOnlinePresence,
 )
 
 V = IslandVisit.__table__
@@ -2470,6 +2471,123 @@ def api_user_export():
     resp = app.response_class(body, mimetype="application/json")
     stamp = time.strftime("%Y-%m-%d", time.gmtime(now))
     resp.headers["Content-Disposition"] = f'attachment; filename="chopaeng-my-data-{stamp}.json"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/user/sign-ins", methods=["GET"])
+def api_user_sign_ins():
+    """Return the member's ten most recent website sign-ins, with no unrelated session fields."""
+    from utils.unified_auth import resolve_all_user_ids
+
+    auth_user = _current_auth_user()
+    uid = _privacy_user_id(auth_user)
+    if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+
+    ids = list(dict.fromkeys([uid, *(str(i) for i in resolve_all_user_ids(auth_user))]))
+    db = get_db()
+    try:
+        rows = db.run(
+            select(WebsiteLoginEvent.provider, WebsiteLoginEvent.username, WebsiteLoginEvent.account_name,
+                   WebsiteLoginEvent.ip_address, WebsiteLoginEvent.user_agent, WebsiteLoginEvent.created_at)
+            .where(WebsiteLoginEvent.user_id.in_(ids))
+            .order_by(WebsiteLoginEvent.created_at.desc(), WebsiteLoginEvent.id.desc())
+            .limit(10)
+        ).fetchall()
+        sign_ins = []
+        for row in rows:
+            provider = row["provider"] or "discord"
+            account_name = row["account_name"] or ""
+            if ":" in account_name and not row["provider"]:
+                provider, account_name = account_name.split(":", 1)
+            sign_ins.append({
+                "provider": provider,
+                "username": row["username"] or account_name,
+                "ip_address": row["ip_address"],
+                "user_agent": row["user_agent"],
+                "created_at": row["created_at"],
+            })
+        resp = jsonify({"ok": True, "sign_ins": sign_ins})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    except Exception as exc:
+        logger.warning("[Account] Could not query sign-in history for %s: %s", uid, exc)
+        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/user/delete-account", methods=["POST"])
+def api_user_delete_account():
+    """Permanently delete the signed-in member's account and account-owned data."""
+    auth_user = _current_auth_user()
+    uid = _privacy_user_id(auth_user)
+    if not auth_user or auth_user.get("_internal_secret_auth") or not uid:
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+    body = request.get_json(silent=True) or {}
+    if body.get("confirm") != "DELETE":
+        return jsonify({"ok": False, "error": 'Type "DELETE" to confirm account deletion.'}), 400
+
+    from utils import user_export
+    from utils.unified_auth import resolve_all_user_ids
+
+    ids = set(str(i).strip() for i in resolve_all_user_ids(auth_user) if str(i).strip())
+    ids.add(uid)
+    db = get_db()
+    try:
+        links = db.run(
+            select(UserProviderLink.provider, UserProviderLink.provider_user_id, UserProviderLink.unified_user_id)
+            .where(or_(UserProviderLink.unified_user_id.in_(ids), UserProviderLink.provider_user_id.in_(ids)))
+        ).fetchall()
+        account_ids = ids | {str(row["unified_user_id"]) for row in links if row["unified_user_id"]}
+
+        active_order = db.run(
+            select(OrderBotQueue.id)
+            .where(
+                OrderBotQueue.user_id.in_(account_ids),
+                OrderBotQueue.status.in_(("queued", "next", "preparing", "active", "in_progress", "ready")),
+            )
+            .limit(1)
+        ).fetchone()
+        if active_order:
+            return jsonify({
+                "ok": False,
+                "error": "Please finish or cancel your active order before deleting your account.",
+            }), 409
+
+        user_export.delete_exported_user_data(db, list(account_ids))
+        db.run(delete(UserFriend).where(or_(
+            UserFriend.user_id.in_(account_ids), UserFriend.friend_user_id.in_(account_ids),
+        )))
+        db.run(delete(UserFeatureSeen).where(UserFeatureSeen.user_id.in_(account_ids)))
+        db.run(delete(UserOnlinePresence).where(UserOnlinePresence.user_id.in_(account_ids)))
+        db.run(delete(UserWave).where(or_(
+            UserWave.from_user_id.in_(account_ids), UserWave.to_user_id.in_(account_ids),
+        )))
+        db.run(delete(AuthToken).where(AuthToken.user_id.in_(account_ids)))
+        for row in links:
+            db.run(delete(ProviderToken).where(
+                ProviderToken.provider == row["provider"],
+                ProviderToken.provider_user_id == row["provider_user_id"],
+            ))
+        db.run(delete(UserProviderLink).where(UserProviderLink.unified_user_id.in_(account_ids)))
+        db.run(delete(UnifiedAccount).where(UnifiedAccount.unified_user_id.in_(account_ids)))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("[Account] Could not delete account %s: %s", uid, exc)
+        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
+    finally:
+        db.close()
+
+    from utils.auth_tokens import revoke_user_auth_tokens
+    for account_id in account_ids:
+        revoke_user_auth_tokens(account_id)
+
+    from utils.auth_session import clear_session_cookie
+    resp = jsonify({"ok": True})
+    clear_session_cookie(resp)
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -5636,7 +5754,9 @@ def get_user_order_history():
         Q = OrderBotQueue
         rows = db.run(
             select(Q.id, Q.user_id, Q.username, Q.command, Q.order_type, Q.status, Q.queue_position,
-                   Q.estimated_minutes, Q.dodo_code, Q.island_name, Q.message, Q.created_at, Q.updated_at)
+                   Q.estimated_minutes, Q.dodo_code, Q.island_name, Q.message, Q.created_at, Q.updated_at,
+                   OrderRating.rating.label("rating"))
+            .outerjoin(OrderRating, and_(OrderRating.order_id == Q.id, OrderRating.user_id == Q.user_id))
             .where(Q.user_id.in_(cand_ids)).order_by(Q.created_at.desc()).limit(limit)
         ).fetchall()
 
@@ -5656,6 +5776,7 @@ def get_user_order_history():
                 "message": r["message"] or "",
                 "created_at": r["created_at"],
                 "updated_at": r["updated_at"],
+                "rating": r["rating"],
             })
 
         return jsonify({"success": True, "orders": orders})
