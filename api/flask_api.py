@@ -5748,17 +5748,25 @@ def get_user_order_history():
     if not cand_ids:
         return jsonify({"success": True, "orders": []})
 
-    limit = min(int(request.args.get("limit", 50)), 100)
+    limit = None
+    if "limit" in request.args:
+        try:
+            limit = min(max(int(request.args["limit"]), 1), 100)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "error": "limit must be a positive integer", "orders": []}), 400
     db = get_db()
     try:
         Q = OrderBotQueue
-        rows = db.run(
+        stmt = (
             select(Q.id, Q.user_id, Q.username, Q.command, Q.order_type, Q.status, Q.queue_position,
                    Q.estimated_minutes, Q.dodo_code, Q.island_name, Q.message, Q.created_at, Q.updated_at,
                    OrderRating.rating.label("rating"))
             .outerjoin(OrderRating, and_(OrderRating.order_id == Q.id, OrderRating.user_id == Q.user_id))
-            .where(Q.user_id.in_(cand_ids)).order_by(Q.created_at.desc()).limit(limit)
-        ).fetchall()
+            .where(Q.user_id.in_(cand_ids)).order_by(Q.created_at.desc())
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = db.run(stmt).fetchall()
 
         orders = []
         for r in rows:

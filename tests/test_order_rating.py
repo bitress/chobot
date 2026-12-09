@@ -77,3 +77,36 @@ def test_guest_rates_with_the_order_token(client):
                     headers={"X-Order-Token": "secret-token"})
     assert r.status_code == 200
     assert _ratings() == [("ord_guest", 1, "Sinta")]
+
+
+def test_order_history_without_limit_returns_all_orders(client):
+    from utils.database import connect_db
+    from utils.db_models import OrderBotQueue
+    from sqlalchemy import insert
+
+    now = int(time.time())
+    conn = connect_db()
+    try:
+        conn.run(insert(OrderBotQueue).values([
+            {
+                "id": f"ord_history_{i}",
+                "user_id": USER["user_id"],
+                "command": f"item-{i}",
+                "status": "completed",
+                "queue_position": 1,
+                "estimated_minutes": 1,
+                "created_at": now + i,
+                "updated_at": now + i,
+            }
+            for i in range(105)
+        ]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    all_orders = client.get("/api/order/user-history")
+    assert all_orders.status_code == 200
+    assert len(all_orders.get_json()["orders"]) == 105
+
+    limited = client.get("/api/order/user-history?limit=7")
+    assert len(limited.get_json()["orders"]) == 7
