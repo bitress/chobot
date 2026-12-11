@@ -52,6 +52,7 @@ from bots.cogs.order_bot_cog import OrderBotCog
 from bots.nickname_panel import (
     NicknamePanelView,
     register_nickname_commands,
+    remember_panel as remember_nickname_panel,
 )
 from bots.cogs.control_panel_cog import ControlPanelCog
 from bots.cogs.chobait_cog import ChoBaitCog
@@ -3687,13 +3688,14 @@ class DiscordCommandCog(commands.Cog):
             return
         target = channel or interaction.channel
         try:
-            await target.send(view=NicknamePanelView())
+            panel_msg = await target.send(view=NicknamePanelView())
         except discord.HTTPException as exc:
             logger.error(f"[DISCORD] Failed to deploy nickname panel to {target}: {exc}")
             await interaction.response.send_message(
                 "❌ Failed to deploy the nickname panel. Check my permissions in that channel.", ephemeral=True
             )
             return
+        await asyncio.to_thread(remember_nickname_panel, panel_msg.channel.id, panel_msg.id)
         await interaction.response.send_message(f"✅ Nickname panel deployed to {target.mention}.", ephemeral=True)
         logger.info(f"[DISCORD] Nickname panel deployed to #{target} by {interaction.user}")
 

@@ -188,3 +188,70 @@ def test_island_status_sticky_detection():
     islands_reply = SimpleNamespace(author=SimpleNamespace(id=1), components=[], embeds=[
         SimpleNamespace(title="🏝️ Island Status", footer=SimpleNamespace(text="Requested by Ann"))])
     assert not cog._is_island_status_sticky(islands_reply)
+
+
+# ── Nickname panels update themselves ─────────────────────────────────────────
+
+from bots import nickname_panel as np  # noqa: E402
+from bots.cogs.dropbot import ui_base  # noqa: E402
+
+
+@pytest.fixture()
+def nick_state(monkeypatch):
+    np._known_panel_ids.clear()
+    np._clicked_panel_ids.clear()
+    edits = []
+
+    async def fake_edit(message, view):
+        edits.append((getattr(message, "id", None), type(view).__name__))
+
+    monkeypatch.setattr(ui_base, "_edit_panel", fake_edit)
+    yield edits
+    np._known_panel_ids.clear()
+    np._clicked_panel_ids.clear()
+
+
+def test_remember_panel_round_trip(nick_state):
+    np.remember_panel(10, 100)
+    np.remember_panel(10, 100)   # known: no duplicate
+    np.remember_panel(11, 101)
+    assert np.load_panels() == [{"channel_id": 10, "message_id": 100}, {"channel_id": 11, "message_id": 101}]
+
+
+def test_upgrade_panels_edits_and_forgets_deleted(nick_state):
+    np.save_panels([{"channel_id": 10, "message_id": 100}, {"channel_id": 10, "message_id": 200}])
+
+    class Channel:
+        def get_partial_message(self, mid):
+            if mid == 200:
+                raise discord.NotFound(SimpleNamespace(status=404, reason="gone"), "gone")
+            return SimpleNamespace(id=mid)
+
+    bot = SimpleNamespace(get_channel=lambda cid: Channel())
+    asyncio.run(np.upgrade_panels(bot))
+    assert nick_state == [(100, "NicknamePanelView")]
+    assert np.load_panels() == [{"channel_id": 10, "message_id": 100}]
+
+
+def test_click_on_old_embed_panel_upgrades_and_remembers_it(nick_state):
+    calls = []
+
+    async def send_message(text, ephemeral):
+        calls.append(text)
+
+    old_panel = SimpleNamespace(id=300, embeds=[object()], author=SimpleNamespace(id=1),
+                                channel=SimpleNamespace(id=30))
+    interaction = SimpleNamespace(message=old_panel, client=SimpleNamespace(user=SimpleNamespace(id=1)),
+                                  response=SimpleNamespace(send_message=send_message))
+
+    async def click_twice():
+        view = NicknamePanelView()
+        rules = next(b for b in view.walk_children() if isinstance(b, discord.ui.Button) and b.label == "Rules")
+        await rules.callback(interaction)
+        await rules.callback(interaction)   # second click: no second upgrade
+        await asyncio.gather(*list(np._upgrade_tasks))
+
+    asyncio.run(click_twice())
+    assert len(calls) == 2                        # the button still answered both clicks
+    assert nick_state == [(300, "NicknamePanelView")]
+    assert np.load_panels() == [{"channel_id": 30, "message_id": 300}]

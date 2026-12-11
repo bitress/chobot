@@ -13,6 +13,7 @@ parses, and checks it against the member's identity limit before saving.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 
@@ -456,6 +457,106 @@ async def start_nickname_flow(interaction: discord.Interaction, target: discord.
     await interaction.response.send_message(embed=embed, view=SavedCharactersView(session, saved, prefill), ephemeral=True)
 
 
+# ---------------------------------------------------------------------------
+# Deployed panels: remembered so a new layout reaches them without a redeploy
+# ---------------------------------------------------------------------------
+
+PANELS_SETTING = "nickname_panels"   # settings row: JSON list of {"channel_id", "message_id"}
+_known_panel_ids: set[int] = set()   # message ids already saved (skips a DB write per click)
+_clicked_panel_ids: set[int] = set()  # unknown panels already being upgraded this run
+_upgrade_tasks: set[asyncio.Task] = set()
+
+
+def load_panels() -> list[dict]:
+    from utils import settings_store
+    from utils.database import connect_db
+    try:
+        with connect_db() as conn:
+            raw = settings_store.get(conn, PANELS_SETTING, "[]")
+        panels = [p for p in json.loads(raw or "[]")
+                  if isinstance(p, dict) and str(p.get("channel_id", "")).isdigit() and str(p.get("message_id", "")).isdigit()]
+    except Exception as exc:
+        logger.warning("[NicknamePanel] Could not read %s: %s", PANELS_SETTING, exc)
+        return []
+    _known_panel_ids.update(int(p["message_id"]) for p in panels)
+    return [{"channel_id": int(p["channel_id"]), "message_id": int(p["message_id"])} for p in panels]
+
+
+def save_panels(panels: list[dict]) -> None:
+    from utils import settings_store
+    from utils.database import connect_db
+    try:
+        with connect_db() as conn:
+            settings_store.put(conn, PANELS_SETTING, json.dumps(panels))
+            conn.commit()
+    except Exception as exc:
+        logger.warning("[NicknamePanel] Could not save %s: %s", PANELS_SETTING, exc)
+        return
+    _known_panel_ids.clear()
+    _known_panel_ids.update(p["message_id"] for p in panels)
+
+
+def remember_panel(channel_id: int, message_id: int) -> None:
+    """Record a deployed panel (no-op when already known)."""
+    if message_id in _known_panel_ids:
+        return
+    panels = [p for p in load_panels() if p["message_id"] != message_id]
+    panels.append({"channel_id": int(channel_id), "message_id": int(message_id)})
+    save_panels(panels)
+
+
+async def upgrade_panels(bot) -> None:
+    """Edit every remembered panel to the current card; forget panels whose message is gone."""
+    from bots.cogs.dropbot.ui_base import _edit_panel
+    panels = await asyncio.to_thread(load_panels)
+    kept: list[dict] = []
+    for panel in panels:
+        try:
+            channel = bot.get_channel(panel["channel_id"]) or await bot.fetch_channel(panel["channel_id"])
+            await _edit_panel(channel.get_partial_message(panel["message_id"]), NicknamePanelView())
+            kept.append(panel)
+        except discord.NotFound:
+            logger.info("[NicknamePanel] Panel %s is gone; forgetting it.", panel["message_id"])
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("[NicknamePanel] Could not update panel %s: %s", panel["message_id"], exc)
+            kept.append(panel)
+    if kept != panels:
+        await asyncio.to_thread(save_panels, kept)
+    if panels:
+        logger.info("[NicknamePanel] Updated %d nickname panel(s) to the current layout.", len(kept))
+
+
+async def _upgrade_clicked_panel(message: discord.Message) -> None:
+    """A click on a panel this bot doesn't know yet (posted before panels were remembered):
+    move it to the current card and remember it."""
+    from bots.cogs.dropbot.ui_base import _edit_panel
+    try:
+        if message.embeds:   # the old embed look
+            await _edit_panel(message, NicknamePanelView())
+        await asyncio.to_thread(remember_panel, message.channel.id, message.id)
+    except discord.HTTPException as exc:
+        logger.warning("[NicknamePanel] Could not upgrade panel %s: %s", message.id, exc)
+
+
+def _note_panel_click(interaction: discord.Interaction) -> None:
+    message = getattr(interaction, "message", None)
+    client_user = getattr(getattr(interaction, "client", None), "user", None)
+    if (
+        message is None or not client_user or message.author.id != client_user.id
+        or message.id in _known_panel_ids or message.id in _clicked_panel_ids
+    ):
+        return
+    _clicked_panel_ids.add(message.id)   # one upgrade per message, however fast the clicks come
+    task = asyncio.create_task(_upgrade_clicked_panel(message))
+    _upgrade_tasks.add(task)
+    task.add_done_callback(_upgrade_tasks.discard)
+
+
+async def _upgrade_after_ready(bot) -> None:
+    await bot.wait_until_ready()
+    await upgrade_panels(bot)
+
+
 class NicknamePanelView(discord.ui.LayoutView):
     """The nickname panel as one Components V2 card (deploy with /nickpanel).
 
@@ -468,7 +569,12 @@ class NicknamePanelView(discord.ui.LayoutView):
 
         def button(label, emoji, style, custom_id, callback) -> discord.ui.Button:
             btn = discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=custom_id)
-            btn.callback = callback
+
+            async def on_click(interaction: discord.Interaction) -> None:
+                _note_panel_click(interaction)   # old/unknown panel: upgrade it in the background
+                await callback(interaction)
+
+            btn.callback = on_click
             return btn
 
         grey = discord.ButtonStyle.secondary
@@ -548,5 +654,8 @@ async def fix_nickname_context_menu(interaction: discord.Interaction, member: di
 def register_nickname_commands(bot) -> None:
     """Persistent panel buttons + the Fix Nickname context menu. Call from setup_hook before syncing."""
     bot.add_view(NicknamePanelView())
+    task = asyncio.create_task(_upgrade_after_ready(bot))   # deployed panels get the current card
+    _upgrade_tasks.add(task)
+    task.add_done_callback(_upgrade_tasks.discard)
     if bot.tree.get_command("Fix Nickname", type=discord.AppCommandType.user) is None:
         bot.tree.add_command(fix_nickname_context_menu)
