@@ -301,3 +301,47 @@ def test_islands_reply_is_not_taken_for_the_sticky():
     reply = SimpleNamespace(author=SimpleNamespace(id=1), embeds=[],
                             components=[SimpleNamespace(children=[SimpleNamespace(content=t) for t in texts])])
     assert not cog._is_island_status_sticky(reply)
+
+
+# ── /island details ───────────────────────────────────────────────────────────
+
+DETAIL = {"name": "kilig", "status": "ONLINE", "dodo_code": "J4K8P", "visitors": 2, "cat": "member",
+          "description": "Classic 1.0 treasure island.", "map_url": "https://x/kilig.png"}
+
+
+def _details(record=DETAIL, items=("Royal Crown", "Gold Nugget"), villagers=("Raymond",)):
+    return _built(lambda: _cog()._island_info_card(record, "kilig", list(items), list(villagers), "Ann", 1700000000))
+
+
+def test_island_details_card():
+    card = _details()
+    (container,) = card.children
+    assert container.accent_colour == discord.Color.green()
+    header, loot, residents, footer = _texts(card)
+    assert header.splitlines() == [
+        "## 🏝️ [Kilig](https://www.chopaeng.com/island/kilig)",
+        "🟢 **Online** · 👥 2/7 passengers · 🔒 Subscribers only",
+        "Classic 1.0 treasure island.",
+    ]
+    assert loot == "**🎁 Available Loot (2)**\nRoyal Crown · Gold Nugget"
+    assert residents == "**🏠 Current Residents (1)**\nRaymond"
+    assert footer == "-# Requested by Ann · <t:1700000000:R> · Chopaeng Camp™"
+    gallery = next(c for c in container.children if isinstance(c, discord.ui.MediaGallery))
+    assert gallery.items[0].media.url == "https://x/kilig.png"
+    assert [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)] == ["Island Page", "Full Map"]
+
+
+def test_island_details_empty_and_no_map():
+    card = _details({**DETAIL, "map_url": "", "cat": "public", "status": "OFFLINE", "description": ""}, items=(), villagers=())
+    header, loot, residents, _ = _texts(card)
+    assert "🔓 Public" in header and "No description available" in header
+    assert "*No items currently tracked.*" in loot and "*No residents currently tracked.*" in residents
+    assert not any(isinstance(c, discord.ui.MediaGallery) for c in card.children[0].children)
+    assert card.children[0].accent_colour == discord.Color.red()
+
+
+def test_island_details_long_lists_fit():
+    card = _details(items=[f"Item number {i}" for i in range(500)], villagers=[f"Villager{i}" for i in range(200)])
+    assert card.content_length() < 4000
+    _, loot, residents, _ = _texts(card)
+    assert loot.endswith("more") and residents.endswith("more")

@@ -2779,69 +2779,75 @@ class DiscordCommandCog(commands.Cog):
         return sorted(found)
 
 
-    async def _build_island_info_embed(self, ctx, record: dict, island_clean: str) -> discord.Embed:
-        """Build the full island-details embed for /island."""
-        raw_name = str(record.get("name") or island_clean).strip()
-        display_name = raw_name.title()
-        description = (str(record.get("description") or "").strip()
-                    or "No description available for this island yet.")
-        map_url = str(record.get("map_url") or "").strip()
-        visitors = self._parse_visitor_count(record.get("visitors"))
-
-        cat = str(record.get("cat") or record.get("type") or "").strip().lower()
-        access_label = (
-            "Order Bot" if cat == "order"
-            else "Subscribers Only" if cat == "member"
-            else "Public"
-        )
-
-        icon, status_label, color = self._resolve_island_status(record)
-        island_url = f"https://www.chopaeng.com/island/{raw_name.lower()}"
-
-        embed = discord.Embed(
-            title=f"\U0001F3DD\uFE0F {display_name}",
-            url=island_url,
-            description=description[:2000],
-            color=color,
-            timestamp=discord.utils.utcnow(),
-        )
-
-        embed.add_field(name="Status", value=f"{icon} {status_label}", inline=True)
-        embed.add_field(name="Passengers", value=visitors, inline=True)
-        embed.add_field(name="Gate Type", value=access_label, inline=True)
-
-        # Items — prefer the API record's own list; fall back to the item cache.
+    async def _build_island_info_card(self, ctx, record: dict, island_clean: str) -> discord.ui.LayoutView:
+        """The /island reply: gathers loot and residents, then builds the card."""
+        # Items: prefer the API record's own list; fall back to the item cache.
         items = record.get("items")
         if not isinstance(items, list) or not items:
             items = await asyncio.to_thread(self._items_on_island, island_clean)
-        if items:
-            lines = [f"\u2022 {item}" for item in items]
-            chunks = self._chunk_lines(lines)
-            for i, chunk in enumerate(chunks):
-                label = f"Available Loot ({len(items)})" if i == 0 else "Available Loot (cont.)"
-                embed.add_field(name=label, value=chunk, inline=False)
-        else:
-            embed.add_field(name="Available Loot", value="*No items currently tracked.*", inline=False)
-
-        # Villagers / current residents
         villagers = await asyncio.to_thread(self._villagers_on_island, island_clean)
-        if villagers:
-            lines = [f"\U0001F3E0 {v}" for v in villagers]
-            chunks = self._chunk_lines(lines)
-            for i, chunk in enumerate(chunks):
-                label = f"Current Residents ({len(villagers)})" if i == 0 else "Current Residents (cont.)"
-                embed.add_field(name=label, value=chunk, inline=False)
+        return self._island_info_card(record, island_clean, items, villagers, ctx.author.display_name, int(time.time()))
+
+    def _island_info_card(
+        self,
+        record: dict,
+        island_clean: str,
+        items: list[str],
+        villagers: list[str],
+        requester: str,
+        updated_ts: int,
+    ) -> discord.ui.LayoutView:
+        """One island's details as a Components V2 card."""
+        raw_name = str(record.get("name") or island_clean).strip()
+        display_name = raw_name.title()
+        description = " ".join(str(record.get("description") or "").split()) or "No description available for this island yet."
+        map_url = str(record.get("map_url") or "").strip()
+        has_map = map_url.startswith(("http://", "https://"))
+        visitors = self._parse_visitor_count(record.get("visitors"))
+
+        cat = str(record.get("cat") or record.get("type") or "").strip().lower()
+        access = (
+            "📦 Order Bot" if cat == "order"
+            else "\U0001F512 Subscribers only" if cat == "member"   # 🔒
+            else "\U0001F513 Public"                                # 🔓
+        )
+        icon, status_label, color = self._resolve_island_status(record)
+        island_url = f"https://www.chopaeng.com/island/{url_quote(raw_name.lower(), safe='')}"
+
+        header = (
+            f"## \U0001F3DD\uFE0F [{display_name}]({island_url})\n"
+            f"{icon} **{status_label}** · \U0001F465 {visitors} passengers · {access}\n"
+            f"{self._clip_words(description, 600)}"
+        )
+        if items:
+            loot = f"**🎁 Available Loot ({len(items)})**\n" + _capped([str(i) for i in items], " · ", 1400)
         else:
-            embed.add_field(name="Current Residents", value="*No residents currently tracked.*", inline=False)
+            loot = "**🎁 Available Loot**\n*No items currently tracked.*"
+        if villagers:
+            residents = f"**\U0001F3E0 Current Residents ({len(villagers)})**\n" + _capped(villagers, " · ", 600)
+        else:
+            residents = "**\U0001F3E0 Current Residents**\n*No residents currently tracked.*"
 
-        if map_url:
-            embed.set_image(url=map_url)
-            embed.set_thumbnail(url=map_url)  # harmless if Discord ignores the duplicate
-
-        pfp_url = ctx.author.avatar.url if ctx.author.avatar else Config.DEFAULT_PFP
-        embed.set_footer(text=f"Requested by {ctx.author.display_name} \u2022 Chopaeng Camp\u2122", icon_url=pfp_url)
-
-        return embed
+        parts: list[discord.ui.Item] = [
+            discord.ui.TextDisplay(header),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(loot),
+            discord.ui.TextDisplay(residents),
+        ]
+        if has_map:
+            parts.append(discord.ui.MediaGallery(discord.MediaGalleryItem(map_url, description=f"{display_name} map")))
+        links = discord.ui.ActionRow(discord.ui.Button(label="Island Page", emoji="\U0001F310", url=island_url))  # 🌐
+        if has_map:
+            links.add_item(discord.ui.Button(label="Full Map", emoji="\U0001F5FA", url=map_url))  # 🗺
+        parts += [
+            links,
+            discord.ui.TextDisplay(
+                f"-# Requested by {discord.utils.escape_markdown(requester)[:60]} · <t:{updated_ts}:R> · Chopaeng Camp™"
+            ),
+        ]
+        card = discord.ui.LayoutView(timeout=None)
+        card.add_item(discord.ui.Container(*parts, accent_colour=color))
+        return card
 
 
     def _read_free_dodo_files(self) -> list[dict]:
@@ -4107,22 +4113,6 @@ class DiscordCommandCog(commands.Cog):
         await ctx.reply(f"{answer}")
         logger.info(f"[DISCORD] Ask command by {ctx.author.name}: {question[:80]}")
 
-    @staticmethod
-    def _chunk_lines(lines: list[str], limit: int = 1024) -> list[str]:
-        """Split a list of lines into chunks that each fit Discord's 1024-char field limit."""
-        chunks, current = [], ""
-        for line in lines:
-            candidate = f"{current}\n{line}" if current else line
-            if len(candidate) > limit:
-                if current:
-                    chunks.append(current)
-                current = line
-            else:
-                current = candidate
-        if current:
-            chunks.append(current)
-        return chunks or ["*none*"]
-
     @commands.hybrid_command(name="islands", aliases=["islandstatus", "checkislands"])
     @app_commands.describe(
         island="Which islands to check: sub, free, order, or leave blank for all.",
@@ -4896,8 +4886,7 @@ class DiscordCommandCog(commands.Cog):
             logger.info(f"[DISCORD] /island miss: {island_clean}")
             return
 
-        embed = await self._build_island_info_embed(ctx, record, island_clean)
-        await ctx.reply(embed=embed)
+        await ctx.reply(view=await self._build_island_info_card(ctx, record, island_clean))
         logger.info(
             f"[DISCORD] /island lookup by {ctx.author.name}: {island_clean}"
             + (" (auto-detected)" if auto_detected else "")
