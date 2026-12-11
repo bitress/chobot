@@ -42,6 +42,17 @@ def _component_custom_ids(components) -> list[str]:
     return found
 
 
+def _component_texts(components) -> list[str]:
+    """Every text display's content in a message's components, through containers and sections."""
+    found: list[str] = []
+    for comp in components or ():
+        content = getattr(comp, "content", None)
+        if isinstance(content, str):
+            found.append(content)
+        found += _component_texts(getattr(comp, "children", None))
+    return found
+
+
 async def _edit_panel(message: discord.Message | discord.PartialMessage, view: discord.ui.LayoutView) -> None:
     """Edit a panel to a V2 `view`. Clearing the embed upgrades a legacy embed panel in place."""
     try:

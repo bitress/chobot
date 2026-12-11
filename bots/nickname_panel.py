@@ -106,22 +106,17 @@ def _limit_message(report: dict) -> str:
 # Panel message
 # ---------------------------------------------------------------------------
 
-def build_panel_embed() -> discord.Embed:
-    embed = discord.Embed(
-        title="🏝️ Set Your Camp Nickname",
-        description=(
-            "Your nickname is how the flight logger recognises you when you fly to a sub island.\n\n"
-            "**Format:** `Character | Island`\n"
-            "**Example:** `ChoPaeng | ChoPaeng Camp`\n\n"
-            "✏️ **Set Nickname**: pick your characters saved on the website, or type them, and we'll "
-            "format it for you.\n"
-            "🔍 **Check My Nickname**: see how the bot reads your current nickname.\n"
-            "❓ **Rules**: how many characters and islands you can list."
-        ),
-        color=COLOR_PANEL,
-    )
-    embed.set_footer(text="Chopaeng Camp™ • Nickname Panel")
-    return embed
+PANEL_HEADER = (
+    "## 🏝️ Set Your Camp Nickname\n"
+    "Your nickname is how the flight logger recognises you when you fly to a sub island."
+)
+PANEL_FORMAT = "**Format** · `Character | Island`\n**Example** · `ChoPaeng | ChoPaeng Camp`"
+PANEL_HELP = (
+    "-# ✏️ **Set Nickname** picks your characters saved on the website, or lets you type them, and formats it for you.\n"
+    "-# 🔍 **Check My Nickname** shows how the bot reads your current nickname.\n"
+    "-# ❓ **Rules** says how many characters and islands you can list.\n"
+    "-# Chopaeng Camp™ • Nickname Panel"
+)
 
 
 RULES_TEXT = (
@@ -461,22 +456,43 @@ async def start_nickname_flow(interaction: discord.Interaction, target: discord.
     await interaction.response.send_message(embed=embed, view=SavedCharactersView(session, saved, prefill), ephemeral=True)
 
 
-class NicknamePanelView(discord.ui.View):
-    """Persistent panel buttons (stable custom_ids, no timeout)."""
+class NicknamePanelView(discord.ui.LayoutView):
+    """The nickname panel as one Components V2 card (deploy with /nickpanel).
+
+    Buttons keep stable custom_ids and no timeout, so the instance registered in
+    register_nickname_commands also answers panels posted before a restart, embed ones included.
+    """
 
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Set Nickname", style=discord.ButtonStyle.primary, emoji="✏️", custom_id="nick_panel_set")
-    async def set_nickname(self, interaction: discord.Interaction, button: discord.ui.Button):
+        def button(label, emoji, style, custom_id, callback) -> discord.ui.Button:
+            btn = discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=custom_id)
+            btn.callback = callback
+            return btn
+
+        grey = discord.ButtonStyle.secondary
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(PANEL_HEADER),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(PANEL_FORMAT),
+            discord.ui.ActionRow(
+                button("Set Nickname", "✏️", discord.ButtonStyle.primary, "nick_panel_set", self.set_nickname),
+                button("Check My Nickname", "🔍", grey, "nick_panel_check", self.check_nickname),
+                button("Rules", "❓", grey, "nick_panel_rules", self.rules),
+            ),
+            discord.ui.TextDisplay(PANEL_HELP),
+            accent_colour=COLOR_PANEL,
+        ))
+
+    async def set_nickname(self, interaction: discord.Interaction):
         member = _member_or_none(interaction)
         if member is None:
             await interaction.response.send_message("Use this in the server.", ephemeral=True)
             return
         await start_nickname_flow(interaction, member)
 
-    @discord.ui.button(label="Check My Nickname", style=discord.ButtonStyle.secondary, emoji="🔍", custom_id="nick_panel_check")
-    async def check_nickname(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def check_nickname(self, interaction: discord.Interaction):
         member = _member_or_none(interaction)
         if member is None:
             await interaction.response.send_message("Use this in the server.", ephemeral=True)
@@ -502,8 +518,7 @@ class NicknamePanelView(discord.ui.View):
                 embed.add_field(name="Why", value=_limit_message(report), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Rules", style=discord.ButtonStyle.secondary, emoji="❓", custom_id="nick_panel_rules")
-    async def rules(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def rules(self, interaction: discord.Interaction):
         await interaction.response.send_message(RULES_TEXT, ephemeral=True)
 
 

@@ -1,0 +1,125 @@
+"""Components V2 cards: the free-island Dodo board (discord_command_bot) and the nickname panel."""
+
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import discord
+import pytest
+
+from bots import discord_command_bot as dcb
+from bots.cogs.dropbot.status import _panel_signature
+from bots.nickname_panel import NicknamePanelView
+
+CHECKED = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+ISLAND = {"name": "hiraya", "dodo_code": "J4K8P", "status": "ONLINE", "visitors": 3,
+          "map_url": "https://x/hiraya.png", "description": "Free  island\nfor all.",
+          "game_time": "17:12 (2026-08-21)", "is_nooks_open": True}
+
+
+def _cog():
+    cog = object.__new__(dcb.DiscordCommandCog)
+    cog.bot = SimpleNamespace(user=SimpleNamespace(id=1))
+    return cog
+
+
+def _built(fn):
+    async def build():   # LayoutView needs a running loop
+        return fn()
+    return asyncio.run(build())
+
+
+def _card(item, when=CHECKED):
+    return _built(lambda: _cog()._build_free_dodo_card(item, when))
+
+
+def _texts(view):
+    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+
+
+def test_online_card():
+    card = _card(ISLAND)
+    (container,) = card.children
+    assert container.accent_colour == discord.Color.green()
+    section = container.children[0]
+    assert isinstance(section, discord.ui.Section) and section.accessory.media.url == "https://x/hiraya.png"
+    header, body, footer = _texts(card)
+    assert header == "## 🟢 [Hiraya](https://www.chopaeng.com/island/hiraya)\n-# Free island for all."
+    assert body == "**Dodo Code**\n```fix\nJ4K8P\n```\n👥 **3/7** visitors · 🕒 5:12 PM · 🛒 Nook's open"
+    assert footer.endswith(dcb.FREE_DODO_BOARD_CARD_FOOTER)
+    labels = [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)]
+    assert labels == ["Island Details", "Map", "All Islands"]
+
+
+@pytest.mark.parametrize("changes, color, body_start", [
+    ({"visitors": "FULL"}, discord.Color.orange(), "**Dodo Code**"),
+    ({"dodo_code": "GETTIN'", "status": "ONLINE"}, discord.Color.orange(), "⏳ **New Dodo code coming up…**"),
+    ({"dodo_code": "", "status": "OFFLINE"}, discord.Color.red(), "💤 **Island is offline.**"),
+])
+def test_card_states(changes, color, body_start):
+    card = _card({**ISLAND, **changes})
+    assert card.children[0].accent_colour == color
+    assert _texts(card)[1].startswith(body_start)
+
+
+def test_full_and_offline_details():
+    assert "🚫 **Full**, try again soon" in _texts(_card({**ISLAND, "visitors": "FULL"}))[1]
+    offline_body = _texts(_card({**ISLAND, "dodo_code": "", "status": "OFFLINE"}))[1]
+    assert "Nook's" not in offline_body and "🕒" not in offline_body
+
+
+def test_no_map_means_no_section_or_map_button():
+    card = _card({**ISLAND, "map_url": ""})
+    assert isinstance(card.children[0].children[0], discord.ui.TextDisplay)
+    assert [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)] == ["Island Details", "All Islands"]
+
+
+def test_fingerprint_ignores_check_time():
+    later = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+    assert _panel_signature(_card(ISLAND)) == _panel_signature(_card(ISLAND, later))
+    assert _panel_signature(_card(ISLAND)) != _panel_signature(_card({**ISLAND, "dodo_code": "ABCDE"}))
+
+
+def test_empty_card():
+    card = _built(lambda: _cog()._build_free_dodo_empty_card(CHECKED))
+    assert "No free island Dodo codes" in _texts(card)[0]
+    assert _texts(card)[1].endswith(dcb.FREE_DODO_BOARD_CARD_FOOTER)
+
+
+def test_board_message_detection():
+    cog = _cog()
+    v2 = SimpleNamespace(author=SimpleNamespace(id=1), embeds=[], components=[
+        SimpleNamespace(children=[SimpleNamespace(content=f"-# Updated <t:1:R> · {dcb.FREE_DODO_BOARD_CARD_FOOTER}")])])
+    assert cog._is_free_dodo_board_message(v2)
+    legacy = SimpleNamespace(author=SimpleNamespace(id=1), components=[],
+                             embeds=[SimpleNamespace(footer=SimpleNamespace(text=dcb.FREE_DODO_BOARD_MARKER))])
+    assert cog._is_free_dodo_board_message(legacy)
+    assert not cog._is_free_dodo_board_message(SimpleNamespace(author=SimpleNamespace(id=2), embeds=[], components=v2.components))
+    other = SimpleNamespace(author=SimpleNamespace(id=1), embeds=[], components=[SimpleNamespace(content="hello")])
+    assert not cog._is_free_dodo_board_message(other)
+
+
+# ── Nickname panel ────────────────────────────────────────────────────────────
+
+def test_nickname_card():
+    view = _built(NicknamePanelView)
+    assert view.is_persistent()
+    (container,) = view.children
+    assert container.accent_colour == 0x7DD3C0
+    buttons = [b for b in view.walk_children() if isinstance(b, discord.ui.Button)]
+    assert [(b.label, b.custom_id) for b in buttons] == [
+        ("Set Nickname", "nick_panel_set"), ("Check My Nickname", "nick_panel_check"), ("Rules", "nick_panel_rules")]
+    assert buttons[0].style is discord.ButtonStyle.primary
+    assert "`Character | Island`" in _texts(view)[1]
+
+
+def test_nickname_rules_button_replies():
+    sent = []
+
+    async def send_message(text, ephemeral):
+        sent.append((text, ephemeral))
+
+    view = _built(NicknamePanelView)
+    rules = next(b for b in view.walk_children() if isinstance(b, discord.ui.Button) and b.label == "Rules")
+    asyncio.run(rules.callback(SimpleNamespace(response=SimpleNamespace(send_message=send_message))))
+    assert sent and sent[0][1] is True and "Nickname rules" in sent[0][0]
