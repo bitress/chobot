@@ -107,7 +107,7 @@ from .dropbot.cart import _Variant, _item_variants
 from .dropbot.islands import _denied_reason, _has_order_role
 from .dropbot.state import _cooldown_left, _pop_cooldown, _spawn
 from .dropbot.status import _err_embed, _lookup_saved_character
-from .dropbot.ui_base import _OwnedView, _adopt, _reply
+from .dropbot.ui_base import _OwnedView, _adopt, _component_custom_ids, _edit_panel, _reply
 from .dropbot.views_filters import CatalogFilterView
 
 D = OrderBotDiscordOrder.__table__
@@ -1118,35 +1118,49 @@ def build_queue_embed(queue_data: Any, viewer: discord.abc.User | None = None) -
     return _embed(f"📋 Order queue ({len(entries)})", "\n".join(rows))
 
 
-def build_panel_embed(status: dict, queue_data: Any) -> discord.Embed:
+@dataclass(frozen=True)
+class OrderPanelContent:
+    """What the Order Bot panel shows, as text blocks for its Components V2 card (see OrderPanelView)."""
+
+    color: int
+    header: str   # title, the one-line status, what the panel is for
+    body: str     # who is being served; "" when nobody
+
+
+def build_panel_content(status: dict, queue_data: Any) -> OrderPanelContent:
     island = _order_island()
     entries = _queue_entries(queue_data)
     waiting = len(entries) or int(status.get("queue_count") or 0)
 
+    # One headline line: can I order now, and how long is the wait?
     if _bot_accepting(status):
-        state, color = f"🟢 **Open** — taking orders · {_busy_label(waiting)}", PANEL_EMBED_COLOR
+        color = PANEL_EMBED_COLOR
+        if waiting:
+            minutes = _queue_wait(entries)
+            state = f"🟢 **Open** · {_busy_label(waiting)} · **{waiting}** in line"
+            state += f" · about **{minutes} min** wait" if minutes else ""
+        else:
+            state = "🟢 **Open** · no wait"
     elif status.get("is_running") and status.get("success") is not False:
-        state, color = "🟡 **Paused** — not taking orders right now", PANEL_EMBED_COLOR_WARN
+        state, color = "🟡 **Paused** · not taking orders right now", PANEL_EMBED_COLOR_WARN
     else:
-        state, color = "🔴 **Offline** — check back soon", PANEL_EMBED_COLOR_ERR
+        state, color = "🔴 **Offline** · check back soon", PANEL_EMBED_COLOR_ERR
 
-    embed = _embed(
-        f"{PANEL_TITLE_PREFIX} — {island}",
-        "Build a pocket of items, join the queue, and get a **private Dodo code** when it's your turn.\n"
-        "Press **Start Order** to begin.",
-        color,
-    )
-    embed.add_field(name="Status", value=state, inline=False)
-    if waiting:
-        minutes = _queue_wait(entries)
-        wait = f" · new orders wait about **{minutes} min**" if minutes else ""
-        embed.add_field(name="Queue", value=f"**{waiting}** in line{wait}", inline=True)
-    else:
-        embed.add_field(name="Queue", value="Empty — no wait", inline=True)
+    header = "\n".join([
+        f"## {PANEL_TITLE_PREFIX} — {island}",
+        state,
+        "Build a pocket of items, join the queue, and get a **private Dodo code** when it's your turn.",
+    ])
     serving = queue_data.get("current_active_user") if isinstance(queue_data, dict) else None
-    if serving:
-        embed.add_field(name="Now serving", value=discord.utils.escape_markdown(str(serving))[:60], inline=True)
-    return embed
+    body = f"✈️ **Now serving** · {discord.utils.escape_markdown(str(serving))[:60]}" if serving else ""
+    return OrderPanelContent(color=color, header=header, body=body)
+
+
+def is_order_panel_message(message: discord.Message) -> bool:
+    """True for an Order Bot panel: the V2 card (found by its button ids) or a legacy embed panel."""
+    if "orderbot:start" in _component_custom_ids(message.components):
+        return True
+    return bool(message.components and message.embeds) and (message.embeds[0].title or "").startswith(PANEL_TITLE_PREFIX)
 
 
 # ─── Views: pocket builder ────────────────────────────────────────────────────
@@ -2284,45 +2298,61 @@ class ReorderView(discord.ui.View):
 
 # ─── Views: persistent panel ──────────────────────────────────────────────────
 
-class OrderPanelView(discord.ui.View):
+class OrderPanelView(discord.ui.LayoutView):
     """
-    Static custom_ids, so bot.add_view() in cog_load keeps every panel working after a restart.
+    The Order Bot panel as one Components V2 card: status and intro on top, the buttons inside the card.
+    Buttons carry static custom_ids, so the instance registered with bot.add_view() in cog_load keeps
+    every panel working after a restart; each rendered card also carries its own callbacks.
     "Notify me" is only shown while the Order Bot is closed.
     """
 
-    def __init__(self, cog: "OrderBotCog", is_open: bool = True):
+    def __init__(self, cog: "OrderBotCog", is_open: bool, content: OrderPanelContent):
         super().__init__(timeout=None)
         self.cog = cog
-        if is_open:
-            self.remove_item(self.notify)
-        self.add_item(discord.ui.Button(label="Web Order Bot", emoji="🌐", style=discord.ButtonStyle.link, url=WEB_ORDER_URL, row=1))
+
+        def button(label, emoji, style, custom_id, callback) -> discord.ui.Button:
+            btn = discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=custom_id)
+            btn.callback = callback
+            return btn
+
+        grey = discord.ButtonStyle.secondary
+        actions = discord.ui.ActionRow(
+            button("Start Order", "🛒", discord.ButtonStyle.success, "orderbot:start", self.start),
+            button("My Order", "📦", grey, "orderbot:myorder", self.my_order),
+            button("Queue", "📋", grey, "orderbot:queue", self.queue),
+            button("History", "🕘", grey, "orderbot:history", self.history),
+        )
+        extras = discord.ui.ActionRow(button("Guide", "📖", grey, "orderbot:guide", self.guide))
+        if not is_open:
+            extras.add_item(button("Notify me when open", "🔔", discord.ButtonStyle.primary, "orderbot:notify", self.notify))
+        extras.add_item(discord.ui.Button(label="Web Order Bot", emoji="🌐", url=WEB_ORDER_URL))
+
+        parts: list[discord.ui.Item] = [discord.ui.TextDisplay(content.header), discord.ui.Separator()]
+        if content.body:
+            parts.append(discord.ui.TextDisplay(content.body))
+        parts += [actions, extras, discord.ui.TextDisplay(f"-# {PANEL_FOOTER_TEXT}")]
+        self.add_item(discord.ui.Container(*parts, accent_colour=content.color))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         logger.error("[OrderBot] Panel button error: %s", error, exc_info=error)
         await _reply(interaction, "❌ Something went wrong. Please try again in a moment.")
 
-    @discord.ui.button(label="Start Order", emoji="🛒", style=discord.ButtonStyle.success, custom_id="orderbot:start", row=0)
-    async def start(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def start(self, interaction: discord.Interaction) -> None:
         await self.cog.open_pocket(interaction)
 
-    @discord.ui.button(label="My Order", emoji="📦", style=discord.ButtonStyle.primary, custom_id="orderbot:myorder", row=0)
-    async def my_order(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def my_order(self, interaction: discord.Interaction) -> None:
         await self.cog.show_my_order(interaction)
 
-    @discord.ui.button(label="Queue", emoji="📋", style=discord.ButtonStyle.secondary, custom_id="orderbot:queue", row=0)
-    async def queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def queue(self, interaction: discord.Interaction) -> None:
         await self.cog.show_queue(interaction)
 
-    @discord.ui.button(label="History", emoji="🕘", style=discord.ButtonStyle.secondary, custom_id="orderbot:history", row=0)
-    async def history(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def history(self, interaction: discord.Interaction) -> None:
         await self.cog.show_history(interaction)
 
-    @discord.ui.button(label="Guide", emoji="📖", style=discord.ButtonStyle.secondary, custom_id="orderbot:guide", row=1)
-    async def guide(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def guide(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(embed=build_guide_embed(), ephemeral=True)
 
-    @discord.ui.button(label="Notify me when open", emoji="🔔", style=discord.ButtonStyle.primary, custom_id="orderbot:notify", row=1)
-    async def notify(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def notify(self, interaction: discord.Interaction) -> None:
         await self.cog.subscribe_open_ping(interaction)
 
 
@@ -2337,9 +2367,9 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         self._trackers: dict[int, asyncio.Task] = {}       # user_id -> running tracker
         self._panel_sigs: dict[int, str] = {}              # channel_id -> last rendered panel
         self._dead_panels: set[int] = set()
-        self._panel_views: dict[bool, OrderPanelView] = {}  # is_open -> view
+        self._registered_panel: OrderPanelView | None = None  # handles clicks on panels after a restart
         self._panel_messages: dict[int, int] = {}          # channel_id -> panel message id (sticky)
-        self._last_panel: tuple[discord.Embed, str, bool] | None = None
+        self._last_panel: tuple[OrderPanelContent, str, bool] | None = None
         self._channel_locks: dict[int, asyncio.Lock] = {}  # serialises refresh vs. sticky repost
         self._bump_tasks: dict[int, asyncio.Task] = {}
         self._bump_first_seen: dict[int, float] = {}
@@ -2351,16 +2381,14 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         self._status_at = 0.0                              # monotonic time _status_line was built
         self._now_serving: str | None = None               # who the Order Bot is serving, from the last queue read
 
-    def _panel_view(self, is_open: bool) -> OrderPanelView:
-        view = self._panel_views.get(is_open)
-        if view is None:
-            view = self._panel_views[is_open] = OrderPanelView(self, is_open)
-        return view
+    def _panel_view(self, content: OrderPanelContent, is_open: bool) -> OrderPanelView:
+        return OrderPanelView(self, is_open, content)
 
     async def cog_load(self) -> None:
-        # The "closed" view carries every button, so registering it covers both layouts.
-        self.bot.add_view(self._panel_view(True))
-        self.bot.add_view(self._panel_view(False))
+        # The "closed" card carries every button, so registering it covers both layouts.
+        placeholder = OrderPanelContent(color=PANEL_EMBED_COLOR, header=PANEL_TITLE_PREFIX, body="")
+        self._registered_panel = OrderPanelView(self, False, placeholder)
+        self.bot.add_view(self._registered_panel)
         self.refresh_panels_loop.start()
         _spawn(self._resume_trackers())
 
@@ -2368,8 +2396,8 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         self.refresh_panels_loop.cancel()
         for task in list(self._trackers.values()) + list(self._bump_tasks.values()):
             task.cancel()
-        for view in self._panel_views.values():
-            view.stop()
+        if self._registered_panel is not None:
+            self._registered_panel.stop()
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         if isinstance(error, app_commands.MissingPermissions):
@@ -2834,18 +2862,18 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
 
     # ── Panel refresh ─────────────────────────────────────────────────────────
 
-    async def _panel_state(self) -> tuple[discord.Embed, str, bool]:
-        """(embed, change signature, taking orders) from the live bot status and queue."""
+    async def _panel_state(self) -> tuple[OrderPanelContent, str, bool]:
+        """(card content, change signature, taking orders) from the live bot status and queue."""
         client = _client()
         status, queue_data = await asyncio.gather(client.get_bot_status(), client.get_queue())
-        embed = build_panel_embed(status, queue_data)
+        content = build_panel_content(status, queue_data)
         is_open = _bot_accepting(status)
         self._status_line, self._status_at = status_line(status, queue_data), time.monotonic()
         serving = queue_data.get("current_active_user") if isinstance(queue_data, dict) else None
         self._now_serving = str(serving) if serving else None
-        sig = json.dumps([is_open, embed.description, [(f.name, f.value) for f in embed.fields]])
-        self._last_panel = (embed, sig, is_open)
-        return embed, sig, is_open
+        sig = json.dumps([is_open, content.color, content.header, content.body])
+        self._last_panel = (content, sig, is_open)
+        return content, sig, is_open
 
     def _lock_for(self, channel_id: int) -> asyncio.Lock:
         lock = self._channel_locks.get(channel_id)
@@ -2865,7 +2893,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         if not panels:
             return
         try:
-            embed, sig, is_open = await self._panel_state()
+            content, sig, is_open = await self._panel_state()
         except Exception as exc:
             logger.warning("[OrderBot] Could not build the panel: %s", exc)
             return
@@ -2888,11 +2916,11 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
                 if not message_id:
                     continue
                 try:
-                    await channel.get_partial_message(message_id).edit(embed=embed, view=self._panel_view(is_open))
+                    await _edit_panel(channel.get_partial_message(message_id), self._panel_view(content, is_open))
                     self._panel_sigs[channel_id] = sig
                 except discord.NotFound:
                     # Deleted or lost: adopt one found in recent history, else post a new one.
-                    new_id = await self._recover_panel(channel, embed, is_open)
+                    new_id = await self._recover_panel(channel, content, is_open)
                     if new_id:
                         self._panel_messages[channel_id] = new_id
                         self._panel_sigs[channel_id] = sig
@@ -2905,23 +2933,20 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
                 except discord.HTTPException as exc:
                     logger.warning("[OrderBot] Could not refresh the panel in %s: %s", channel_id, exc)
 
-    async def _recover_panel(self, channel: Any, embed: discord.Embed, is_open: bool) -> int | None:
+    async def _recover_panel(self, channel: Any, content: OrderPanelContent, is_open: bool) -> int | None:
         """The panel message no longer exists. Returns the id of the panel now in the channel, or None."""
-        view = self._panel_view(is_open)
+        view = self._panel_view(content, is_open)
         bot_id = getattr(self.bot.user, "id", None)
         if hasattr(channel, "history"):
             try:
                 async for candidate in channel.history(limit=25):
-                    if (
-                        candidate.author.id == bot_id and candidate.components and candidate.embeds
-                        and (candidate.embeds[0].title or "").startswith(PANEL_TITLE_PREFIX)
-                    ):
-                        await candidate.edit(embed=embed, view=view)
+                    if candidate.author.id == bot_id and is_order_panel_message(candidate):
+                        await _edit_panel(candidate, view)
                         return candidate.id
             except discord.HTTPException as exc:
                 logger.debug("[OrderBot] Could not scan %s for an existing panel: %s", channel.id, exc)
         try:
-            return (await channel.send(embed=embed, view=view)).id
+            return (await channel.send(view=view)).id
         except discord.HTTPException as exc:
             logger.warning("[OrderBot] Could not repost the panel in %s: %s", channel.id, exc)
             return None
@@ -2939,10 +2964,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         known = self._panel_messages.get(channel_id)
         if not known or message.id == known:
             return
-        if (
-            self.bot.user and message.author.id == self.bot.user.id and message.components and message.embeds
-            and (message.embeds[0].title or "").startswith(PANEL_TITLE_PREFIX)
-        ):
+        if self.bot.user and message.author.id == self.bot.user.id and is_order_panel_message(message):
             return   # our own freshly posted panel
         self._schedule_bump(channel_id)
 
@@ -2983,8 +3005,8 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
             async for last in channel.history(limit=1):
                 if last.id == old_id:
                     return   # already at the bottom
-            embed, sig, is_open = self._last_panel or await self._panel_state()
-            new_msg = await channel.send(embed=embed, view=self._panel_view(is_open))
+            content, sig, is_open = self._last_panel or await self._panel_state()
+            new_msg = await channel.send(view=self._panel_view(content, is_open))
             self._panel_messages[channel_id] = new_msg.id
             self._panel_sigs[channel_id] = sig
             await asyncio.to_thread(_save_panel, channel_id, new_msg.id)
@@ -3136,11 +3158,11 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
             logger.info("[OrderBot] Panel removed from %s by %s", channel.id, interaction.user)
             await interaction.followup.send(f"✅ Order Bot panel removed from <#{channel.id}>.", ephemeral=True)
             return
-        embed, sig, is_open = await self._panel_state()
+        content, sig, is_open = await self._panel_state()
         async with self._lock_for(channel.id):
             old_ids = {m for c, m in await asyncio.to_thread(_load_panels) if c == channel.id}
             old_ids.add(self._panel_messages.get(channel.id))
-            message = await channel.send(embed=embed, view=self._panel_view(is_open))
+            message = await channel.send(view=self._panel_view(content, is_open))
             self._panel_messages[channel.id] = message.id
             self._panel_sigs[channel.id] = sig
             self._dead_panels.discard(channel.id)

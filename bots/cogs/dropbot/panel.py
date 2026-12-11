@@ -13,7 +13,7 @@ from .constants import DODO_GIF, PANEL_EMBED_COLOR, PANEL_EMBED_COLOR_WARN, PANE
 from .state import _cooldown_left, _pop_cooldown, _spawn
 from .islands import _access_denied, _canonical_island, _interactive_map_url, _island_url
 from .status import PanelContent, _build_guide_embed, _err_embed, _panel_content, _find_dodo, _fire_dropbot_dodo_webhook, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
-from .ui_base import SubRulesPromptView, _reply, _send
+from .ui_base import SubRulesPromptView, _component_custom_ids, _reply, _send
 from .actions import _resolve_client
 from .views_villager import InteractiveVillagerPickerView
 from .views_catalog import CatalogSearchModal, InteractiveDropPickerView
@@ -359,20 +359,6 @@ class IslandPanelView(discord.ui.LayoutView):
 
 async def build_island_panel(island_name: str, status_data: dict | None = None) -> IslandPanelView:
     return IslandPanelView(island_name, status_data, await _panel_content(island_name, status_data))
-
-
-def _component_custom_ids(components) -> list[str]:
-    """Every custom_id in a message's components, through containers, sections and rows."""
-    found: list[str] = []
-    for comp in components or ():
-        cid = getattr(comp, "custom_id", None)
-        if cid:
-            found.append(cid)
-        found += _component_custom_ids(getattr(comp, "children", None))
-        accessory = getattr(comp, "accessory", None)
-        if accessory is not None:
-            found += _component_custom_ids([accessory])
-    return found
 
 
 def is_island_panel_message(message: discord.Message, island: str) -> bool:

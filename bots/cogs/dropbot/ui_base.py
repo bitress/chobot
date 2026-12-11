@@ -28,6 +28,30 @@ class SubRulesPromptView(discord.ui.View):
         )
 
 
+def _component_custom_ids(components) -> list[str]:
+    """Every custom_id in a message's components, through containers, sections and rows."""
+    found: list[str] = []
+    for comp in components or ():
+        cid = getattr(comp, "custom_id", None)
+        if cid:
+            found.append(cid)
+        found += _component_custom_ids(getattr(comp, "children", None))
+        accessory = getattr(comp, "accessory", None)
+        if accessory is not None:
+            found += _component_custom_ids([accessory])
+    return found
+
+
+async def _edit_panel(message: discord.Message | discord.PartialMessage, view: discord.ui.LayoutView) -> None:
+    """Edit a panel to a V2 `view`. Clearing the embed upgrades a legacy embed panel in place."""
+    try:
+        await message.edit(content=None, embed=None, view=view)
+    except discord.HTTPException as exc:
+        if exc.status != 400:
+            raise
+        await message.edit(view=view)   # already V2: Discord may refuse embed fields on it
+
+
 def _adopt(view: discord.ui.View, interaction: discord.Interaction) -> discord.ui.View:
     """Remember which interaction owns `view`'s message so it can show an expiry notice on timeout."""
     if isinstance(view, _OwnedView) and view._orig_interaction is None:

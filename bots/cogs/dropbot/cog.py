@@ -19,23 +19,13 @@ from .db import _get_panel_row, _init_tables, _load_all_panels, _load_sanrio_wiz
 from .islands import _access_denied, _canonical_island, _infer_island, _sub_category_id, _user_can_target
 from .parsing import _get_villager_names, _match_villagers, is_villager_list, parse_villager_list
 from .status import _err_embed, _panel_signature, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
-from .ui_base import SubRulesPromptView, _adopt, _reply
+from .ui_base import SubRulesPromptView, _adopt, _edit_panel, _reply
 from .actions import _perform_drop
 from .views_villager import InteractiveVillagerPickerView, SanrioInjectionWizardView, VillagerChoiceView, _resolve_villager_list, _start_injection, _start_multi_injection
 from .views_catalog import CatalogSearchModal, InteractiveDropPickerView, _show_catalog
 from .panel import ALL_REGISTERED_DYNAMIC_ITEMS, build_island_panel, is_island_panel_message
 
 logger = logging.getLogger("DropBotCog")
-
-
-async def _edit_panel(message: discord.Message | discord.PartialMessage, view: discord.ui.LayoutView) -> None:
-    """Edit a panel to `view`. Clearing the embed upgrades a legacy embed panel to the V2 layout in place."""
-    try:
-        await message.edit(content=None, embed=None, view=view)
-    except discord.HTTPException as exc:
-        if exc.status != 400:
-            raise
-        await message.edit(view=view)   # already V2: Discord may refuse embed fields on it
 
 
 # ─── DropBot Cog ──────────────────────────────────────────────────────────────
