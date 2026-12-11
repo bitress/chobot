@@ -103,3 +103,46 @@ def test_is_order_panel_message():
     legacy = SimpleNamespace(embeds=[SimpleNamespace(title="📦 Order Bot — Sinta")], components=[object()])
     assert ob.is_order_panel_message(legacy)
     assert not ob.is_order_panel_message(SimpleNamespace(embeds=[], components=[]))
+
+
+# ── Queue reply ───────────────────────────────────────────────────────────────
+
+def _queue_card(data, viewer=None):
+    async def build():
+        return ob.build_queue_card(data, viewer, 1700000000)
+    return asyncio.run(build())
+
+
+def _texts(view):
+    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+
+
+def test_queue_card_with_viewer_in_line():
+    data = {"current_active_user": "Ily | Celestia", "orders": [
+        {"queue_position": 1, "username": "Puffin", "status": "preparing", "estimated_minutes": 8},
+        {"queue_position": 2, "username": "Ann", "user_id": "42", "estimated_minutes": 14},
+    ]}
+    header, rows, footer = _texts(_queue_card(data, SimpleNamespace(id=42, display_name="Ann")))
+    assert header.splitlines() == [
+        "## 📋 Order Queue",
+        "**2** in line · a new order waits about **16 min**",
+        "📍 You're **#2** in line",
+        "✈️ Now serving · Ily \\| Celestia",
+    ]
+    assert rows.splitlines() == ["`#1` 🛠️ Puffin · ~8 min", "`#2` ⏳ Ann · ~14 min  ← **you**"]
+    assert footer == "-# Only you can see this · updated <t:1700000000:R>"
+
+
+def test_queue_card_long_line_is_capped():
+    data = {"orders": [{"queue_position": i, "username": f"U{i}"} for i in range(1, 31)]}
+    rows = _texts(_queue_card(data))[1]
+    assert rows.count("`#") == ob.QUEUE_CARD_ROWS and rows.endswith("…and 10 more")
+
+
+@pytest.mark.parametrize("data, text, color", [
+    ({"orders": []}, "The queue is empty", ob.PANEL_EMBED_COLOR),
+    ({"success": False, "error": "timeout"}, "isn't reachable", ob.PANEL_EMBED_COLOR_WARN),
+])
+def test_queue_card_empty_and_unreachable(data, text, color):
+    card = _queue_card(data)
+    assert text in _texts(card)[0] and card.children[0].accent_colour == color

@@ -1096,26 +1096,59 @@ def status_line(status: dict, queue_data: Any) -> str:
     return f"🟢 Open · **{waiting}** in line" + (f" · about **{wait} min** wait" if wait else "")
 
 
-def build_queue_embed(queue_data: Any, viewer: discord.abc.User | None = None) -> discord.Embed:
+QUEUE_CARD_ROWS = 20
+
+
+def build_queue_card(queue_data: Any, viewer: discord.abc.User | None = None, updated_ts: int | None = None) -> discord.ui.LayoutView:
+    """The Queue button's private reply as one Components V2 card."""
     entries = _queue_entries(queue_data)
+    footer = f"-# Only you can see this · updated <t:{int(updated_ts or time.time())}:R>"
+    card = discord.ui.LayoutView(timeout=None)
+
     if not entries:
         if isinstance(queue_data, dict) and queue_data.get("success") is False and queue_data.get("error"):
-            return _embed("📋 Order queue", "The Order Bot isn't reachable right now.", PANEL_EMBED_COLOR_WARN)
-        return _embed("📋 Order queue", "The queue is empty — order now and you're first in line!")
+            text, color = "## 📋 Order Queue\nThe Order Bot isn't reachable right now. Try again in a moment.", PANEL_EMBED_COLOR_WARN
+        else:
+            text, color = "## 📋 Order Queue\n🟢 The queue is empty: order now and you're first in line!", PANEL_EMBED_COLOR
+        card.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(text), discord.ui.TextDisplay(footer), accent_colour=color,
+        ))
+        return card
+
     viewer_id = str(viewer.id) if viewer else ""
     viewer_name = (getattr(viewer, "display_name", "") or "").lower()
     rows: list[str] = []
-    for entry in entries[:20]:
+    my_position = None
+    for entry in entries[:QUEUE_CARD_ROWS]:
         pos = entry.get("queue_position") or entry.get("position") or "?"
         name = discord.utils.escape_markdown(str(entry.get("username") or "Someone"))[:40]
         status = str(entry.get("status") or "queued")
         icon = {"preparing": "🛠️", "ready": "✈️"}.get(status, "⏳")
         eta = f" · ~{entry['estimated_minutes']} min" if entry.get("estimated_minutes") else ""
-        mine = viewer and (str(entry.get("user_id") or "") == viewer_id or str(entry.get("username") or "").lower() == viewer_name)
+        mine = bool(viewer) and (str(entry.get("user_id") or "") == viewer_id or str(entry.get("username") or "").lower() == viewer_name)
+        if mine and my_position is None:
+            my_position = pos
         rows.append(f"`#{pos}` {icon} {name}{eta}{'  ← **you**' if mine else ''}")
-    if len(entries) > 20:
-        rows.append(f"…and {len(entries) - 20} more")
-    return _embed(f"📋 Order queue ({len(entries)})", "\n".join(rows))
+    if len(entries) > QUEUE_CARD_ROWS:
+        rows.append(f"-# …and {len(entries) - QUEUE_CARD_ROWS} more")
+
+    wait = _queue_wait(entries)
+    summary = f"**{len(entries)}** in line" + (f" · a new order waits about **{wait} min**" if wait else "")
+    header = ["## 📋 Order Queue", summary]
+    if my_position is not None:
+        header.append(f"📍 You're **#{my_position}** in line")
+    serving = queue_data.get("current_active_user") if isinstance(queue_data, dict) else None
+    if serving:
+        header.append(f"✈️ Now serving · {discord.utils.escape_markdown(str(serving))[:60]}")
+
+    card.add_item(discord.ui.Container(
+        discord.ui.TextDisplay("\n".join(header)),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay("\n".join(rows)),
+        discord.ui.TextDisplay(footer),
+        accent_colour=PANEL_EMBED_COLOR,
+    ))
+    return card
 
 
 @dataclass(frozen=True)
@@ -2578,7 +2611,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
     async def show_queue(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         data = await _client().get_queue()
-        await interaction.followup.send(embed=build_queue_embed(data, interaction.user), ephemeral=True)
+        await interaction.followup.send(view=build_queue_card(data, interaction.user), ephemeral=True)
 
     async def show_history(self, interaction: discord.Interaction) -> None:
         username = await _order_gate(interaction)
