@@ -194,7 +194,6 @@ class DropItemsButton(
     template=r"dropbot:drop:(?P<island>[^:]+)",
 ):
     _btn_action, _btn_label, _btn_emoji = "drop", "Drop Items", "📦"
-    _btn_style = discord.ButtonStyle.primary
 
     async def callback(self, interaction: discord.Interaction) -> None:
         try:
@@ -294,7 +293,7 @@ ALL_REGISTERED_DYNAMIC_ITEMS = PANEL_ITEMS + (RefreshButton,)
 class IslandPanelView(discord.ui.View):
     """
     Row 0: Get Dodo · Drop Items · Search Catalog · Inject Villager
-    Row 1: Guide · Island Page (link)
+    Row 1: Guide · Page (link) · Map (link)
     The action buttons are DynamicItems registered in cog_load(), so this view needs no per-message
     bot.add_view() and survives restarts. The link button needs no registration.
     """
@@ -310,21 +309,27 @@ class IslandPanelView(discord.ui.View):
             monitoring_outage = bool(status_data.get("monitoring_outage", False))
             is_valid_dodo = bool(status_data.get("is_dodo_valid", True))
 
+        offline = not is_running and not monitoring_outage
         for item_cls in PANEL_ITEMS:
             btn = item_cls(island_name)
             if item_cls is GetDodoButton:
-                if not is_running and not monitoring_outage:
+                if offline:
                     btn.item.disabled = True
                     btn.item.label = "Bot Offline"
+                    btn.item.emoji = "🔌"
                     btn.item.style = discord.ButtonStyle.secondary
                 elif not is_valid_dodo and not monitoring_outage:
                     btn.item.disabled = True
                     btn.item.label = "Dodo not ready"
+                    btn.item.emoji = "⏳"
                     btn.item.style = discord.ButtonStyle.secondary
+            elif offline and item_cls in (DropItemsButton, InjectVillagerButton):
+                # Both need the SysBot; a live button that only errors is worse than a disabled one.
+                btn.item.disabled = True
             self.add_item(btn)
         self.add_item(
             discord.ui.Button(
-                label="Island Page",
+                label="Page",
                 emoji="🌐",
                 style=discord.ButtonStyle.link,
                 url=_island_url(island_name),
@@ -333,7 +338,7 @@ class IslandPanelView(discord.ui.View):
         )
         self.add_item(
             discord.ui.Button(
-                label="Interactive Map",
+                label="Map",
                 emoji="🗺️",
                 style=discord.ButtonStyle.link,
                 url=_interactive_map_url(island_name),

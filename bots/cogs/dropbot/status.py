@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 from utils.config import Config
@@ -451,6 +451,36 @@ def _bullets(names: list[str], cap: int = 10) -> str:
     return "\n".join(lines)[:1024]
 
 
+def _inline_names(names: list[str], cap: int = 10) -> str:
+    """'Mott · Tex · Marshal' — a compact one-paragraph list for the island panel."""
+    if not names:
+        return "*None*"
+    text = " · ".join(names[:cap])
+    if len(names) > cap:
+        text += f" *+{len(names) - cap} more*"
+    return text[:1024]
+
+
+_GAME_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?:\s*\((\d{4})-(\d{2})-(\d{2})\))?")
+
+
+def _format_game_time(game_time: object) -> str:
+    """'05:57 (2026-10-05)' -> '5:57 AM · Mon, Oct 5', the way the game shows it. Unparsed values pass through."""
+    text = str(game_time or "").strip()
+    match = _GAME_TIME_RE.match(text)
+    if not match or int(match.group(1)) > 23:
+        return text[:32]
+    hour, minute = int(match.group(1)), match.group(2)
+    clock = f"{hour % 12 or 12}:{minute} {'AM' if hour < 12 else 'PM'}"
+    if match.group(3):
+        try:
+            day = datetime(int(match.group(3)), int(match.group(4)), int(match.group(5)))
+            clock += f" · {day:%a, %b} {day.day}"
+        except ValueError:
+            pass
+    return clock
+
+
 _MAP_CACHE: dict[str, tuple[float, str]] = {}
 
 
@@ -565,48 +595,54 @@ async def _build_panel_embed(island_name: str, status_data: dict | None = None) 
     island_type = db_info.get("type") or ""
     db_map_url = db_info.get("map_url") or ""
 
-    header_parts = []
-    if island_type:
-        header_parts.append(f"🏝 **{island_type}**")
+    # One headline line: can I go now? Status and Dodo used to be two fields saying the same thing.
+    if not is_running:
+        state_line = "🔴 **Offline**"
+    elif is_valid_dodo:
+        state_line = "🟢 **Open** · Dodo ready"
+    else:
+        state_line = "🟡 **Online** · Dodo refreshing"
+    if is_running and game_time:
+        state_line += f" · 🕔 {_format_game_time(game_time)}"
+    if is_running and is_nooks_open:
+        state_line += " · 🛒 Nook's open"
 
-    desc_lines = [" · ".join(header_parts)]
+    desc_lines = [state_line]
+    if island_type:
+        desc_lines.append(f"🏝 **{island_type}**")
     if island_desc:
-        desc_lines.append(island_desc[:1000])
+        desc_lines.append("-# " + " ".join(island_desc.split())[:300])
 
     embed = discord.Embed(
-        title=f"{'<a:heartspin:766724170788372510>' if is_running else '<a:CampWarning:1172346431542140961>'} {island_name} Map",
+        title=f"{'<a:heartspin:766724170788372510>' if is_running else '<a:CampWarning:1172346431542140961>'} {island_name}",
         url=url,
         description="\n".join(desc_lines),
         color=color,
-        timestamp=datetime.now(timezone.utc),
     )
 
-    embed.add_field(name="Status", value="🟢 Online" if is_running else "🔴 Offline", inline=True)
-    embed.add_field(
-        name="Dodo",
-        value="✅ Ready" if is_valid_dodo else ("⏳ Refreshing" if is_running else "❌ Bot Offline"),
-        inline=True,
-    )
-    embed.add_field(name="Island time", value=game_time or "—", inline=True)
+    embed.add_field(name=f"🏡 Villagers ({len(villagers)}/10)", value=_inline_names(villagers, 10), inline=False)
 
     v_count = len(visitors)
     visitor_cap = status_data.get("visitor_cap") if status_data else None
-    visitor_title = (
-        f"🧳 Visitors ({v_count}/{visitor_cap})" if visitor_cap
-        else f"🧳 Visitors ({v_count})"
-    )
-    embed.add_field(name=f"🏡 Villagers ({len(villagers)}/10)", value=_bullets(villagers, 10), inline=True)
-    embed.add_field(name=visitor_title, value=_bullets(visitors, 8), inline=True)
+    if visitor_cap:
+        open_slots = max(int(visitor_cap) - v_count, 0)
+        visitor_title = f"🧳 Visitors ({v_count}/{visitor_cap})"
+        slots_text = f"{open_slots} slot{'s' if open_slots != 1 else ''} open"
+    else:
+        visitor_title = f"🧳 Visitors ({v_count})"
+        slots_text = "Nobody here yet"
+    if visitors:
+        visitor_value = _inline_names(visitors, 8) + (f"\n-# {slots_text}" if visitor_cap else "")
+    else:
+        visitor_value = slots_text if is_running else "—"
+    embed.add_field(name=visitor_title, value=visitor_value, inline=False)
     embed.add_field(name="\u200b", value=f"-# Updated <t:{int(time.time())}:R> · 📖 Guide for help", inline=False)
 
     # Map image as thumbnail (upper right): prefer DB map_url if set, otherwise fetch from CDN
     thumbnail_url = db_map_url if db_map_url else await _map_url_async(island_name)
     embed.set_thumbnail(url=thumbnail_url)
 
-    footer_parts = [PANEL_FOOTER_TEXT]
-    if is_nooks_open:
-        footer_parts.append("🛒 Nook's Open")
-    embed.set_footer(text=" • ".join(footer_parts), icon_url=PANEL_FOOTER_ICON)
+    embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
     return embed
 
 
