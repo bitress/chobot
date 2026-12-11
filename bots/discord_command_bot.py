@@ -232,6 +232,81 @@ def build_island_status_card(status: dict, channel_label, updated_ts: int) -> di
     return card
 
 
+ISLANDS_REPLY_SECTION_MAX = 1100   # characters per island type; three types stay under the 4000 card limit
+
+
+def _island_line(status: str, label: str) -> str:
+    icon = "🟢" if status == "✅" else "🔴" if status == "❌" else "❓"
+    return f"{icon} {label}"
+
+
+def _capped(parts: list[str], sep: str, limit: int) -> str:
+    shown: list[str] = []
+    for part in parts:
+        if sum(len(x) + len(sep) for x in shown) + len(part) > limit:
+            break
+        shown.append(part)
+    text = sep.join(shown)
+    if len(shown) < len(parts):
+        text += f"{sep}…and {len(parts) - len(shown)} more"
+    return text
+
+
+def build_islands_reply_card(
+    title: str,
+    sections: list[tuple[str, str, list, int, int]],
+    mode: str,
+    channel_label,
+    requester: str,
+    updated_ts: int,
+) -> discord.ui.LayoutView:
+    """The /islands reply as one Components V2 card.
+
+    ``sections`` are (name, emoji, results, online, total) per island type, ``results`` as from
+    _compute_island_status. ``mode`` "summary" lists only what is down; "all" lists every island.
+    """
+    online = sum(sec[3] for sec in sections)
+    total = sum(sec[4] for sec in sections)
+    if total and online == total:
+        color = discord.Color.green()
+    elif online:
+        color = discord.Color.orange()
+    else:
+        color = discord.Color.red()
+
+    header = f"## {title}\n{_status_progress_bar(online, total)}  **{online}/{total}** online"
+    if len(sections) > 1:
+        header += "\n" + " · ".join(f"{emoji} {name} `{on}/{tot}`" for name, emoji, _, on, tot in sections)
+
+    blocks: list[str] = []
+    for name, emoji, results, on, tot in sections:
+        if mode == "all":
+            if not results:
+                blocks.append(f"**{emoji} {name} — 0/0**\n*No islands configured.*")
+                continue
+            lines = [_island_line(st, channel_label(n, c)) for n, st, _, c in results]
+            blocks.append(f"**{emoji} {name} — {on}/{tot}**\n" + _capped(lines, " · ", ISLANDS_REPLY_SECTION_MAX))
+        else:
+            lines = [_island_line(st, channel_label(n, c)) for n, st, _, c in results if st != "✅"]
+            if lines:
+                blocks.append(
+                    f"**{Config.EMOJI_FAIL} {name} — Needs attention ({len(lines)})**\n"
+                    + _capped(lines, "\n", ISLANDS_REPLY_SECTION_MAX)
+                )
+            else:
+                blocks.append(f"{Config.STAR_PINK} **{name}** · all clear, every island is active.")
+
+    parts: list[discord.ui.Item] = [discord.ui.TextDisplay(header)]
+    for block in blocks:
+        parts += [discord.ui.Separator(), discord.ui.TextDisplay(block)]
+    parts.append(discord.ui.TextDisplay(
+        f"-# Requested by {discord.utils.escape_markdown(requester)[:60]} · <t:{updated_ts}:R>"
+    ))
+    card = discord.ui.LayoutView(timeout=None)
+    card.add_item(discord.ui.Container(*parts, accent_colour=color))
+    return card
+
+
 def _resolve_island_by_channel(self, channel_id: int) -> str | None:
     """Look up the island name whose channel_id matches *channel_id*, straight
     from the `islands` table. Returns None if this channel isn't linked to
@@ -4033,62 +4108,6 @@ class DiscordCommandCog(commands.Cog):
         logger.info(f"[DISCORD] Ask command by {ctx.author.name}: {question[:80]}")
 
     @staticmethod
-    def _progress_bar(filled: int, total: int, length: int = 14) -> str:
-        if total == 0:
-            return "░" * length
-        filled_blocks = round((filled / total) * length)
-        return "▰" * filled_blocks + "▱" * (length - filled_blocks)
-
-    @staticmethod
-    def _problem_lines(results: list, format_channel) -> list[str]:
-        """Return formatted lines for only the non-online entries in a results list."""
-        lines = []
-        for n, s, _, c in results:
-            if s == "✅":
-                continue  # <-- skip islands that are actually online
-            icon = "🔴" if s == "❌" else "❓"
-            lines.append(f"{icon} {format_channel(n, c)}")
-        return lines
-
-    @staticmethod
-    def _all_lines(results: list, format_channel) -> list[str]:
-        """Return formatted lines for every island in a results list, online included.
-        Matches the 🟢/🔴/❓ + channel-mention style used in the sticky status embed."""
-        lines = []
-        for n, s, _, c in results:
-            icon = "🟢" if s == "✅" else "🔴" if s == "❌" else "❓"
-            lines.append(f"{icon} {format_channel(n, c)}")
-        return lines
-
-    def _add_status_fields(
-        self,
-        embed: discord.Embed,
-        name: str,
-        emoji: str,
-        results: list,
-        online: int,
-        total: int,
-        format_channel,
-        view: str,
-    ) -> None:
-        """Add island status field(s) for one category, formatted per the requested view.
-
-        view == 'all'     -> every island, header shows 'Sub — 19/20' style, like the screenshot.
-        view == 'summary' -> only non-online islands ('needs attention').
-        """
-        if view == "all":
-            lines = self._all_lines(results, format_channel)
-            if not lines:
-                embed.add_field(name=f"{emoji} {name} — 0/0", value="*No islands configured.*", inline=True)
-                return
-            chunks = self._chunk_lines(lines)
-            for i, chunk in enumerate(chunks):
-                label = f"{emoji} {name} — {online}/{total}" if i == 0 else f"{emoji} {name} (cont.)"
-                embed.add_field(name=label, value=chunk, inline=True)
-        else:
-            self._add_attention_fields(embed, name, self._problem_lines(results, format_channel))
-            
-    @staticmethod
     def _chunk_lines(lines: list[str], limit: int = 1024) -> list[str]:
         """Split a list of lines into chunks that each fit Discord's 1024-char field limit."""
         chunks, current = [], ""
@@ -4103,16 +4122,6 @@ class DiscordCommandCog(commands.Cog):
         if current:
             chunks.append(current)
         return chunks or ["*none*"]
-
-    def _add_attention_fields(self, embed: discord.Embed, name: str, lines: list[str]) -> None:
-        """Add one or more 'needs attention' fields, chunked to fit the 1024-char limit."""
-        if not lines:
-            embed.add_field(name=f"{Config.STAR_PINK} {name} — All Clear", value="Every island is active.", inline=False)
-            return
-        chunks = self._chunk_lines(lines)
-        for i, chunk in enumerate(chunks):
-            label = f"{Config.EMOJI_FAIL} {name} — Needs Attention ({len(lines)})" if i == 0 else f"⚠️ {name} (cont.)"
-            embed.add_field(name=label, value=chunk, inline=False)
 
     @commands.hybrid_command(name="islands", aliases=["islandstatus", "checkislands"])
     @app_commands.describe(
@@ -4162,15 +4171,6 @@ class DiscordCommandCog(commands.Cog):
             include_free=show_free,
             include_order=show_order,
         )
-        sub_results = status["sub_results"]
-        sub_online = status["sub_online"]
-        free_results = status["free_results"]
-        free_online = status["free_online"]
-        order_results = status["order_results"]
-        order_online = status["order_online"]
-
-        # --- Build embed(s) ---
-        pfp_url = ctx.author.avatar.url if ctx.author.avatar else Config.DEFAULT_PFP
 
         def format_channel(island_name: str, channel_id: int | None) -> str:
             if not channel_id:
@@ -4180,108 +4180,25 @@ class DiscordCommandCog(commands.Cog):
                 return f"<#{channel_id}>"
             return f"{island_name}"
 
-        if kind == "sub":
-            total = len(Config.SUB_ISLANDS)
-            title = "🏝️ Sub Island Status"
-            desc = (
-                f"{self._progress_bar(sub_online, total)}  **{sub_online}/{total}** online"
-                if view == "summary"
-                else f"**{sub_online}/{total}** islands active"
-            )
-            embed = discord.Embed(
-                title=title,
-                description=desc,
-                color=discord.Color.green() if sub_online == total else (
-                    discord.Color.orange() if sub_online > 0 else discord.Color.red()
-                ),
-                timestamp=discord.utils.utcnow()
-            )
-            self._add_status_fields(embed, "Sub", "🏝️", sub_results, sub_online, total, format_channel, view)
-            embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=pfp_url)
-            embed.set_image(url=Config.FOOTER_LINE)
-            await ctx.reply(embed=embed)
-            logger.info(f"[DISCORD] Sub island status check: {sub_online}/{total} online")
-
-        elif kind == "free":
-            total = len(Config.FREE_ISLANDS)
-            title = "🌴 Free Island Status"
-            desc = (
-                f"{self._progress_bar(free_online, total)}  **{free_online}/{total}** online"
-                if view == "summary"
-                else f"**{free_online}/{total}** islands active"
-            )
-            embed = discord.Embed(
-                title=title,
-                description=desc,
-                color=discord.Color.green() if free_online == total else (
-                    discord.Color.orange() if free_online > 0 else discord.Color.red()
-                ),
-                timestamp=discord.utils.utcnow()
-            )
-            self._add_status_fields(embed, "Free", "🌴", free_results, free_online, total, format_channel, view)
-            embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=pfp_url)
-            embed.set_image(url=Config.FOOTER_LINE)
-            await ctx.reply(embed=embed)
-            logger.info(f"[DISCORD] Free island status check: {free_online}/{total} online")
-
-        elif kind == "order":
-            total = len(getattr(Config, "ORDER_BOT_ISLANDS", []))
-            title = "📦 Order Island Status"
-            desc = (
-                f"{self._progress_bar(order_online, total)}  **{order_online}/{total}** online"
-                if view == "summary"
-                else f"**{order_online}/{total}** islands active"
-            )
-            embed = discord.Embed(
-                title=title,
-                description=desc,
-                color=discord.Color.green() if order_online == total else (
-                    discord.Color.orange() if order_online > 0 else discord.Color.red()
-                ),
-                timestamp=discord.utils.utcnow()
-            )
-            self._add_status_fields(embed, "Order", "📦", order_results, order_online, total, format_channel, view)
-            embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=pfp_url)
-            embed.set_image(url=Config.FOOTER_LINE)
-            await ctx.reply(embed=embed)
-            logger.info(f"[DISCORD] Order island status check: {order_online}/{total} online")
-
-        else:
-            # Combined embed (no argument)
-            sub_total   = len(Config.SUB_ISLANDS)
-            free_total  = len(Config.FREE_ISLANDS)
-            order_total = len(getattr(Config, "ORDER_BOT_ISLANDS", []))
-            total       = sub_total + free_total + order_total
-            combined_online = sub_online + free_online + order_online
-
-            if view == "all":
-                desc = f"**{combined_online}/{total}** islands active"
-            else:
-                desc = (
-                    f"{self._progress_bar(combined_online, total)}  **{combined_online}/{total}** online\n\n"
-                    f"🏝️ Sub `{sub_online}/{sub_total}` • 🌴 Free `{free_online}/{free_total}` • 📦 Order `{order_online}/{order_total}`"
-                )
-
-            embed = discord.Embed(
-                title="🏝️ Island Status",
-                description=desc,
-                color=discord.Color.green() if combined_online == total else (
-                    discord.Color.orange() if combined_online > 0 else discord.Color.red()
-                ),
-                timestamp=discord.utils.utcnow()
-            )
-            self._add_status_fields(embed, "Sub",   "🏝️", sub_results,   sub_online,   sub_total,   format_channel, view)
-            self._add_status_fields(embed, "Free",  "🌴", free_results,  free_online,  free_total,  format_channel, view)
-            self._add_status_fields(embed, "Order", "📦", order_results, order_online, order_total, format_channel, view)
-            embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=pfp_url)
-            embed.set_image(url=Config.FOOTER_LINE)
-            await ctx.reply(embed=embed)
-            logger.info(
-                f"[DISCORD] Combined island status: sub {sub_online}/{sub_total}, "
-                f"free {free_online}/{free_total}, order {order_online}/{order_total}"
-            )
-        
-        
+        types = [
+            ("sub", "Sub", "🏝️", len(Config.SUB_ISLANDS)),
+            ("free", "Free", "🌴", len(Config.FREE_ISLANDS)),
+            ("order", "Order", "📦", len(getattr(Config, "ORDER_BOT_ISLANDS", []))),
+        ]
+        sections = [
+            (name, emoji, status[f"{key}_results"], status[f"{key}_online"], total)
+            for key, name, emoji, total in types
+            if kind in ("", key)
+        ]
+        title = "🏝️ Island Status" if not kind else f"{sections[0][1]} {sections[0][0]} Island Status"
+        card = build_islands_reply_card(
+            title, sections, view, format_channel, ctx.author.display_name, int(time.time()),
+        )
+        await ctx.reply(view=card)
+        logger.info(
+            "[DISCORD] Island status check (%s): %s",
+            kind or "all", ", ".join(f"{name.lower()} {on}/{tot}" for name, _, _, on, tot in sections),
+        )
 
 
     @commands.hybrid_command(name="injectvillager", aliases=["iv"])

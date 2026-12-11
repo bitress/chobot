@@ -255,3 +255,49 @@ def test_click_on_old_embed_panel_upgrades_and_remembers_it(nick_state):
     assert len(calls) == 2                        # the button still answered both clicks
     assert nick_state == [(300, "NicknamePanelView")]
     assert np.load_panels() == [{"channel_id": 30, "message_id": 300}]
+
+
+# ── /islands reply ────────────────────────────────────────────────────────────
+
+def _reply_card(sections, mode="summary", title="🏝️ Island Status"):
+    return _built(lambda: dcb.build_islands_reply_card(title, sections, mode, _label, "Ann", 1700000000))
+
+
+SUB = ("Sub", "🏝️", [("Kilig", "✅", "", 11), ("Lakan", "❌", "", 12)], 1, 2)
+FREE = ("Free", "🌴", [("Hiraya", "✅", "", None)], 1, 1)
+ORDER = ("Order", "📦", [], 0, 0)
+
+
+def test_islands_reply_summary():
+    card = _reply_card([SUB, FREE, ORDER])
+    assert card.children[0].accent_colour == discord.Color.orange()
+    header, sub, free, order, footer = _texts(card)
+    assert header.splitlines()[1].endswith("**2/3** online")
+    assert header.splitlines()[2] == "🏝️ Sub `1/2` · 🌴 Free `1/1` · 📦 Order `0/0`"
+    assert sub.splitlines()[1:] == ["🔴 <#12>"] and "Needs attention (1)" in sub
+    assert free.endswith("**Free** · all clear, every island is active.")
+    assert footer == "-# Requested by Ann · <t:1700000000:R>"
+
+
+def test_islands_reply_all_one_type():
+    card = _reply_card([SUB], mode="all", title="🏝️ Sub Island Status")
+    header, sub, _ = _texts(card)
+    assert header.startswith("## 🏝️ Sub Island Status\n") and "`" not in header   # no per-type line for one type
+    assert sub == "**🏝️ Sub — 1/2**\n🟢 <#11> · 🔴 <#12>"
+
+
+def test_islands_reply_long_lists_fit_the_card():
+    rows = [(f"Island{i}", "❌", "", None) for i in range(200)]
+    sections = [("Sub", "🏝️", rows, 0, 200), ("Free", "🌴", rows, 0, 200), ("Order", "📦", rows, 0, 200)]
+    for mode in ("summary", "all"):
+        card = _reply_card(sections, mode=mode)
+        assert card.children[0].accent_colour == discord.Color.red()
+        assert card.content_length() < 4000 and _texts(card)[1].endswith("more")
+
+
+def test_islands_reply_is_not_taken_for_the_sticky():
+    cog = _cog()
+    texts = _texts(_reply_card([SUB, FREE, ORDER]))
+    reply = SimpleNamespace(author=SimpleNamespace(id=1), embeds=[],
+                            components=[SimpleNamespace(children=[SimpleNamespace(content=t) for t in texts])])
+    assert not cog._is_island_status_sticky(reply)
