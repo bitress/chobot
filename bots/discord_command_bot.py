@@ -46,6 +46,7 @@ from utils.ota_update import run_update as run_ota_update, venv_python as ota_ve
 from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
 from utils.sysbot_telemetry import get_cached_island_telemetry
 from bots.cogs.drop_bot_cog import DropBotCog
+from bots.cogs.dropbot.ui_base import _edit_panel
 from bots.cogs.order_bot_cog import OrderBotCog
 from bots.nickname_panel import (
     NicknamePanelView,
@@ -440,13 +441,23 @@ def hey_line(user_id: int, private: bool, tail: str = "...") -> str | None:
 
 
 def island_online_state(payload: Any) -> bool | None:
-    """Online state of an island API payload: True, False, or None when unknown."""
+    """Online state of an island API payload: True, False, or None when unknown.
+
+    Reads the SysBot flag first. /api/islands sends ``bot_online``; ``status`` is not enough on
+    its own: the bot calls the API signed out, so every Sub Island's status is masked to
+    "SUB ONLY", and an island renewing its Dodo reads "REFRESHING" while it is up.
+    """
     if not isinstance(payload, dict):
         return None
-    bot_online = payload.get("discord_bot_online")
-    if bot_online is not None:
-        return bool(bot_online)
-    return str(payload.get("status", "")).upper() == "ONLINE"
+    for key in ("discord_bot_online", "bot_online"):
+        if payload.get(key) is not None:
+            return bool(payload[key])
+    status = str(payload.get("status") or "").strip().upper()
+    if status in ("ONLINE", "REFRESHING"):
+        return True
+    if status == "OFFLINE":
+        return False
+    return None   # "SUB ONLY" or missing: the payload doesn't say
 
 
 def _stock_description(locations: str | None, known: bool = True) -> str | None:
@@ -903,37 +914,33 @@ FIND_PANELS_FILE = Path("find_panels.json")
 FIND_PANEL_REFRESH_MINUTES = 5
 
 
-def build_find_panel_embed(guild_icon: str | None = None, stats: dict | None = None) -> discord.Embed:
-    """Build the persistent Find Station panel embed.
+FIND_PANEL_ACCENT = discord.Color.teal()
+FIND_PANEL_FALLBACK_ICON = "https://nh-cdn.catalogue.ac/NpcIcon/brd09.png"
 
-    ``stats`` (from DiscordCommandCog._find_panel_stats) adds a live summary line;
+
+def build_find_panel_text(stats: dict | None = None) -> tuple[str, str, str]:
+    """(header, stats, footer) markdown for the Find Station card. ``stats`` is "" without stats.
+
+    ``stats`` (from DiscordCommandCog._find_panel_stats) adds the live summary;
     the panel is re-rendered every FIND_PANEL_REFRESH_MINUTES to keep it current.
     """
-    lines = [
-        "Search every Sub Island for items and villagers.",
-        "Results are only visible to you.",
-        "",
-        "**Status:** 🟢 online · 🔴 offline · ⚪ unknown",
-        "**Tip:** Not sure of the spelling? Type part of a name and pick from the suggestions.",
-    ]
+    header = "\n".join([
+        f"## {Config.EMOJI_SEARCH} Find Station",
+        "Search every Sub Island for items and villagers. Results are only visible to you.",
+    ])
+    stats_text = ""
     if stats:
         summary = [f"📦 **{stats['items']:,}** items", f"🐾 **{stats['villagers']:,}** villagers"]
         if stats.get("islands_total"):
             summary.append(f"🏝️ **{stats['islands_online']}/{stats['islands_total']}** islands online")
-        lines += ["", " · ".join(summary)]
+        stats_text = " · ".join(summary)
         if stats.get("updated_ts"):
-            lines.append(f"*Data updated <t:{stats['updated_ts']}:R>*")
-
-    embed = discord.Embed(
-        title=f"{Config.EMOJI_SEARCH} Find Station",
-        description="\n".join(lines),
-        color=discord.Color.teal(),
-    )
-    embed.set_thumbnail(url=guild_icon or "https://nh-cdn.catalogue.ac/NpcIcon/brd09.png")
-    if getattr(Config, "FOOTER_LINE", None):
-        embed.set_image(url=Config.FOOTER_LINE)
-    embed.set_footer(text="Chopaeng Camp™ • Powered by Chobot")
-    return embed
+            stats_text += f"\n-# Data updated <t:{stats['updated_ts']}:R>"
+    footer = "\n".join([
+        "-# 💡 Not sure of the spelling? Type part of a name and pick from the suggestions.",
+        "-# Results: 🟢 online · 🔴 offline · ⚪ unknown · Chopaeng Camp™ • Powered by Chobot",
+    ])
+    return header, stats_text, footer
 
 
 class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
@@ -1084,76 +1091,67 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
             await interaction.response.send_message("❌ Something went wrong. Try again.", ephemeral=True)
 
 
-class FindPanelView(discord.ui.View):
-    """Persistent, channel-deployable Find Station panel.
+class FindPanelView(discord.ui.LayoutView):
+    """Persistent, channel-deployable Find Station panel as one Components V2 card.
 
-    Mirrors the OrderPanelView pattern — deployed by /findpanel or /find-station
-    and survives bot restarts because all buttons carry stable custom_ids and timeout=None.
+    Deployed by /findpanel, /place or find-station. Buttons carry stable custom_ids and
+    timeout=None, so the instance registered in setup_hook keeps panels working after a restart;
+    each rendered card also carries its own callbacks. Build with stats via
+    DiscordCommandCog._build_find_panel; FindPanelView() alone is the stats-less card.
     """
 
-    def __init__(self):
+    def __init__(self, stats: dict | None = None, guild_icon: str | None = None):
         super().__init__(timeout=None)  # Persistent — never times out
+
+        def button(label, emoji, style, custom_id, callback) -> discord.ui.Button:
+            btn = discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=custom_id)
+            btn.callback = callback
+            return btn
+
+        grey = discord.ButtonStyle.secondary
+        actions = discord.ui.ActionRow(
+            button("Search", "🔍", discord.ButtonStyle.primary, "find_panel_btn_search", self.btn_search),
+            button("Items", "📦", grey, "find_panel_btn_items", self.btn_search_items),
+            button("Villagers", "🐾", grey, "find_panel_btn_villagers", self.btn_search_villagers),
+            button("Random", "🎲", grey, "find_panel_btn_random", self.btn_random),
+        )
+        header, stats_text, footer = build_find_panel_text(stats)
+        parts: list[discord.ui.Item] = [
+            discord.ui.Section(
+                discord.ui.TextDisplay(header),
+                accessory=discord.ui.Thumbnail(guild_icon or FIND_PANEL_FALLBACK_ICON),
+            ),
+            discord.ui.Separator(),
+        ]
+        if stats_text:
+            parts.append(discord.ui.TextDisplay(stats_text))
+        parts += [actions, discord.ui.TextDisplay(footer)]
+        self.add_item(discord.ui.Container(*parts, accent_colour=FIND_PANEL_ACCENT))
 
     # ── Unified Search (Items & Villagers) ────────────────────────────────────
 
-    @discord.ui.button(
-        label="Search",
-        style=discord.ButtonStyle.primary,
-        emoji="🔍",
-        custom_id="find_panel_btn_search",
-        row=0,
-    )
-    async def btn_search(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    async def btn_search(self, interaction: discord.Interaction):
         """Open the unified Find Station search modal."""
         modal = FindStationModal()
         await interaction.response.send_modal(modal)
 
     # ── Search Items ──────────────────────────────────────────────────────────
 
-    @discord.ui.button(
-        label="Items",
-        style=discord.ButtonStyle.secondary,
-        emoji="📦",
-        custom_id="find_panel_btn_items",
-        row=0,
-    )
-    async def btn_search_items(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    async def btn_search_items(self, interaction: discord.Interaction):
         """Open the item search modal."""
         modal = _FindPanelItemModal()
         await interaction.response.send_modal(modal)
 
     # ── Search Villagers ──────────────────────────────────────────────────────
 
-    @discord.ui.button(
-        label="Villagers",
-        style=discord.ButtonStyle.secondary,
-        emoji="🐾",
-        custom_id="find_panel_btn_villagers",
-        row=0,
-    )
-    async def btn_search_villagers(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    async def btn_search_villagers(self, interaction: discord.Interaction):
         """Open the villager search modal."""
         modal = _FindPanelVillagerModal()
         await interaction.response.send_modal(modal)
 
     # ── Random ────────────────────────────────────────────────────────────────
 
-    @discord.ui.button(
-        label="Random",
-        style=discord.ButtonStyle.secondary,
-        emoji="🎲",
-        custom_id="find_panel_btn_random",
-        row=0,
-    )
-    async def btn_random(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    async def btn_random(self, interaction: discord.Interaction):
         """Show a random item from the cache."""
         await interaction.response.defer(ephemeral=True)
         cog: DiscordCommandCog | None = None
@@ -2213,14 +2211,14 @@ class DiscordCommandCog(commands.Cog):
             "updated_ts": int(last_update.timestamp()) if last_update else None,
         }
 
-    async def _build_find_panel(self, guild_or_ctx: Any) -> discord.Embed:
-        """Panel embed with live stats; falls back to the static panel if stats fail."""
+    async def _build_find_panel(self, guild_or_ctx: Any) -> "FindPanelView":
+        """Panel card with live stats; falls back to the static card if stats fail."""
         stats = None
         try:
             stats = await self._find_panel_stats()
         except Exception as exc:
             logger.warning(f"[DISCORD] Find Station stats unavailable: {exc}")
-        return build_find_panel_embed(guild_icon=resolve_guild_icon(guild_or_ctx, self.bot), stats=stats)
+        return FindPanelView(stats=stats, guild_icon=resolve_guild_icon(guild_or_ctx, self.bot))
 
     @staticmethod
     def _load_find_panels() -> list[dict]:
@@ -2272,12 +2270,12 @@ class DiscordCommandCog(commands.Cog):
                     kept.append(panel)
                     continue
 
-            embed = build_find_panel_embed(
-                guild_icon=resolve_guild_icon(getattr(channel, "guild", None) or channel, self.bot),
+            view = FindPanelView(
                 stats=stats,
+                guild_icon=resolve_guild_icon(getattr(channel, "guild", None) or channel, self.bot),
             )
             try:
-                await channel.get_partial_message(panel["message_id"]).edit(embed=embed, view=FindPanelView())
+                await _edit_panel(channel.get_partial_message(panel["message_id"]), view)
                 kept.append(panel)
             except discord.NotFound:
                 logger.info(f"[DISCORD] Find Station panel {panel['message_id']} was deleted; forgetting it.")
@@ -3771,8 +3769,7 @@ class DiscordCommandCog(commands.Cog):
             return
 
         try:
-            embed = await self._build_find_panel(target or interaction)
-            panel_msg = await target.send(embed=embed, view=FindPanelView())
+            panel_msg = await target.send(view=await self._build_find_panel(target or interaction))
             self._register_find_panel(panel_msg)
             await interaction.followup.send(
                 f"✅ Find Station deployed to {target.mention}!", ephemeral=True
@@ -3814,8 +3811,7 @@ class DiscordCommandCog(commands.Cog):
             return
 
         try:
-            embed = await self._build_find_panel(target or interaction)
-            panel_msg = await target.send(embed=embed, view=FindPanelView())
+            panel_msg = await target.send(view=await self._build_find_panel(target or interaction))
             self._register_find_panel(panel_msg)
             await interaction.followup.send(
                 f"✅ **Find Station** deployed to {target.mention}!", ephemeral=True
@@ -6267,14 +6263,14 @@ class DiscordCommandCog(commands.Cog):
 
         if ctx.interaction:
             await ctx.interaction.response.defer(ephemeral=True, thinking=True)
-        embed = await self._build_find_panel(ctx.guild)
+        view = await self._build_find_panel(ctx.guild)
         if ctx.interaction:
-            panel_msg = await ctx.channel.send(embed=embed, view=FindPanelView())
+            panel_msg = await ctx.channel.send(view=view)
             await ctx.interaction.followup.send("✅ Find Station panel deployed to this channel!", ephemeral=True)
         else:
             with contextlib.suppress(Exception):
                 await ctx.message.delete()
-            panel_msg = await ctx.channel.send(embed=embed, view=FindPanelView())
+            panel_msg = await ctx.channel.send(view=view)
         self._register_find_panel(panel_msg)
 
     @find_station.error
