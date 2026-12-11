@@ -10,7 +10,6 @@ import time
 from dataclasses import dataclass
 from discord import app_commands
 from discord.ext import commands, tasks
-from typing import Any
 from utils.acnh_catalog import ACNHCatalog
 from utils.config import Config
 
@@ -19,14 +18,24 @@ from .state import _close_http
 from .db import _get_panel_row, _init_tables, _load_all_panels, _load_sanrio_wizard_state, _panel_channel_ids_cached, _upsert_panel
 from .islands import _access_denied, _canonical_island, _infer_island, _sub_category_id, _user_can_target
 from .parsing import _get_villager_names, _match_villagers, is_villager_list, parse_villager_list
-from .status import _build_panel_embed, _embed_signature, _err_embed, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
+from .status import _err_embed, _panel_signature, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
 from .ui_base import SubRulesPromptView, _adopt, _reply
 from .actions import _perform_drop
 from .views_villager import InteractiveVillagerPickerView, SanrioInjectionWizardView, VillagerChoiceView, _resolve_villager_list, _start_injection, _start_multi_injection
 from .views_catalog import CatalogSearchModal, InteractiveDropPickerView, _show_catalog
-from .panel import ALL_REGISTERED_DYNAMIC_ITEMS, IslandPanelView
+from .panel import ALL_REGISTERED_DYNAMIC_ITEMS, build_island_panel, is_island_panel_message
 
 logger = logging.getLogger("DropBotCog")
+
+
+async def _edit_panel(message: discord.Message | discord.PartialMessage, view: discord.ui.LayoutView) -> None:
+    """Edit a panel to `view`. Clearing the embed upgrades a legacy embed panel to the V2 layout in place."""
+    try:
+        await message.edit(content=None, embed=None, view=view)
+    except discord.HTTPException as exc:
+        if exc.status != 400:
+            raise
+        await message.edit(view=view)   # already V2: Discord may refuse embed fields on it
 
 
 # ─── DropBot Cog ──────────────────────────────────────────────────────────────
@@ -137,8 +146,8 @@ class DropBotCog(commands.Cog, name="DropBot"):
                         return
 
                 status = await fetch_island_live_status(island)
-                embed = await _build_panel_embed(island, status)
-                sig = _embed_signature(embed)
+                view = await build_island_panel(island, status)
+                sig = _panel_signature(view)
                 now = time.monotonic()
                 prev = self._sigs.get(cid)
 
@@ -153,16 +162,11 @@ class DropBotCog(commands.Cog, name="DropBot"):
                 if prev and prev.sig == sig and not dodo_changed and now - prev.last_edit < FORCE_EDIT_SECONDS:
                     return
 
-                view_to_attach = IslandPanelView(island, status) if (prev is None or dodo_changed) else None
-
                 # 1. Edit known message id
                 if message_id:
                     partial = channel.get_partial_message(message_id)
-                    kwargs: dict[str, Any] = {"embed": embed}
-                    if view_to_attach is not None:
-                        kwargs["view"] = view_to_attach
                     try:
-                        await partial.edit(**kwargs)
+                        await _edit_panel(partial, view)
                         self._sigs[cid] = _PanelSig(sig, now, is_running, is_valid_dodo)
                         return
                     except discord.NotFound:
@@ -185,12 +189,8 @@ class DropBotCog(commands.Cog, name="DropBot"):
                     try:
                         bot_id = getattr(self.bot.user, "id", None)
                         async for candidate in channel.history(limit=25):
-                            if (
-                                candidate.author.id == bot_id
-                                and candidate.embeds
-                                and island.lower() in (candidate.embeds[0].title or "").lower()
-                            ):
-                                await candidate.edit(embed=embed, view=IslandPanelView(island, status))
+                            if candidate.author.id == bot_id and is_island_panel_message(candidate, island):
+                                await _edit_panel(candidate, view)
                                 self._sigs[cid] = _PanelSig(sig, now, is_running, is_valid_dodo)
                                 await asyncio.to_thread(_upsert_panel, channel_id, island, candidate.id)
                                 self._panel_channels[channel_id] = (island, candidate.id)
@@ -201,7 +201,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
 
                 # 3. Auto-repost fresh panel
                 try:
-                    msg = await channel.send(embed=embed, view=IslandPanelView(island, status))
+                    msg = await channel.send(view=view)
                     self._sigs[cid] = _PanelSig(sig, now, is_running, is_valid_dodo)
                     await asyncio.to_thread(_upsert_panel, channel_id, island, msg.id)
                     self._panel_channels[channel_id] = (island, msg.id)
@@ -241,10 +241,8 @@ class DropBotCog(commands.Cog, name="DropBot"):
         known = self._panel_channels.get(channel_id)
         if not known or message.id == known[1]:
             return
-        if self.bot.user and message.author.id == self.bot.user.id and message.embeds:
-            title = (message.embeds[0].title or "").lower()
-            if known[0].lower() in title and message.components:
-                return  # our own freshly posted panel
+        if self.bot.user and message.author.id == self.bot.user.id and is_island_panel_message(message, known[0]):
+            return  # our own freshly posted panel
         self._schedule_bump(channel_id)
 
     def _schedule_bump(self, channel_id: int) -> None:
@@ -293,13 +291,13 @@ class DropBotCog(commands.Cog, name="DropBot"):
                     return
 
             status = await fetch_island_live_status(island)
-            embed = await _build_panel_embed(island, status)
-            new_msg = await channel.send(embed=embed, view=IslandPanelView(island, status))
+            view = await build_island_panel(island, status)
+            new_msg = await channel.send(view=view)
             await asyncio.to_thread(_upsert_panel, channel_id, island, new_msg.id)
             self._panel_channels[channel_id] = (island, new_msg.id)
             self._dead_panels.discard(str(channel_id))
             self._sigs[str(channel_id)] = _PanelSig(
-                _embed_signature(embed),
+                _panel_signature(view),
                 time.monotonic(),
                 bool(status.get("is_running", True)) if status else True,
                 bool(status.get("is_dodo_valid", True)) if status else True,
@@ -317,8 +315,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
                 await (await channel.fetch_message(int(existing["message_id"]))).delete()
 
         status_data = await fetch_island_live_status(island)
-        embed = await _build_panel_embed(island, status_data)
-        panel_msg = await channel.send(embed=embed, view=IslandPanelView(island_name=island, status_data=status_data))
+        panel_msg = await channel.send(view=await build_island_panel(island, status_data))
         await asyncio.to_thread(_upsert_panel, channel.id, island, panel_msg.id)
         self._panel_channels[channel.id] = (island, panel_msg.id)
         self._dead_panels.discard(str(channel.id))

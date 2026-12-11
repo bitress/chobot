@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -562,40 +563,44 @@ async def _get_island_db_info_async(island_name: str, ttl: float = 60.0) -> dict
     return await asyncio.to_thread(_get_island_db_info, island_name, ttl)
 
 
-async def _build_panel_embed(island_name: str, status_data: dict | None = None) -> discord.Embed:
+@dataclass(frozen=True)
+class PanelContent:
+    """What the island panel shows, as text blocks for a Components V2 layout (see panel.IslandPanelView)."""
+
+    color: int
+    header: str          # title, status line, island type and blurb
+    people: str          # villagers + visitors
+    footer: str          # "Updated <t:…:R>" line
+    thumbnail_url: str   # map image, or "" for none
+
+
+async def _panel_content(island_name: str, status_data: dict | None = None) -> PanelContent:
     url = _island_url(island_name)
+    status_data = status_data or {}
+    is_running    = bool(status_data.get("is_running", False))
+    is_valid_dodo = bool(status_data.get("is_dodo_valid", False))
+    villagers     = status_data.get("villagers") or []
+    visitors      = status_data.get("visitors") or []
+    game_time     = status_data.get("game_time")
+    is_nooks_open = status_data.get("is_nooks_open")
+    visitor_cap   = status_data.get("visitor_cap")
 
-    if status_data:
-        is_running    = status_data.get("is_running", False)
-        is_valid_dodo = status_data.get("is_dodo_valid", False)
-        villagers     = status_data.get("villagers", [])
-        visitors      = status_data.get("visitors", [])
-        game_time     = status_data.get("game_time")
-        is_nooks_open = status_data.get("is_nooks_open")
-
-
-        # Embed colour reflects island state
-        if not is_running:
-            color = PANEL_EMBED_COLOR_ERR
-        elif not is_valid_dodo:
-            color = PANEL_EMBED_COLOR_WARN
-        else:
-            color = PANEL_EMBED_COLOR
+    # Accent colour reflects island state
+    if not status_data:
+        color = PANEL_EMBED_COLOR
+    elif not is_running:
+        color = PANEL_EMBED_COLOR_ERR
+    elif not is_valid_dodo:
+        color = PANEL_EMBED_COLOR_WARN
     else:
-        is_running    = False
-        is_valid_dodo = False
-        villagers     = []
-        visitors      = []
-        game_time     = None
-        is_nooks_open = False
-        color         = PANEL_EMBED_COLOR
+        color = PANEL_EMBED_COLOR
 
     db_info = await _get_island_db_info_async(island_name)
     island_desc = db_info.get("description") or ""
     island_type = db_info.get("type") or ""
     db_map_url = db_info.get("map_url") or ""
 
-    # One headline line: can I go now? Status and Dodo used to be two fields saying the same thing.
+    # One headline line: can I go now?
     if not is_running:
         state_line = "🔴 **Offline**"
     elif is_valid_dodo:
@@ -607,23 +612,14 @@ async def _build_panel_embed(island_name: str, status_data: dict | None = None) 
     if is_running and is_nooks_open:
         state_line += " · 🛒 Nook's open"
 
-    desc_lines = [state_line]
+    icon = "<a:heartspin:766724170788372510>" if is_running else "<a:CampWarning:1172346431542140961>"
+    header = [f"## {icon} [{island_name}]({url})", state_line]
     if island_type:
-        desc_lines.append(f"🏝 **{island_type}**")
+        header.append(f"🏝 **{island_type}**")
     if island_desc:
-        desc_lines.append("-# " + " ".join(island_desc.split())[:300])
-
-    embed = discord.Embed(
-        title=f"{'<a:heartspin:766724170788372510>' if is_running else '<a:CampWarning:1172346431542140961>'} {island_name}",
-        url=url,
-        description="\n".join(desc_lines),
-        color=color,
-    )
-
-    embed.add_field(name=f"🏡 Villagers ({len(villagers)}/10)", value=_inline_names(villagers, 10), inline=False)
+        header.append("-# " + " ".join(island_desc.split())[:300])
 
     v_count = len(visitors)
-    visitor_cap = status_data.get("visitor_cap") if status_data else None
     if visitor_cap:
         open_slots = max(int(visitor_cap) - v_count, 0)
         visitor_title = f"🧳 Visitors ({v_count}/{visitor_cap})"
@@ -635,32 +631,32 @@ async def _build_panel_embed(island_name: str, status_data: dict | None = None) 
         visitor_value = _inline_names(visitors, 8) + (f"\n-# {slots_text}" if visitor_cap else "")
     else:
         visitor_value = slots_text if is_running else "—"
-    embed.add_field(name=visitor_title, value=visitor_value, inline=False)
-    embed.add_field(name="\u200b", value=f"-# Updated <t:{int(time.time())}:R> · 📖 Guide for help", inline=False)
+
+    people = (
+        f"**🏡 Villagers ({len(villagers)}/10)**\n{_inline_names(villagers, 10)}\n"
+        f"**{visitor_title}**\n{visitor_value}"
+    )
 
     # Map image as thumbnail (upper right): prefer DB map_url if set, otherwise fetch from CDN
-    thumbnail_url = db_map_url if db_map_url else await _map_url_async(island_name)
-    embed.set_thumbnail(url=thumbnail_url)
+    thumbnail_url = db_map_url or await _map_url_async(island_name)
+    if not thumbnail_url.startswith(("http://", "https://")):
+        thumbnail_url = ""
 
-    embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-    return embed
+    return PanelContent(
+        color=color,
+        header="\n".join(header),
+        people=people,
+        footer=f"-# Updated <t:{int(time.time())}:R> · 📖 Guide for help · {PANEL_FOOTER_TEXT}",
+        thumbnail_url=thumbnail_url,
+    )
 
 
-def _embed_signature(embed: discord.Embed) -> str:
-    """Stable fingerprint of an embed ignoring its timestamp and freshness subtext, to skip no-op edits."""
-    d = embed.to_dict()
-    d.pop("timestamp", None)
-    fields = d.get("fields", [])
-    filtered_fields = []
-    for f in fields:
-        val = f.get("value", "")
-        if "Updated <t:" in val:
-            val = re.sub(r"Updated <t:\d+:R>", "Updated", val)
-            filtered_fields.append({**f, "value": val})
-        else:
-            filtered_fields.append(f)
-    d["fields"] = filtered_fields
-    return json.dumps(d, sort_keys=True)
+_UPDATED_RE = re.compile(r"<t:\d+:R>")
+
+
+def _panel_signature(view: discord.ui.BaseView) -> str:
+    """Stable fingerprint of a panel layout ignoring its freshness timestamp, to skip no-op edits."""
+    return _UPDATED_RE.sub("", json.dumps(view.to_components(), sort_keys=True))
 
 
 def _build_guide_embed(island: str) -> discord.Embed:

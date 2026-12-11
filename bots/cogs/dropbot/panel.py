@@ -12,7 +12,7 @@ from typing import Any
 from .constants import DODO_GIF, PANEL_EMBED_COLOR, PANEL_EMBED_COLOR_WARN, PANEL_FOOTER_ICON, PANEL_FOOTER_TEXT, SUB_RULES_MSG, UNKNOWN_ISLAND_MSG
 from .state import _cooldown_left, _pop_cooldown, _spawn
 from .islands import _access_denied, _canonical_island, _interactive_map_url, _island_url
-from .status import _build_guide_embed, _build_panel_embed, _err_embed, _find_dodo, _fire_dropbot_dodo_webhook, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
+from .status import PanelContent, _build_guide_embed, _err_embed, _panel_content, _find_dodo, _fire_dropbot_dodo_webhook, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
 from .ui_base import SubRulesPromptView, _reply, _send
 from .actions import _resolve_client
 from .views_villager import InteractiveVillagerPickerView
@@ -277,10 +277,11 @@ class RefreshButton(
         island, _ = resolved
 
         status_data = await fetch_island_live_status(island)
-        embed = await _build_panel_embed(island, status_data)
+        # A V2 layout replaces the old embed: Discord needs the embeds cleared explicitly.
         await interaction.edit_original_response(
-            embed=embed,
-            view=IslandPanelView(island, status_data),
+            content=None,
+            embed=None,
+            view=await build_island_panel(island, status_data),
         )
 
 
@@ -290,28 +291,38 @@ PANEL_ITEMS = (GetDodoButton, DropItemsButton, SearchCatalogButton, InjectVillag
 ALL_REGISTERED_DYNAMIC_ITEMS = PANEL_ITEMS + (RefreshButton,)
 
 
-class IslandPanelView(discord.ui.View):
+class IslandPanelView(discord.ui.LayoutView):
     """
-    Row 0: Get Dodo · Drop Items · Search Catalog · Inject Villager
-    Row 1: Guide · Page (link) · Map (link)
+    The island panel as one Components V2 card:
+
+        ┌ accent colour = island state ───────────────────────┐
+        │ ## Island            (status line, type, blurb)  [map]│
+        │ ─────────────────────────────────────────────────── │
+        │ Villagers … / Visitors …                             │
+        │ [Get Dodo] [Drop Items] [Search Catalog] [Villager]  │
+        │ [Guide] [Page] [Map]                                 │
+        │ -# Updated x ago · Guide for help · ChoPaeng Camp™   │
+        └──────────────────────────────────────────────────────┘
+
     The action buttons are DynamicItems registered in cog_load(), so this view needs no per-message
-    bot.add_view() and survives restarts. The link button needs no registration.
+    bot.add_view() and survives restarts. The link buttons need no registration.
+    Build it with build_island_panel(), which fetches the text.
     """
 
-    def __init__(self, island_name: str, status_data: dict | None = None):
+    def __init__(self, island_name: str, status_data: dict | None, content: PanelContent):
         super().__init__(timeout=None)
         self.island_name = island_name
-        is_running = True
-        is_valid_dodo = True
-        monitoring_outage = False
-        if status_data:
-            is_running = bool(status_data.get("is_running", True))
-            monitoring_outage = bool(status_data.get("monitoring_outage", False))
-            is_valid_dodo = bool(status_data.get("is_dodo_valid", True))
-
+        status_data = status_data or {}
+        is_running = bool(status_data.get("is_running", True))
+        is_valid_dodo = bool(status_data.get("is_dodo_valid", True))
+        monitoring_outage = bool(status_data.get("monitoring_outage", False))
         offline = not is_running and not monitoring_outage
+
+        actions = discord.ui.ActionRow()
+        guide_row = discord.ui.ActionRow()
         for item_cls in PANEL_ITEMS:
             btn = item_cls(island_name)
+            btn.item.row = None   # rows are ActionRows in a layout view
             if item_cls is GetDodoButton:
                 if offline:
                     btn.item.disabled = True
@@ -326,22 +337,48 @@ class IslandPanelView(discord.ui.View):
             elif offline and item_cls in (DropItemsButton, InjectVillagerButton):
                 # Both need the SysBot; a live button that only errors is worse than a disabled one.
                 btn.item.disabled = True
-            self.add_item(btn)
-        self.add_item(
-            discord.ui.Button(
-                label="Page",
-                emoji="🌐",
-                style=discord.ButtonStyle.link,
-                url=_island_url(island_name),
-                row=1,
-            )
+            (guide_row if item_cls is GuideButton else actions).add_item(btn)
+        guide_row.add_item(discord.ui.Button(label="Page", emoji="🌐", url=_island_url(island_name)))
+        guide_row.add_item(discord.ui.Button(label="Map", emoji="🗺️", url=_interactive_map_url(island_name)))
+
+        header = discord.ui.TextDisplay(content.header)
+        top: discord.ui.Item = (
+            discord.ui.Section(header, accessory=discord.ui.Thumbnail(content.thumbnail_url))
+            if content.thumbnail_url else header
         )
-        self.add_item(
-            discord.ui.Button(
-                label="Map",
-                emoji="🗺️",
-                style=discord.ButtonStyle.link,
-                url=_interactive_map_url(island_name),
-                row=1,
-            )
-        )
+        self.add_item(discord.ui.Container(
+            top,
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(content.people),
+            actions,
+            guide_row,
+            discord.ui.TextDisplay(content.footer),
+            accent_colour=content.color,
+        ))
+
+
+async def build_island_panel(island_name: str, status_data: dict | None = None) -> IslandPanelView:
+    return IslandPanelView(island_name, status_data, await _panel_content(island_name, status_data))
+
+
+def _component_custom_ids(components) -> list[str]:
+    """Every custom_id in a message's components, through containers, sections and rows."""
+    found: list[str] = []
+    for comp in components or ():
+        cid = getattr(comp, "custom_id", None)
+        if cid:
+            found.append(cid)
+        found += _component_custom_ids(getattr(comp, "children", None))
+        accessory = getattr(comp, "accessory", None)
+        if accessory is not None:
+            found += _component_custom_ids([accessory])
+    return found
+
+
+def is_island_panel_message(message: discord.Message, island: str) -> bool:
+    """True for a panel of `island`: the V2 layout (found by its button ids) or a legacy embed panel."""
+    prefix_tail = ":" + urllib.parse.quote(island, safe="").lower()
+    if any(cid.startswith("dropbot:") and cid.lower().endswith(prefix_tail)
+           for cid in _component_custom_ids(message.components)):
+        return True
+    return bool(message.embeds) and island.lower() in (message.embeds[0].title or "").lower()
