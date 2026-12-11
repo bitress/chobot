@@ -146,3 +146,139 @@ def test_queue_card_long_line_is_capped():
 def test_queue_card_empty_and_unreachable(data, text, color):
     card = _queue_card(data)
     assert text in _texts(card)[0] and card.children[0].accent_colour == color
+
+
+# ── Order tracker, DMs and other replies ──────────────────────────────────────
+
+def _built(fn):
+    async def build():
+        return fn()
+    return asyncio.run(build())
+
+
+def _btns(view):
+    return {b.label: b for b in view.walk_children() if isinstance(b, discord.ui.Button)}
+
+
+def test_order_card_queued():
+    data = {"status": "queued", "queue_position": 3, "estimated_minutes": 12, "start_position": 5, "now_serving": "Ily"}
+    c = ob.order_card_content(data, "web_1", "2 × Gold Nugget")
+    header = c.blocks[0].splitlines()
+    assert header[0] == "## ⏳ Order in the queue"
+    assert header[1] == "Position **#3** in line · about **12 min**."
+    assert "**2** people are ahead of you." in header[2]
+    assert header[-1] == "✈️ Now serving · Ily"
+    assert c.blocks[1] == "**Queued** → Preparing → Gate open → Picked up"
+    assert c.blocks[2] == "**🎒 Pocket**\n2 × Gold Nugget"
+    assert c.footer.endswith("Order web_1") and c.thumbnail is None
+
+
+def test_order_card_ready_has_code_and_dodo_gif():
+    c = ob.order_card_content({"status": "ready", "dodo_code": "ABCDE", "gate_closes_at": 1700000000}, "web_1")
+    assert "# `ABCDE`" in c.blocks[0] and "<t:1700000000:R>" in c.blocks[0]
+    assert c.thumbnail == ob.DODO_GIF
+    assert c.blocks[1] == "~~Queued~~ → ~~Preparing~~ → **Gate open** → Picked up"
+    card = _built(lambda: ob.build_order_card({"status": "ready", "dodo_code": "ABCDE"}, "web_1"))
+    assert isinstance(card.children[0].children[0], discord.ui.Section)
+
+
+@pytest.mark.parametrize("status, title, color", [
+    ("completed", "## ✅ Order complete", ob.PANEL_EMBED_COLOR),
+    ("cancelled", "## 🚫 Order cancelled", ob.PANEL_EMBED_COLOR_WARN),
+    ("error", "## ⚠️ Order ended", ob.PANEL_EMBED_COLOR_ERR),
+])
+def test_order_card_ended(status, title, color):
+    c = ob.order_card_content({"status": status}, "web_1", extra=("**⚠️ Heads up**\nx",))
+    assert c.blocks[0].startswith(title) and c.color == color and c.blocks[-1] == "**⚠️ Heads up**\nx"
+
+
+def test_order_card_connection_lost():
+    c = ob.order_card_content({"status": "queued"}, "web_1", connection_lost=True)
+    assert "📡 Can't reach the Order Bot right now. Still trying…" in c.blocks
+
+
+def test_tracker_view_cancel_needs_two_taps():
+    content = ob.order_card_content({"status": "queued"}, "web_1")
+    cancelled = []
+    cog = SimpleNamespace(cancel_order=lambda i, oid, s: cancelled.append(oid) or asyncio.sleep(0))
+    view = _built(lambda: ob.OrderTrackerView(cog, 42, "web_1", "pocket", content))
+    assert set(_btns(view)) == {"Refresh", "Cancel order"}
+
+    edits = []
+
+    async def edit_message(view):
+        edits.append(view)
+
+    async def defer():
+        pass
+
+    interaction = SimpleNamespace(user=SimpleNamespace(id=42),
+                                  response=SimpleNamespace(edit_message=edit_message, defer=defer))
+    asyncio.run(view.cancel(interaction))
+    assert cancelled == [] and view.cancel_button.label == "Tap again to cancel" and edits == [view]
+    asyncio.run(view.cancel(interaction))
+    assert cancelled == ["web_1"]
+
+
+def test_tracker_view_is_owner_only():
+    content = ob.order_card_content({"status": "queued"}, "web_1")
+    view = _built(lambda: ob.OrderTrackerView(SimpleNamespace(), 42, "web_1", "", content))
+    sent = []
+
+    async def send_message(text, ephemeral):
+        sent.append(text)
+
+    stranger = SimpleNamespace(user=SimpleNamespace(id=7), response=SimpleNamespace(send_message=send_message))
+    assert asyncio.run(view.interaction_check(stranger)) is False and sent == ["This order isn't yours."]
+
+
+def test_reorder_view_button():
+    content = ob.order_card_content({"status": "error"}, "web_1")
+    view = _built(lambda: ob.ReorderView(SimpleNamespace(), 42, "web_1", content))
+    assert _btns(view)["Reorder same pocket"].style is discord.ButtonStyle.success
+
+
+def test_guide_and_error_cards():
+    guide = _built(ob.build_guide_card)
+    assert "How the Order Bot works" in [c.content for c in guide.walk_children() if isinstance(c, discord.ui.TextDisplay)][0]
+    assert _btns(guide)["Web Order Bot"].url == ob.WEB_ORDER_URL
+    err = _built(lambda: ob._err_card("Nope.", hint="Do this.", links=(("Go", "📜", "https://x/y"),)))
+    texts = [c.content for c in err.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+    assert texts[0] == "## ❌ Something's off\nNope." and texts[1] == "**What to do**\nDo this."
+    assert err.children[0].accent_colour == ob.PANEL_EMBED_COLOR_ERR and _btns(err)["Go"].url == "https://x/y"
+
+
+def test_swap_opens_a_new_message_over_a_card():
+    sent = []
+
+    async def followup_send(wait, **kwargs):
+        sent.append(kwargs)
+        return "new-message"
+
+    interaction = SimpleNamespace(
+        message=SimpleNamespace(flags=discord.MessageFlags(components_v2=True)),
+        response=SimpleNamespace(is_done=lambda: True),
+        followup=SimpleNamespace(send=followup_send),
+    )
+
+    async def run():
+        menu = ob._OwnedView(42)
+        await ob._swap(interaction, None, discord.Embed(title="pocket"), menu)
+        return menu
+
+    menu = asyncio.run(run())
+    assert sent[0]["ephemeral"] is True and sent[0]["embed"].title == "pocket" and sent[0]["view"] is menu
+    assert menu.message == "new-message"
+
+
+def test_edit_original_card_retries_without_embed():
+    calls = []
+
+    async def edit_original_response(**kwargs):
+        calls.append(set(kwargs))
+        if "embed" in kwargs:
+            raise discord.HTTPException(SimpleNamespace(status=400, reason="v2"), "v2")
+
+    interaction = SimpleNamespace(edit_original_response=edit_original_response)
+    asyncio.run(ob._edit_original_card(interaction, "card"))
+    assert calls == [{"content", "embed", "view"}, {"view"}]

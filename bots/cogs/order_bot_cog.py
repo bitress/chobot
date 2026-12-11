@@ -106,7 +106,7 @@ from .dropbot.constants import (
 from .dropbot.cart import _Variant, _item_variants
 from .dropbot.islands import _denied_reason, _has_order_role
 from .dropbot.state import _cooldown_left, _pop_cooldown, _spawn
-from .dropbot.status import _err_embed, _lookup_saved_character
+from .dropbot.status import _lookup_saved_character
 from .dropbot.ui_base import _OwnedView, _adopt, _component_custom_ids, _edit_panel, _reply
 from .dropbot.views_filters import CatalogFilterView
 
@@ -173,6 +173,58 @@ def _bar(done: int, total: int, width: int = 10) -> str:
     if done > 0 and filled == 0:
         filled = 1
     return "▰" * filled + "▱" * (width - filled)
+
+
+def _fill_card(
+    view: discord.ui.LayoutView,
+    blocks: list[str],
+    *,
+    color: int = PANEL_EMBED_COLOR,
+    buttons: list[discord.ui.Item] | tuple = (),
+    footer: str | None = None,
+    thumbnail: str | None = None,
+) -> discord.ui.LayoutView:
+    """Put one Components V2 card on `view`: the first block is the header (with `thumbnail` beside it),
+    a divider, the other blocks, a row of `buttons`, then a small footer line."""
+    head = discord.ui.TextDisplay(blocks[0])
+    parts: list[discord.ui.Item] = [
+        discord.ui.Section(head, accessory=discord.ui.Thumbnail(thumbnail)) if thumbnail else head
+    ]
+    if len(blocks) > 1:
+        parts.append(discord.ui.Separator())
+        parts += [discord.ui.TextDisplay(b) for b in blocks[1:] if b]
+    if buttons:
+        parts.append(discord.ui.ActionRow(*buttons))
+    parts.append(discord.ui.TextDisplay(f"-# {footer or PANEL_FOOTER_TEXT}"))
+    view.add_item(discord.ui.Container(*parts, accent_colour=color))
+    return view
+
+
+def _card(*blocks: str, color: int = PANEL_EMBED_COLOR, buttons=(), footer: str | None = None,
+          thumbnail: str | None = None) -> discord.ui.LayoutView:
+    """A one-off reply card (no callbacks): see _fill_card."""
+    return _fill_card(discord.ui.LayoutView(timeout=None), list(blocks), color=color, buttons=buttons,
+                      footer=footer, thumbnail=thumbnail)
+
+
+def _err_card(text: str, *, title: str = "Something's off", hint: str | None = None,
+              links: tuple[tuple[str, str, str], ...] = ()) -> discord.ui.LayoutView:
+    """An error reply card: what went wrong, what to do, and link buttons (label, emoji, url)."""
+    blocks = [f"## ❌ {title}\n{text}"]
+    if hint:
+        blocks.append(f"**What to do**\n{hint}")
+    buttons = [discord.ui.Button(label=label, emoji=emoji, url=url) for label, emoji, url in links]
+    return _card(*blocks, color=PANEL_EMBED_COLOR_ERR, buttons=buttons)
+
+
+async def _edit_original_card(interaction: discord.Interaction, view: discord.ui.LayoutView) -> None:
+    """Show `view` on the interaction's message. Clearing the embed turns an embed message into the card."""
+    try:
+        await interaction.edit_original_response(content=None, embed=None, view=view)
+    except discord.HTTPException as exc:
+        if exc.status != 400:
+            raise
+        await interaction.edit_original_response(view=view)   # already a card
 
 
 def _embed(title: str, description: str = "", color: int = PANEL_EMBED_COLOR) -> discord.Embed:
@@ -768,14 +820,6 @@ async def _order_username(user: discord.abc.User) -> str | None:
     return None
 
 
-def _link_view(*links: tuple[str, str, str]) -> discord.ui.View:
-    """A row of link buttons: (label, emoji, url)."""
-    view = discord.ui.View(timeout=None)
-    for label, emoji, url in links:
-        view.add_item(discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.link, url=url))
-    return view
-
-
 def _channel_url(interaction: discord.Interaction, channel_id: int) -> str:
     guild_id = interaction.guild_id or getattr(Config, "GUILD_ID", 0) or 0
     return f"https://discord.com/channels/{guild_id}/{channel_id}"
@@ -796,33 +840,33 @@ async def _order_gate(interaction: discord.Interaction) -> str | None:
     if not staff:
         denied = await _denied_reason(user.id)
         if denied:
-            await _reply(interaction, embed=_err_embed(denied))
+            await _reply(interaction, view=_err_card(denied))
             return None
         if not await asyncio.to_thread(_has_order_role, user):
             rules_id = _order_rules_channel_id()
             await _reply(
                 interaction,
-                embed=_err_embed(
+                view=_err_card(
                     "You need to **accept the Order Bot rules** before ordering.",
                     hint=f"Read the rules in <#{rules_id}> and press **Done!** there, then come back and try again.",
+                    links=(("Go to the order rules", "📜", _channel_url(interaction, rules_id)),),
                 ),
-                view=_link_view(("Go to the order rules", "📜", _channel_url(interaction, rules_id))),
             )
             return None
     username = await _order_username(user)
     if not username and not staff:
         await _reply(
             interaction,
-            embed=_err_embed(
+            view=_err_card(
                 "The Order Bot needs to know who is flying in.",
                 hint=(
                     "Set your server nickname to `Character Name | Island Name`, "
                     "or register your in-game character on the website. Use a button below."
                 ),
-            ),
-            view=_link_view(
-                ("Set my nickname", "✏️", _channel_url(interaction, _nickname_channel_id())),
-                ("Register my character", "🌐", f"{WEBSITE_BASE}/profile"),
+                links=(
+                    ("Set my nickname", "✏️", _channel_url(interaction, _nickname_channel_id())),
+                    ("Register my character", "🌐", f"{WEBSITE_BASE}/profile"),
+                ),
             ),
         )
         return None
@@ -876,38 +920,52 @@ _STEPS = ("Queued", "Preparing", "Gate open", "Picked up")
 _STEP_INDEX = {"queued": 0, "preparing": 1, "ready": 2, "completed": 3}
 
 
-def build_order_embed(data: dict, order_id: str, summary: str = "", *, connection_lost: bool = False) -> discord.Embed:
-    """Tracker embed for one order in any state."""
+@dataclass(frozen=True)
+class OrderCardContent:
+    """One order's tracker card, in any state (see order_card_content)."""
+
+    blocks: tuple[str, ...]
+    color: int
+    footer: str
+    thumbnail: str | None = None
+
+
+def order_card_content(
+    data: dict, order_id: str, summary: str = "", *, connection_lost: bool = False, extra: tuple[str, ...] = (),
+) -> OrderCardContent:
+    """Tracker card text for one order in any state. `extra` blocks go at the end (notes, next steps)."""
     status = str(data.get("status") or "queued")
     island = data.get("island_name") or _order_island()
     position = data.get("queue_position")
     minutes = data.get("estimated_minutes")
     dodo = data.get("dodo_code")
     note = _friendly_message(data.get("message"))
+    color, thumbnail = PANEL_EMBED_COLOR, None
 
     if status == "ready" and dodo:
         closes = data.get("gate_closes_at")
-        deadline = f"⏱️ Gate closes about **<t:{int(closes)}:R>** — fly in now.\n" if closes else ""
-        embed = _embed(
-            f"✈️ Gate open — fly to {island}!",
+        deadline = f"⏱️ Gate closes about **<t:{int(closes)}:R>** · fly in now.\n" if closes else ""
+        header = (
+            f"## ✈️ Gate open · fly to {island}!\n"
             f"# `{dodo}`\n"
             f"{deadline}"
             "Open your gate at the airport → **I want to fly** → **Via Dodo code**.\n"
-            "-# ⚠️ This code is yours only. Pick up your items, then leave through the airport.",
+            "-# ⚠️ This code is yours only. Pick up your items, then leave through the airport."
         )
-        embed.set_thumbnail(url=DODO_GIF)
+        thumbnail = DODO_GIF
     elif status == "preparing":
-        embed = _embed("🛠️ You're up next!", f"**{island}** is setting out your order. Your Dodo code arrives any moment — get to your airport.")
+        header = f"## 🛠️ You're up next!\n**{island}** is setting out your order. Your Dodo code arrives any moment, so get to your airport."
     elif status == "completed":
-        embed = _embed("✅ Order complete", note or "Pickup completed. Thank you for flying with Dodo Airlines!")
+        header = "## ✅ Order complete\n" + (note or "Pickup completed. Thank you for flying with Dodo Airlines!")
     elif status == "cancelled":
-        embed = _embed("🚫 Order cancelled", note or "Your order was cancelled.", PANEL_EMBED_COLOR_WARN)
+        header, color = "## 🚫 Order cancelled\n" + (note or "Your order was cancelled."), PANEL_EMBED_COLOR_WARN
     elif status == "error":
-        embed = _embed("⚠️ Order ended", note or "The Order Bot no longer has this order. You can place it again.", PANEL_EMBED_COLOR_ERR)
+        header = "## ⚠️ Order ended\n" + (note or "The Order Bot no longer has this order. You can place it again.")
+        color = PANEL_EMBED_COLOR_ERR
     else:
         where = f"Position **#{position}** in line" if position else "In line"
         eta = f" · about **{minutes} min**" if minutes else ""
-        lines = [f"{where}{eta}."]
+        lines = ["## ⏳ Order in the queue", f"{where}{eta}."]
         if isinstance(position, int) and position > 0:
             ahead = position - 1
             start = max(int(data.get("start_position") or 0), position)
@@ -915,23 +973,34 @@ def build_order_embed(data: dict, order_id: str, summary: str = "", *, connectio
             bar = f"`{_bar(start - position, start - 1)}` " if start > 1 else ""
             lines.append(f"{bar}{people}.")
         lines.append("Your Dodo code will be sent to your DMs when it's your turn.")
-        embed = _embed("⏳ Order in the queue", "\n".join(lines))
         serving = data.get("now_serving")
         if serving:
-            embed.add_field(name="Now serving", value=discord.utils.escape_markdown(str(serving))[:60], inline=True)
+            lines.append(f"✈️ Now serving · {discord.utils.escape_markdown(str(serving))[:60]}")
+        header = "\n".join(lines)
 
+    blocks = [header]
     if status in _STEP_INDEX:
         current = _STEP_INDEX[status]
         steps = [f"**{s}**" if i == current else (f"~~{s}~~" if i < current else s) for i, s in enumerate(_STEPS)]
-        embed.add_field(name="Progress", value=" → ".join(steps), inline=False)
+        blocks.append(" → ".join(steps))
     if summary:
-        embed.add_field(name="🎒 Pocket", value=summary[:1000], inline=False)
+        blocks.append(f"**🎒 Pocket**\n{summary[:1000]}")
     if note and status in ACTIVE_STATUSES:
-        embed.add_field(name="Order Bot says", value=note, inline=False)
+        blocks.append(f"**💬 Order Bot says**\n{note}")
     if connection_lost:
-        embed.add_field(name="📡 Connection", value="Can't reach the Order Bot right now. Still trying…", inline=False)
-    embed.set_footer(text=f"{PANEL_FOOTER_TEXT} • Order {order_id}", icon_url=PANEL_FOOTER_ICON)
-    return embed
+        blocks.append("📡 Can't reach the Order Bot right now. Still trying…")
+    blocks += list(extra)
+    return OrderCardContent(tuple(blocks), color, f"{PANEL_FOOTER_TEXT} · Order {order_id}", thumbnail)
+
+
+def _content_card(content: OrderCardContent, view: discord.ui.LayoutView | None = None, buttons=()) -> discord.ui.LayoutView:
+    return _fill_card(view or discord.ui.LayoutView(timeout=None), list(content.blocks), color=content.color,
+                      buttons=buttons, footer=content.footer, thumbnail=content.thumbnail)
+
+
+def build_order_card(data: dict, order_id: str, summary: str = "", **kw) -> discord.ui.LayoutView:
+    """A tracker card without buttons (DMs, finished orders)."""
+    return _content_card(order_card_content(data, order_id, summary, **kw))
 
 
 def slots_field(cart: OrderCart) -> str:
@@ -1023,44 +1092,25 @@ def build_review_embed(cart: OrderCart, username: str, status: dict, queue_data:
     return embed
 
 
-def build_guide_embed() -> discord.Embed:
+def build_guide_card() -> discord.ui.LayoutView:
     island = _order_island()
-    embed = _embed(
-        "📖 How the Order Bot works",
+    return _card(
+        "## 📖 How the Order Bot works\n"
         f"Order up to **{ORDER_MAX_SLOTS} pocket slots** of items (plus one villager) and pick them up on **{island}**.",
+        "**1 · Choose your items**\n"
+        "Press **Start Order**, then **Find items** and pick what you want from the list. "
+        "You can also grab a ready-made **Bundle** or type a list of items.",
+        "**2 · Place the order**\n"
+        "You join the queue. The tracker shows your position and estimated wait and updates on its own.",
+        "**3 · Fly in**\n"
+        "When it's your turn the bot **DMs your Dodo code** (keep DMs open). "
+        "Fly in quickly: the gate only waits a short time. Grab your items and leave through the airport.",
+        "**Rules**\n"
+        "• Nickname must be `Character | Island`\n"
+        "• One order at a time\n"
+        "• Never share your Dodo code",
+        buttons=[discord.ui.Button(label="Web Order Bot", emoji="🌐", url=WEB_ORDER_URL)],
     )
-    embed.add_field(
-        name="1 · Choose your items",
-        value=(
-            "Press **Start Order**, then **Find items** and pick what you want from the list. "
-            "You can also grab a ready-made **Bundle** or type a list of items."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="2 · Place the order",
-        value="You join the queue. The tracker shows your position and estimated wait and updates on its own.",
-        inline=False,
-    )
-    embed.add_field(
-        name="3 · Fly in",
-        value=(
-            "When it's your turn the bot **DMs your Dodo code** (keep DMs open). "
-            "Fly in quickly: the gate only waits a short time. Grab your items and leave through the airport."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Rules",
-        value=(
-            "• Nickname must be `Character | Island`\n"
-            "• One order at a time\n"
-            "• Never share your Dodo code\n"
-            f"• Prefer a bigger screen? Use the [Web Order Bot]({WEB_ORDER_URL})"
-        ),
-        inline=False,
-    )
-    return embed
 
 
 def _queue_entries(queue_data: Any) -> list[dict]:
@@ -1202,6 +1252,20 @@ async def _swap(interaction: discord.Interaction, old: discord.ui.View | None, e
     """Replace the menu on the interaction's message. Stops `old` so its timeout can't clobber `new`."""
     if old is not None:
         old.stop()
+    message = interaction.message
+    if message is not None and message.flags.components_v2:
+        # A card (e.g. a finished order's tracker) can't go back to an embed: open the menu as a new message.
+        kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True}
+        if new is not None:
+            kwargs["view"] = new
+        if interaction.response.is_done():
+            sent = await interaction.followup.send(wait=True, **kwargs)
+        else:
+            await interaction.response.send_message(**kwargs)
+            sent = await interaction.original_response()
+        if isinstance(new, _OwnedView):
+            new.message = sent
+        return
     if new is not None:
         _adopt(new, interaction)
     if interaction.response.is_done():
@@ -2262,41 +2326,8 @@ class ReviewView(_SubView):
 
 # ─── Views: order tracker ─────────────────────────────────────────────────────
 
-class OrderTrackerView(discord.ui.View):
-    def __init__(self, cog: "OrderBotCog", user_id: int, order_id: str, summary: str):
-        super().__init__(timeout=TOKEN_SECONDS)
-        self.cog = cog
-        self.user_id = user_id
-        self.order_id = order_id
-        self.summary = summary
-        self._confirming = False
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("This order isn't yours.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary)
-    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer()
-        self.stop()
-        self.cog.start_tracker(interaction.user, self.order_id, interaction, self.summary)
-
-    @discord.ui.button(label="Cancel order", emoji="✖️", style=discord.ButtonStyle.danger)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not self._confirming:
-            self._confirming = True
-            button.label = "Tap again to cancel"
-            await interaction.response.edit_message(view=self)
-            return
-        await interaction.response.defer()
-        self.stop()
-        await self.cog.cancel_order(interaction, self.order_id, self.summary)
-
-
-class ReorderView(discord.ui.View):
-    """Shown when an order ends without a pickup: one tap sends the same pocket again."""
+class _OrderCardView(discord.ui.LayoutView):
+    """An order card with owner-only buttons inside it."""
 
     def __init__(self, cog: "OrderBotCog", user_id: int, order_id: str):
         super().__init__(timeout=TOKEN_SECONDS)
@@ -2310,8 +2341,52 @@ class ReorderView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="Reorder same pocket", emoji="🔁", style=discord.ButtonStyle.success)
-    async def reorder(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    @staticmethod
+    def _button(label: str, emoji: str, style: discord.ButtonStyle, callback) -> discord.ui.Button:
+        btn = discord.ui.Button(label=label, emoji=emoji, style=style)
+        btn.callback = callback
+        return btn
+
+
+class OrderTrackerView(_OrderCardView):
+    """The live tracker card: Refresh and Cancel order (tap twice) under the order's status."""
+
+    def __init__(self, cog: "OrderBotCog", user_id: int, order_id: str, summary: str, content: OrderCardContent):
+        super().__init__(cog, user_id, order_id)
+        self.summary = summary
+        self._confirming = False
+        self.cancel_button = self._button("Cancel order", "✖️", discord.ButtonStyle.danger, self.cancel)
+        _content_card(content, self, buttons=[
+            self._button("Refresh", "🔄", discord.ButtonStyle.secondary, self.refresh),
+            self.cancel_button,
+        ])
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        self.stop()
+        self.cog.start_tracker(interaction.user, self.order_id, interaction, self.summary)
+
+    async def cancel(self, interaction: discord.Interaction) -> None:
+        if not self._confirming:
+            self._confirming = True
+            self.cancel_button.label = "Tap again to cancel"
+            await interaction.response.edit_message(view=self)
+            return
+        await interaction.response.defer()
+        self.stop()
+        await self.cog.cancel_order(interaction, self.order_id, self.summary)
+
+
+class ReorderView(_OrderCardView):
+    """Shown when an order ends without a pickup: one tap sends the same pocket again."""
+
+    def __init__(self, cog: "OrderBotCog", user_id: int, order_id: str, content: OrderCardContent):
+        super().__init__(cog, user_id, order_id)
+        _content_card(content, self, buttons=[
+            self._button("Reorder same pocket", "🔁", discord.ButtonStyle.success, self.reorder),
+        ])
+
+    async def reorder(self, interaction: discord.Interaction) -> None:
         username = await _order_gate(interaction)
         if not username:
             return
@@ -2319,13 +2394,13 @@ class ReorderView(discord.ui.View):
         cart = await asyncio.to_thread(_order_cart, self.order_id)
         if cart.is_empty:
             await interaction.followup.send(
-                embed=_err_embed("I couldn't rebuild that order.", hint="Press **Start Order** and add the items again."),
+                view=_err_card("I couldn't rebuild that order.", hint="Press **Start Order** and add the items again."),
                 ephemeral=True,
             )
             return
         self.stop()
         self.cog.replace_cart(self.user_id, cart)
-        # On failure submit_order shows the pocket (with the reason) in place of this message.
+        # On failure submit_order shows the pocket (with the reason) in a new message: this one is a card.
         await self.cog.submit_order(interaction, PocketView(self.cog, self.user_id, username))
 
 
@@ -2383,7 +2458,7 @@ class OrderPanelView(discord.ui.LayoutView):
         await self.cog.show_history(interaction)
 
     async def guide(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(embed=build_guide_embed(), ephemeral=True)
+        await interaction.response.send_message(view=build_guide_card(), ephemeral=True)
 
     async def notify(self, interaction: discord.Interaction) -> None:
         await self.cog.subscribe_open_ping(interaction)
@@ -2434,10 +2509,10 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         if isinstance(error, app_commands.MissingPermissions):
-            await _reply(interaction, embed=_err_embed("You need the **Manage Messages** permission to use this command."))
+            await _reply(interaction, view=_err_card("You need the **Manage Messages** permission to use this command."))
             return
         logger.error("[OrderBot] Command error: %s", error, exc_info=error)
-        await _reply(interaction, embed=_err_embed("Something went wrong running that command."))
+        await _reply(interaction, view=_err_card("Something went wrong running that command."))
 
     # ── Pocket state ──────────────────────────────────────────────────────────
 
@@ -2601,7 +2676,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         active = await self.find_active_order(interaction.user.id)
         if not active:
             await interaction.followup.send(
-                embed=_embed("📦 No active order", "You don't have an order in progress. Press **Start Order** to place one."),
+                view=_card("## 📦 No active order\nYou don't have an order in progress. Press **Start Order** to place one."),
                 ephemeral=True,
             )
             return
@@ -2701,16 +2776,13 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         if task:
             task.cancel()
         result = await _client().cancel_order(order_id)
-        embed = build_order_embed({"status": "cancelled"}, order_id, summary)
+        extra: tuple[str, ...] = ()
         if isinstance(result, dict) and result.get("success") is False and result.get("error"):
-            embed.add_field(
-                name="⚠️ Heads up",
-                value="I couldn't confirm the cancellation with the Order Bot. If it still calls you, just don't fly in.",
-                inline=False,
-            )
+            extra = ("**⚠️ Heads up**\nI couldn't confirm the cancellation with the Order Bot. "
+                     "If it still calls you, just don't fly in.",)
         logger.info("[OrderBot] Order %s cancelled by %s", order_id, interaction.user.id)
         with contextlib.suppress(discord.HTTPException):
-            await interaction.edit_original_response(embed=embed, view=None)
+            await _edit_original_card(interaction, build_order_card({"status": "cancelled"}, order_id, summary, extra=extra))
 
     # ── Tracking ──────────────────────────────────────────────────────────────
 
@@ -2739,7 +2811,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
     ) -> None:
         client = _client()
         started = time.monotonic()
-        view = OrderTrackerView(self, user.id, order_id, summary) if interaction else None
+        shown: list[discord.ui.LayoutView] = []   # the card on screen, so its buttons stop when replaced
         _, dm_sent = await asyncio.to_thread(_discord_order_info, order_id)
         next_sent = order_id in self._next_notified or await asyncio.to_thread(_next_sent, order_id)
         seen_far = False   # was further back than NEXT_UP_POSITION, so "almost your turn" is news
@@ -2750,11 +2822,20 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         ready_at: float | None = None   # when the gate opened (SysBot doesn't say when it closes)
         data = initial
 
-        async def show(embed: discord.Embed, *, final: bool = False, final_view: discord.ui.View | None = None) -> None:
+        async def show(content: OrderCardContent, *, final: bool = False, reorder: bool = False) -> None:
             if interaction is None or time.monotonic() - started > TOKEN_SECONDS:
                 return
+            if not final:
+                card = OrderTrackerView(self, user.id, order_id, summary, content)
+            elif reorder:
+                card = ReorderView(self, user.id, order_id, content)
+            else:
+                card = _content_card(content)
+            if shown:
+                shown.pop().stop()
+            shown.append(card)
             with contextlib.suppress(discord.HTTPException):
-                await interaction.edit_original_response(embed=embed, view=final_view if final else view)
+                await _edit_original_card(interaction, card)
 
         try:
             while time.monotonic() - started < TRACK_MAX_SECONDS:
@@ -2764,7 +2845,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
                     misses += 1
                     # Show it right away if nothing is on screen yet, otherwise only once it persists.
                     if (misses == 1 and last_sig is None) or misses == 3:
-                        await show(build_order_embed({"status": last_status or "queued"}, order_id, summary, connection_lost=True))
+                        await show(order_card_content({"status": last_status or "queued"}, order_id, summary, connection_lost=True))
                     data = None
                     await asyncio.sleep(POLL_SECONDS * 2)
                     continue
@@ -2793,9 +2874,9 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
                 if sig != last_sig:
                     last_sig = sig
                     await show(
-                        build_order_embed(data, order_id, summary),
+                        order_card_content(data, order_id, summary),
                         final=status in TERMINAL_STATUSES,
-                        final_view=ReorderView(self, user.id, order_id) if ended_early else None,
+                        reorder=ended_early,
                     )
 
                 # "Almost your turn" DM, only for members who actually waited further back in line.
@@ -2826,8 +2907,8 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         except Exception as exc:
             logger.warning("[OrderBot] Tracker for order %s failed: %s", order_id, exc, exc_info=exc)
         finally:
-            if view is not None:
-                view.stop()
+            if shown and isinstance(shown[-1], OrderTrackerView):
+                shown[-1].stop()   # the reorder button outlives the tracker; the live buttons don't
             if self._trackers.get(user.id) is asyncio.current_task():
                 self._trackers.pop(user.id, None)
 
@@ -2841,7 +2922,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
     ) -> None:
         """DM the Dodo code. If DMs are closed, nudge the member in the order channel (without the code)."""
         try:
-            await user.send(embed=build_order_embed(data, order_id, summary))
+            await user.send(view=build_order_card(data, order_id, summary))
             logger.info("[OrderBot] Sent Dodo for order %s to %s by DM", order_id, user.id)
             return
         except discord.HTTPException as exc:
@@ -2861,24 +2942,22 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
     async def _send_next_up(self, user: discord.abc.User, data: dict, order_id: str) -> None:
         position = data.get("queue_position")
         where = f"You're **#{position}** in line" if data.get("status") == "queued" and position else "You're up next"
-        embed = _embed(
-            "🛫 Almost your turn!",
+        card = _card(
+            "## 🛫 Almost your turn!\n"
             f"{where} for **{data.get('island_name') or _order_island()}**.\n"
-            "Head to your airport now — your Dodo code arrives here in a moment and the gate only waits a short time.",
+            "Head to your airport now: your Dodo code arrives here in a moment and the gate only waits a short time.",
+            footer=f"{PANEL_FOOTER_TEXT} · Order {order_id}",
         )
-        embed.set_footer(text=f"{PANEL_FOOTER_TEXT} • Order {order_id}", icon_url=PANEL_FOOTER_ICON)
         with contextlib.suppress(discord.HTTPException):
-            await user.send(embed=embed)
+            await user.send(view=card)
 
     async def _send_missed_gate(self, user: discord.abc.User, data: dict, order_id: str, summary: str) -> None:
-        embed = build_order_embed(data, order_id, summary)
-        embed.add_field(
-            name="🔁 Want it again?",
-            value="Press **Start Order → History** on the Order Bot panel (or use `/myorders`) to reorder the same pocket.",
-            inline=False,
-        )
+        card = build_order_card(data, order_id, summary, extra=(
+            "**🔁 Want it again?**\nPress **Start Order → History** on the Order Bot panel "
+            "(or use `/myorders`) to reorder the same pocket.",
+        ))
         with contextlib.suppress(discord.HTTPException):
-            await user.send(embed=embed)
+            await user.send(view=card)
 
     async def _resume_trackers(self) -> None:
         """After a restart, keep following Discord-placed orders so their Dodo DM still goes out."""
@@ -3158,7 +3237,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         bundles = await self.bundles()
         if not bundles:
-            await interaction.followup.send(embed=_embed("🎁 Official bundles", "No bundles are available right now."), ephemeral=True)
+            await interaction.followup.send(view=_card("## 🎁 Official bundles\nNo bundles are available right now."), ephemeral=True)
             return
         await self.load_cart(interaction.user.id)
         parent = PocketView(self, interaction.user.id, username)
