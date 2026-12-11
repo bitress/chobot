@@ -1,4 +1,4 @@
-"""Components V2 cards: the free-island Dodo board (discord_command_bot) and the nickname panel."""
+"""Components V2 cards: the free-island Dodo board, the Island Status sticky (discord_command_bot) and the nickname panel."""
 
 import asyncio
 from datetime import datetime, timezone
@@ -130,3 +130,61 @@ def test_long_description_is_clipped_at_a_word():
     header = _texts(_card({**ISLAND, "description": "word " * 60}))[0]
     blurb = header.splitlines()[1]
     assert blurb.endswith("word…") and len(blurb) <= 201
+
+
+# ── Island Status sticky ──────────────────────────────────────────────────────
+
+def _status(sub=(), free=(), order=()):
+    def block(rows):
+        results = [(name, "✅" if up else "❌", "", cid) for name, up, cid in rows]
+        return results, sum(1 for _, up, _ in rows if up), len(rows)
+    out = {}
+    for key, rows in (("sub", sub), ("free", free), ("order", order)):
+        out[f"{key}_results"], out[f"{key}_online"], out[f"{key}_total"] = block(rows)
+    return out
+
+
+def _label(name, cid):
+    return f"<#{cid}>" if cid else f"**{name}**"
+
+
+def _status_card(status):
+    return _built(lambda: dcb.build_island_status_card(status, _label, 1700000000))
+
+
+def test_island_status_all_clear():
+    card = _status_card(_status(sub=[("Kilig", True, 1)], free=[("Hiraya", True, 2)], order=[("Sinta", True, 3)]))
+    assert card.children[0].accent_colour == discord.Color.green()
+    header, attention, by_type, footer = _texts(card)
+    assert header == "## 🏝️ Island Status\n▰▰▰▰▰▰▰▰▰▰▰▰▰▰  **3/3** online (100%)"
+    assert attention == "✅ **All clear** · every island is active."
+    assert "**Sub** 1/1" in by_type and "**Free** 1/1" in by_type and "**Order** 1/1" in by_type
+    assert footer == f"-# Updated <t:1700000000:R> · {dcb.ISLAND_STATUS_CARD_FOOTER}"
+
+
+def test_island_status_lists_what_is_down():
+    card = _status_card(_status(sub=[("Kilig", False, 11), ("Lakan", True, 12)], free=[("Hiraya", False, None)]))
+    assert card.children[0].accent_colour == discord.Color.orange()
+    attention = _texts(card)[1]
+    assert attention.splitlines()[1:] == ["🔴 🏝️ <#11>", "🔴 🌴 **Hiraya**"]
+    assert "Needs attention (2)" in attention
+
+
+def test_island_status_long_down_list_is_capped():
+    sub = [(f"Island{i}", False, None) for i in range(300)]
+    card = _status_card(_status(sub=sub))
+    assert card.children[0].accent_colour == discord.Color.red()
+    assert _texts(card)[1].endswith("more") and card.content_length() < 4000
+
+
+def test_island_status_sticky_detection():
+    cog = _cog()
+    v2 = SimpleNamespace(author=SimpleNamespace(id=1), embeds=[], components=[
+        SimpleNamespace(children=[SimpleNamespace(content=f"-# Updated <t:1:R> · {dcb.ISLAND_STATUS_CARD_FOOTER}")])])
+    assert cog._is_island_status_sticky(v2)
+    legacy = SimpleNamespace(author=SimpleNamespace(id=1), components=[], embeds=[
+        SimpleNamespace(title="🏝️ Island Status", footer=SimpleNamespace(text="Chopaeng Camp™"))])
+    assert cog._is_island_status_sticky(legacy)
+    islands_reply = SimpleNamespace(author=SimpleNamespace(id=1), components=[], embeds=[
+        SimpleNamespace(title="🏝️ Island Status", footer=SimpleNamespace(text="Requested by Ann"))])
+    assert not cog._is_island_status_sticky(islands_reply)

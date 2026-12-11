@@ -155,6 +155,82 @@ def build_island_status_sticky_payload(offline_islands: list[str]) -> tuple[str,
     return title, description, field_value, color
 
 
+ISLAND_STATUS_CARD_FOOTER = "Chopaeng Camp™ · Island Status"   # finds the V2 sticky after a restart
+ISLAND_STATUS_DOWN_LIST_MAX = 3000   # characters; a card holds 4000 in all
+
+
+def _status_progress_bar(filled: int, total: int, length: int = 14) -> str:
+    if total == 0:
+        return "░" * length
+    filled_blocks = round((filled / total) * length)
+    return "▰" * filled_blocks + "▱" * (length - filled_blocks)
+
+
+def build_island_status_card(status: dict, channel_label, updated_ts: int) -> discord.ui.LayoutView:
+    """The sticky Island Status panel as one Components V2 card.
+
+    ``status`` comes from DiscordCommandCog._compute_island_status; ``channel_label(name, channel_id)``
+    renders an island as a channel mention or its bold name.
+    """
+    sub_results, sub_online, sub_total = status["sub_results"], status["sub_online"], status["sub_total"]
+    free_results, free_online, free_total = status["free_results"], status["free_online"], status["free_total"]
+    order_results, order_online, order_total = status["order_results"], status["order_online"], status["order_total"]
+
+    combined_online = sub_online + free_online + order_online
+    total = sub_total + free_total + order_total
+    pct = int((combined_online / total) * 100) if total else 0
+
+    if total == 0:
+        color = discord.Color.greyple()
+    elif combined_online == total:
+        color = discord.Color.green()
+    elif combined_online == 0:
+        color = discord.Color.red()
+    else:
+        color = discord.Color.orange()
+
+    header = (
+        "## 🏝️ Island Status\n"
+        f"{_status_progress_bar(combined_online, total)}  **{combined_online}/{total}** online ({pct}%)"
+    )
+
+    down = (
+        [(n, c, "🏝️") for n, s, _, c in sub_results if s != "✅"]
+        + [(n, c, "🌴") for n, s, _, c in free_results if s != "✅"]
+        + [(n, c, "📦") for n, s, _, c in order_results if s != "✅"]
+    )
+    if down:
+        lines = [f"🔴 {tag} {channel_label(n, c)}" for n, c, tag in down]
+        shown: list[str] = []
+        for line in lines:
+            if sum(len(x) + 1 for x in shown) + len(line) > ISLAND_STATUS_DOWN_LIST_MAX:
+                break
+            shown.append(line)
+        if len(shown) < len(lines):
+            shown.append(f"…and {len(lines) - len(shown)} more")
+        attention = f"**{Config.EMOJI_FAIL} Needs attention ({len(down)})**\n" + "\n".join(shown)
+    else:
+        attention = "✅ **All clear** · every island is active."
+
+    by_type = (
+        f"{Config.STAR_PINK} **Sub** {sub_online}/{sub_total} · "
+        f"🌴 **Free** {free_online}/{free_total} · "
+        f"📦 **Order** {order_online}/{order_total}"
+    )
+
+    card = discord.ui.LayoutView(timeout=None)
+    card.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(header),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay(attention),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay(by_type),
+        discord.ui.TextDisplay(f"-# Updated <t:{updated_ts}:R> · {ISLAND_STATUS_CARD_FOOTER}"),
+        accent_colour=color,
+    ))
+    return card
+
+
 def _resolve_island_by_channel(self, channel_id: int) -> str | None:
     """Look up the island name whose channel_id matches *channel_id*, straight
     from the `islands` table. Returns None if this channel isn't linked to
@@ -2318,65 +2394,7 @@ class DiscordCommandCog(commands.Cog):
                 return f"<#{channel_id}>" if ch else f"**{island_name}**"
 
             status = await self._compute_island_status(guild)
-            sub_results, sub_online, sub_total = status["sub_results"], status["sub_online"], status["sub_total"]
-            free_results, free_online, free_total = status["free_results"], status["free_online"], status["free_total"]
-            order_results, order_online, order_total = status["order_results"], status["order_online"], status["order_total"]
-
-            combined_online = sub_online + free_online + order_online
-            total = sub_total + free_total + order_total
-            pct = int((combined_online / total) * 100) if total else 0
-
-            def _progress_bar(filled: int, total: int, length: int = 14) -> str:
-                if total == 0:
-                    return "░" * length
-                filled_blocks = round((filled / total) * length)
-                return "▰" * filled_blocks + "▱" * (length - filled_blocks)
-
-            if total == 0:
-                color = discord.Color.greyple()
-            elif combined_online == total:
-                color = discord.Color.green()
-            elif combined_online == 0:
-                color = discord.Color.red()
-            else:
-                color = discord.Color.orange()
-
-            embed = discord.Embed(
-                title="🏝️ Island Status",
-                description=f"{_progress_bar(combined_online, total)}  **{combined_online}/{total}** online ({pct}%)",
-                color=color,
-                timestamp=discord.utils.utcnow(),
-            )
-
-            sub_off = [(n, c) for n, s, _, c in sub_results if s != "✅"]
-            free_off = [(n, c) for n, s, _, c in free_results if s != "✅"]
-            order_off = [(n, c) for n, s, _, c in order_results if s != "✅"]
-            all_off = (
-                [(n, c, "🏝️") for n, c in sub_off]
-                + [(n, c, "🌴") for n, c in free_off]
-                + [(n, c, "📦") for n, c in order_off]
-            )
-
-            if all_off:
-                down_lines = [f"🔴 {tag} {_format_channel(n, c)}" for n, c, tag in all_off]
-                down_value = "\n".join(down_lines)
-                if len(down_value) > 1024:
-                    down_value = down_value[:1000].rsplit("\n", 1)[0] + f"\n…and {len(down_lines) - down_value[:1000].rsplit(chr(10), 1)[0].count(chr(10)) - 1} more"
-                embed.add_field(
-                    name=f"{Config.EMOJI_FAIL} Needs attention ({len(all_off)})",
-                    value=down_value,
-                    inline=False,
-                )
-            else:
-                embed.add_field(name="All clear", value="Every island is active.", inline=False)
-
-            embed.add_field(name=f"{Config.STAR_PINK} Sub", value=f"**{sub_online}**/{sub_total} online", inline=True)
-            embed.add_field(name=f"🌴 Free", value=f"**{free_online}**/{free_total} online", inline=True)
-            embed.add_field(name=f"📦 Order", value=f"**{order_online}**/{order_total} online", inline=True)
-
-            footer_icon_url = guild.icon.url if guild.icon else Config.DEFAULT_PFP
-            embed.set_footer(text="Chopaeng Camp™", icon_url=footer_icon_url)
-            embed.set_image(url=Config.FOOTER_LINE)
+            card = build_island_status_card(status, _format_channel, int(time.time()))
 
             previous_message = self.island_status_sticky_message
             if previous_message and previous_message.channel.id != target_channel.id:
@@ -2392,14 +2410,14 @@ class DiscordCommandCog(commands.Cog):
 
             if previous_message and not force_repost:
                 try:
-                    await previous_message.edit(embed=embed)
+                    await _edit_panel(previous_message, card)
                     return
                 except (discord.NotFound, discord.HTTPException) as exc:
                     logger.warning(f"[DISCORD] Previous sticky island status message unavailable, sending a new one: {exc}")
                     self.island_status_sticky_message = previous_message = None
 
             try:
-                message = await target_channel.send(embed=embed, silent=True)
+                message = await target_channel.send(view=card, silent=True)
             except Exception as exc:
                 logger.warning(f"[DISCORD] Failed to refresh island status sticky embed in {target_channel.id}: {exc}")
                 return
@@ -2434,8 +2452,12 @@ class DiscordCommandCog(commands.Cog):
         return None
 
     def _is_island_status_sticky(self, msg: discord.Message) -> bool:
-        """This bot's island-status embed, current title or one of the older footer styles."""
-        if not self.bot.user or msg.author.id != self.bot.user.id or not msg.embeds:
+        """This bot's island-status sticky: the V2 card, or the embed in its current or older footer styles."""
+        if not self.bot.user or msg.author.id != self.bot.user.id:
+            return False
+        if any(ISLAND_STATUS_CARD_FOOTER in text for text in _component_texts(msg.components)):
+            return True
+        if not msg.embeds:
             return False
         embed_obj = msg.embeds[0]
         footer_text = embed_obj.footer.text if embed_obj.footer and embed_obj.footer.text else ""
