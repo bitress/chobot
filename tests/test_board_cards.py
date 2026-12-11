@@ -41,11 +41,12 @@ def test_online_card():
     card = _card(ISLAND)
     (container,) = card.children
     assert container.accent_colour == discord.Color.green()
-    section = container.children[0]
+    header = container.children[0]
+    assert header.content == "## 🟢 [Hiraya](https://www.chopaeng.com/island/hiraya)\nFree island for all."
+    section = container.children[2]   # the Dodo details sit beside the map
     assert isinstance(section, discord.ui.Section) and section.accessory.media.url == "https://x/hiraya.png"
-    header, body, footer = _texts(card)
-    assert header == "## 🟢 [Hiraya](https://www.chopaeng.com/island/hiraya)\n-# Free island for all."
-    assert body == "**Dodo Code**\n```fix\nJ4K8P\n```\n👥 **3/7** visitors · 🕒 5:12 PM · 🛒 Nook's open"
+    _, body, footer = _texts(card)
+    assert body == "**Dodo Code**\n## `J4K8P`\n👥 **3/7** visitors\n🕒 5:12 PM · 🛒 Nook's open"
     assert footer.endswith(dcb.FREE_DODO_BOARD_CARD_FOOTER)
     labels = [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)]
     assert labels == ["Island Details", "Map", "All Islands"]
@@ -53,8 +54,8 @@ def test_online_card():
 
 @pytest.mark.parametrize("changes, color, body_start", [
     ({"visitors": "FULL"}, discord.Color.orange(), "**Dodo Code**"),
-    ({"dodo_code": "GETTIN'", "status": "ONLINE"}, discord.Color.orange(), "⏳ **New Dodo code coming up…**"),
-    ({"dodo_code": "", "status": "OFFLINE"}, discord.Color.red(), "💤 **Island is offline.**"),
+    ({"dodo_code": "GETTIN'", "status": "ONLINE"}, discord.Color.orange(), "**Dodo Code**\n## ⏳ Coming up…"),
+    ({"dodo_code": "", "status": "OFFLINE"}, discord.Color.red(), "💤 **Island is offline**"),
 ])
 def test_card_states(changes, color, body_start):
     card = _card({**ISLAND, **changes})
@@ -70,7 +71,7 @@ def test_full_and_offline_details():
 
 def test_no_map_means_no_section_or_map_button():
     card = _card({**ISLAND, "map_url": ""})
-    assert isinstance(card.children[0].children[0], discord.ui.TextDisplay)
+    assert not any(isinstance(c, discord.ui.Section) for c in card.children[0].children)
     assert [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)] == ["Island Details", "All Islands"]
 
 
@@ -123,3 +124,9 @@ def test_nickname_rules_button_replies():
     rules = next(b for b in view.walk_children() if isinstance(b, discord.ui.Button) and b.label == "Rules")
     asyncio.run(rules.callback(SimpleNamespace(response=SimpleNamespace(send_message=send_message))))
     assert sent and sent[0][1] is True and "Nickname rules" in sent[0][0]
+
+
+def test_long_description_is_clipped_at_a_word():
+    header = _texts(_card({**ISLAND, "description": "word " * 60}))[0]
+    blurb = header.splitlines()[1]
+    assert blurb.endswith("word…") and len(blurb) <= 201

@@ -2821,7 +2821,7 @@ class DiscordCommandCog(commands.Cog):
 
         header = f"## {title_icon} [{display_name}]({island_url})"
         if description:
-            header += f"\n-# {description[:180]}"
+            header += f"\n{self._clip_words(description, 200)}"
 
         game_time = item.get("game_time")
         gt_obj = item.get("gametime")
@@ -2831,43 +2831,49 @@ class DiscordCommandCog(commands.Cog):
         if is_nooks_open is None and isinstance(gt_obj, dict):
             is_nooks_open = gt_obj.get("is_nooks_open")
 
-        # One line under the code: visitors, island time, Nook's.
-        facts: list[str] = []
-        if state == "ONLINE":
-            facts.append("\U0001F6AB **Full**, try again soon" if is_full else f"\U0001F465 **{visitors}** visitors")
+        # The code block sits beside the map: code as a heading, then visitors, then time and Nook's.
+        clock = ""
         if game_time and state != "OFFLINE":
-            facts.append(f"\U0001F552 {self._format_island_clock(game_time)}")
-            facts.append("\U0001F6D2 Nook's open" if is_nooks_open else "\U0001F319 Nook's closed")
-
+            clock = f"\U0001F552 {self._format_island_clock(game_time)} · " + (
+                "\U0001F6D2 Nook's open" if is_nooks_open else "\U0001F319 Nook's closed"
+            )
         if state == "ONLINE":
-            body = f"**Dodo Code**\n```fix\n{raw_code}\n```"
+            lines = ["**Dodo Code**", f"## `{raw_code}`",
+                     "\U0001F6AB **Full**, try again soon" if is_full else f"\U0001F465 **{visitors}** visitors"]
         elif state == "REFRESHING":
-            body = "⏳ **New Dodo code coming up…**\n-# This card updates on its own."
+            lines = ["**Dodo Code**", "## ⏳ Coming up…", "-# This card updates on its own."]
         else:
-            body = "\U0001F4A4 **Island is offline.** Try another island below."
-        if facts:
-            body += "\n" + " · ".join(facts)
-
-        title = discord.ui.TextDisplay(header)
-        top: discord.ui.Item = (
-            discord.ui.Section(title, accessory=discord.ui.Thumbnail(map_url))
-            if map_url.startswith(("http://", "https://")) else title
+            lines = ["\U0001F4A4 **Island is offline**", "Try another island below."]
+        if clock:
+            lines.append(clock)
+        details = discord.ui.TextDisplay("\n".join(lines))
+        has_map = map_url.startswith(("http://", "https://"))
+        middle: discord.ui.Item = (
+            discord.ui.Section(details, accessory=discord.ui.Thumbnail(map_url)) if has_map else details
         )
         links = discord.ui.ActionRow(discord.ui.Button(label="Island Details", emoji="\U0001F3DD", url=island_url))  # 🏝
-        if map_url.startswith(("http://", "https://")):
+        if has_map:
             links.add_item(discord.ui.Button(label="Map", emoji="\U0001F5FA", url=map_url))  # 🗺
         links.add_item(discord.ui.Button(label="All Islands", emoji="\U0001F4CB", url="https://www.chopaeng.com/islands"))  # 📋
 
         card = discord.ui.LayoutView(timeout=None)
         card.add_item(discord.ui.Container(
-            top,
+            discord.ui.TextDisplay(header),
             discord.ui.Separator(),
-            discord.ui.TextDisplay(body),
+            middle,
             links,
             discord.ui.TextDisplay(self._free_dodo_footer(checked_at)),
             accent_colour=color,
         ))
         return card
+
+    @staticmethod
+    def _clip_words(text: str, limit: int) -> str:
+        """`text` cut to `limit` characters at a word boundary, with an ellipsis when cut."""
+        if len(text) <= limit:
+            return text
+        cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+        return (cut or text[:limit]) + "…"
 
     @staticmethod
     def _free_dodo_footer(checked_at: datetime) -> str:
