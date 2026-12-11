@@ -2805,42 +2805,51 @@ class DiscordCommandCog(commands.Cog):
         visitors = self._parse_visitor_count(item.get("visitors"))
         map_url = str(item.get("map_url") or "").strip()
         description = str(item.get("description") or "").strip()
-        dodo_code = raw_code if DODO_CODE_PATTERN.fullmatch(raw_code) else raw_code
+        has_code = bool(DODO_CODE_PATTERN.fullmatch(raw_code))
+        island_url = f"https://www.chopaeng.com/island/{url_quote(raw_name.lower(), safe='')}"
 
-        island_url = "https://www.chopaeng.com/island/"+raw_name.lower()    
-
-        if dodo_code:
-            color = discord.Color.green()
-            code_line = f"```yaml\n{dodo_code}```"
-            status_line = "Online"
-        elif dodo_code == "GETTIN'":
-            color = discord.Color.orange()
-            code_line = "*Refreshing*"
-            status_line = "Refreshing"
+        # The API sends "GETTIN'" (or no code while ONLINE) during a refresh: that is
+        # not a joinable code, so it must not render as a green "Online" card.
+        if has_code and status != "OFFLINE":
+            state = "ONLINE"
+        elif status == "OFFLINE":
+            state = "OFFLINE"
+        elif status == "REFRESHING" or raw_code or status == "ONLINE":
+            state = "REFRESHING"
         else:
-            color = discord.Color.red()
-            code_line = "*Offline*"
-            status_line = "Offline"
+            state = "OFFLINE"
 
-        details = []
-        if description:
-            details.append(description[:180])
-        
-        links = [f"\n[View Island]({island_url})", "[All Treasure Island Codes](https://www.chopaeng.com/islands)"]
-        if map_url:
-            links.append(f"[View Map]({map_url})")
-        details.append(" • ".join(links))
+        is_full = visitors.upper() == "FULL" or visitors == "7/7"
+        if state == "ONLINE" and is_full:
+            title_icon, color = "\U0001F7E0", discord.Color.orange()  # 🟠
+        else:
+            title_icon, _, color_name = ISLAND_STATUS_DISPLAY[state]
+            color = getattr(discord.Color, color_name)()
 
         embed = discord.Embed(
-            title=f"{display_name}",
-            url=island_url or None,
-            description="\n".join(details),
+            title=f"{title_icon} {display_name}",
+            url=island_url,
+            description=description[:180] or None,
             color=color,
             timestamp=checked_at,
         )
-        embed.add_field(name="Dodo Code", value=code_line, inline=True)
-        embed.add_field(name="Visitors", value=visitors, inline=True)
-        embed.add_field(name="Status", value=status_line, inline=True)
+
+        if state == "ONLINE":
+            embed.add_field(name="Dodo Code", value=f"```fix\n{raw_code}\n```", inline=True)
+            visitor_value = "\U0001F6AB **Full**, try again soon" if is_full else f"\U0001F465 {visitors}"
+            embed.add_field(name="Visitors", value=visitor_value, inline=True)
+        elif state == "REFRESHING":
+            embed.add_field(
+                name="Dodo Code",
+                value="⏳ *New code coming up…*\nThis card updates on its own.",
+                inline=True,
+            )
+        else:
+            embed.add_field(
+                name="Dodo Code",
+                value="\U0001F4A4 *Island is offline*\nTry another island below.",
+                inline=True,
+            )
 
         game_time = item.get("game_time")
         gt_obj = item.get("gametime")
@@ -2850,17 +2859,52 @@ class DiscordCommandCog(commands.Cog):
         if is_nooks_open is None and isinstance(gt_obj, dict):
             is_nooks_open = gt_obj.get("is_nooks_open")
 
-        if game_time:
-            shop_str = "🛒 Nook's Open" if is_nooks_open else "🌙 Nook's Closed"
-            embed.add_field(name="In-Game Time", value=f"🕒 {game_time}\n{shop_str}", inline=True)
+        if game_time and state != "OFFLINE":
+            shop_str = "\U0001F6D2 Nook's open" if is_nooks_open else "\U0001F319 Nook's closed"
+            embed.add_field(
+                name="Island Time",
+                value=f"\U0001F552 {self._format_island_clock(game_time)}\n{shop_str}",
+                inline=True,
+            )
         if map_url:
             embed.set_thumbnail(url=map_url)
         embed.set_image(url=Config.FOOTER_LINE)
-        embed.set_footer(
-            text=f"{FREE_DODO_BOARD_MARKER} • {raw_name}",
-            icon_url=footer_icon_url,
-        )
+        embed.set_footer(text=FREE_DODO_BOARD_MARKER, icon_url=footer_icon_url)
         return embed
+
+    @staticmethod
+    def _format_island_clock(game_time: object) -> str:
+        """'17:12 (2026-08-21)' -> '5:12 PM', the way the game shows it. Unparsed values pass through."""
+        text = str(game_time).strip()
+        match = re.match(r"^(\d{1,2}):(\d{2})", text)
+        if not match:
+            return text[:32]
+        hour, minute = int(match.group(1)), match.group(2)
+        if hour > 23:
+            return text[:32]
+        suffix = "AM" if hour < 12 else "PM"
+        return f"{hour % 12 or 12}:{minute} {suffix}"
+
+    @staticmethod
+    def _build_free_dodo_view(item: dict) -> discord.ui.View:
+        """Link buttons under a board card: big tap targets in place of inline text links."""
+        raw_name = str(item.get("name") or "").strip()
+        map_url = str(item.get("map_url") or "").strip()
+        view = discord.ui.View(timeout=None)
+        if raw_name:
+            view.add_item(discord.ui.Button(
+                label="Island Details",
+                emoji="\U0001F3DD",  # 🏝
+                url=f"https://www.chopaeng.com/island/{url_quote(raw_name.lower(), safe='')}",
+            ))
+        if map_url.startswith(("http://", "https://")):
+            view.add_item(discord.ui.Button(label="Map", emoji="\U0001F5FA", url=map_url))  # 🗺
+        view.add_item(discord.ui.Button(
+            label="All Islands",
+            emoji="\U0001F4CB",  # 📋
+            url="https://www.chopaeng.com/islands",
+        ))
+        return view
 
     def _build_free_dodo_empty_embed(
         self,
@@ -3022,9 +3066,15 @@ class DiscordCommandCog(commands.Cog):
         if deleted:
             logger.info(f"[DISCORD] Deleted {deleted} stale island status message(s) in #{channel.name}")
 
-    async def _publish_free_dodo_board(self, channel: discord.TextChannel, embeds: list[discord.Embed]) -> None:
+    async def _publish_free_dodo_board(
+        self,
+        channel: discord.TextChannel,
+        embeds: list[discord.Embed],
+        views: list[discord.ui.View | None] | None = None,
+    ) -> None:
         """Edit or create individual Discord messages for each Free Dodo board entry."""
         await self._load_existing_free_dodo_board_messages(channel)
+        views = views or []
         expected_count = len(embeds)
         fingerprints = [self._free_dodo_embed_fingerprint(embed) for embed in embeds]
 
@@ -3036,13 +3086,16 @@ class DiscordCommandCog(commands.Cog):
                         and self.free_dodo_board_fingerprints[idx] == fingerprints[idx]
                     ):
                         continue
-                    await self.free_dodo_board_messages[idx].edit(content=None, embeds=[embed])
+                    await self.free_dodo_board_messages[idx].edit(
+                        content=None, embeds=[embed], view=views[idx] if idx < len(views) else None,
+                    )
                     if idx < len(self.free_dodo_board_fingerprints):
                         self.free_dodo_board_fingerprints[idx] = fingerprints[idx]
                     else:
                         self.free_dodo_board_fingerprints.append(fingerprints[idx])
                 else:
-                    msg = await channel.send(embed=embed)
+                    view = views[idx] if idx < len(views) else None
+                    msg = await channel.send(embed=embed, **({"view": view} if view else {}))
                     self.free_dodo_board_messages.append(msg)
                     self.free_dodo_board_fingerprints.append(fingerprints[idx])
             except discord.NotFound:
@@ -3094,10 +3147,12 @@ class DiscordCommandCog(commands.Cog):
         free_items, _ = await self._fetch_free_dodo_board_data()
         footer_icon_url = channel.guild.icon.url if channel.guild and channel.guild.icon else None
         embeds = [self._build_free_dodo_embed(item, checked_at, footer_icon_url) for item in free_items]
+        views: list[discord.ui.View | None] = [self._build_free_dodo_view(item) for item in free_items]
         if not embeds:
             embeds = [self._build_free_dodo_empty_embed(checked_at, footer_icon_url)]
+            views = [None]
 
-        await self._publish_free_dodo_board(channel, embeds)
+        await self._publish_free_dodo_board(channel, embeds, views)
 
     @free_dodo_board_loop.before_loop
     async def before_free_dodo_board_loop(self):
