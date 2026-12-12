@@ -5628,6 +5628,23 @@ def submit_order_to_bot():
 
 # ── Poll Order Status ────────────────────────────────────────────────────────
 
+# When each order's Dodo code first showed up here. SysBot doesn't say when the gate closes, so like
+# the Discord tracker we count Config.ORDER_GATE_SECONDS from then. Kept in memory (the API is one
+# process): a restart in the middle of a pickup starts that order's count again.
+_order_ready_at: dict[str, float] = {}
+_ORDER_READY_KEEP_SECONDS = 3600
+
+
+def _gate_seconds_left(order_id: str, now: float) -> int:
+    """Seconds until this order's gate closes, counted from the first poll that saw its Dodo code."""
+    ready_at = _order_ready_at.setdefault(order_id, now)
+    for oid, at in list(_order_ready_at.items()):
+        if now - at > _ORDER_READY_KEEP_SECONDS:
+            _order_ready_at.pop(oid, None)
+    gate = int(getattr(Config, "ORDER_GATE_SECONDS", 0) or 180)
+    return max(0, round(ready_at + gate - now))
+
+
 @app.route("/api/order/status", methods=["GET"])
 def get_order_status():
     """
@@ -5635,7 +5652,7 @@ def get_order_status():
     Poll this after submitting an order to track queue position, ETA, and Dodo code.
 
     status values: queued | preparing | ready | completed | cancelled | error
-    dodo_code is non-null once status == "ready".
+    dodo_code is non-null once status == "ready", with gate_seconds_left: about how long until the gate closes.
     Guest orders: send the order's guest_token as X-Order-Token instead of signing in.
     """
     order_id = request.args.get("id") or request.args.get("order_id") or ""
@@ -5651,6 +5668,8 @@ def get_order_status():
 
     # Normalize response fields from SysBot
     data = _normalize_order_response(data)
+    if isinstance(data, dict) and data.get("status") == "ready" and data.get("dodo_code"):
+        data["gate_seconds_left"] = _gate_seconds_left(order_id, time.time())
 
     # Sync status to SQLite database
     if isinstance(data, dict) and data.get("status"):

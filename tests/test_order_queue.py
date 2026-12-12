@@ -89,3 +89,30 @@ def test_bot_status_sends_only_what_the_site_shows(monkeypatch, signed_in):
     assert body["layer"] is None                        # placeholder text isn't a layer
     assert body["visitor_list"] == [] and body["visitors_count"] == 0   # nor a visitor
     assert ("dodo_code" in body) is signed_in
+
+
+def test_ready_order_counts_down_the_gate(monkeypatch):
+    """A ready order says how long its gate stays open, counted from the first poll that saw the code."""
+    ready = {**BOT_STATUS, "status": "ready", "dodo_code": "ABC12", "queue_position": 0, "order_id": "web_gate"}
+    clock = [1_000_000.0]
+    monkeypatch.setattr(flask_api, "_sysbot_get", lambda path, *a, **k: (copy.deepcopy(ready), 200))
+    monkeypatch.setattr(flask_api, "_current_auth_user", lambda *a, **k: {"id": "1"})
+    monkeypatch.setattr(flask_api, "_order_access_ok", lambda *a, **k: True)
+    monkeypatch.setattr(flask_api.time, "time", lambda: clock[0])
+    monkeypatch.setattr(flask_api.Config, "ORDER_GATE_SECONDS", 180, raising=False)
+    monkeypatch.setattr(flask_api, "_order_ready_at", {})
+    client = flask_api.app.test_client()
+
+    assert client.get("/api/order/status?id=web_gate").get_json()["gate_seconds_left"] == 180
+    clock[0] += 50
+    assert client.get("/api/order/status?id=web_gate").get_json()["gate_seconds_left"] == 130
+    clock[0] += 500
+    assert client.get("/api/order/status?id=web_gate").get_json()["gate_seconds_left"] == 0
+
+
+def test_queued_order_has_no_gate(monkeypatch):
+    monkeypatch.setattr(flask_api, "_sysbot_get", lambda path, *a, **k: (copy.deepcopy(BOT_STATUS), 200))
+    monkeypatch.setattr(flask_api, "_current_auth_user", lambda *a, **k: {"id": "1"})
+    monkeypatch.setattr(flask_api, "_order_access_ok", lambda *a, **k: True)
+    body = flask_api.app.test_client().get("/api/order/status?id=web_229785a8").get_json()
+    assert "gate_seconds_left" not in body
