@@ -1,5 +1,7 @@
 """Dodo reveal log panel: staff pick a sub island and see who revealed its Dodo code, and when.
 
+- The panel is a Components V2 card: the log, then the island / window menus and buttons inside it.
+
 - /revealpanel deploys the panel (staff only). It is public: picking an island updates the panel
   message in place for everyone in the channel. Only staff can operate it.
 - Reads dodo_reveal_messages, which both the website (POST /api/islands/<name>/dodo) and the
@@ -31,6 +33,8 @@ from utils.db_models import DodoRevealMessage as R, DodoRevealPanel
 from discord.ext import commands
 
 from utils.config import Config
+
+from bots.cogs.dropbot.ui_base import _card_container, _card_from_embed, _component_custom_ids, _menu_rows, _v2
 
 logger = logging.getLogger("DodoRevealPanel")
 
@@ -176,7 +180,8 @@ def _esc(text: str) -> str:
 
 
 def format_member(row: RevealRow) -> str:
-    """Mention Discord members (embeds never ping); website-only accounts show their username."""
+    """Mention Discord members (sent with mentions turned off, so nobody is pinged); website-only accounts
+    show their username."""
     name = row.nickname or row.username
     if _is_discord_id(row.user_id):
         return f"<@{row.user_id}>" + (f" ({_esc(name)})" if name else "")
@@ -550,6 +555,13 @@ def build_view(
     return view
 
 
+def panel_card(embed: discord.Embed, view: discord.ui.View) -> discord.ui.LayoutView:
+    """The panel as one card: the embed's content, then `view`'s menus and buttons in rows inside it."""
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(_card_container(_card_from_embed(embed), _menu_rows(view)))
+    return layout
+
+
 async def build_state(
     island: str | None, window: str = DEFAULT_WINDOW, page: int = 0, viewer_id: int | None = None
 ) -> tuple[discord.Embed, discord.ui.View, int]:
@@ -580,7 +592,7 @@ async def build_panel_message(window: str = DEFAULT_WINDOW) -> tuple[discord.Emb
 async def render(interaction: discord.Interaction, island: str | None, window: str, page: int) -> None:
     """Staff check, then update the panel message in place for everyone."""
     if not can_use_panel(interaction.user):
-        await interaction.response.send_message("Only staff can use the Dodo reveal log.", ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, "❌ Only staff can use the Dodo reveal log."), ephemeral=True)
         return
     await interaction.response.defer()
     try:
@@ -588,10 +600,14 @@ async def render(interaction: discord.Interaction, island: str | None, window: s
     except Exception as exc:
         logger.error(f"[REVEALLOG] Could not load reveals for {island or 'overview'}: {exc}")
         await interaction.followup.send(
-            "Couldn't load the reveal log right now. Try again in a moment, or check the bot logs.", ephemeral=True
+            **_v2(interaction, "❌ Couldn't load the reveal log right now. Try again in a moment, or check the bot logs."),
+            ephemeral=True,
         )
         return
-    await interaction.edit_original_response(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+    # An older embed panel becomes a card on its first click (_v2 clears the embed).
+    await interaction.edit_original_response(
+        **_v2(interaction, view=panel_card(embed, view)), allowed_mentions=discord.AllowedMentions.none()
+    )
     logger.info(f"[REVEALLOG] {interaction.user} viewed {island or 'overview'} ({_window(window)}, page {page + 1})")
 
 
@@ -615,12 +631,8 @@ def panel_state_from_components(custom_ids: list[str]) -> tuple[str | None, str,
 
 
 def _custom_ids(message: discord.Message) -> list[str]:
-    ids: list[str] = []
-    for row in message.components:
-        for child in getattr(row, "children", []) or []:
-            if getattr(child, "custom_id", None):
-                ids.append(child.custom_id)
-    return ids
+    """Every custom_id on the panel: a card (container > rows) or an older embed panel (rows)."""
+    return _component_custom_ids(message.components)
 
 
 def is_panel_message(message: discord.Message) -> bool:
@@ -686,7 +698,7 @@ class DodoRevealPanelCog(commands.Cog):
         """Post a fresh overview panel and remove the channel's previous one."""
         async with self._lock_for(channel.id):
             embed, view = await build_panel_message()
-            message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            message = await channel.send(view=panel_card(embed, view), allowed_mentions=discord.AllowedMentions.none())
             old_id = self._panels.get(channel.id)
             self._panels[channel.id] = message.id
             await asyncio.to_thread(save_panel, channel.id, message.id)
@@ -768,7 +780,7 @@ class DodoRevealPanelCog(commands.Cog):
                 logger.warning(f"[REVEALLOG] Repost falling back to overview in {channel_id}: {exc}")
                 embed, view = build_overview_embed(window), build_view(None, window)
 
-            new = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            new = await channel.send(view=panel_card(embed, view), allowed_mentions=discord.AllowedMentions.none())
             self._panels[channel_id] = new.id
             await asyncio.to_thread(save_panel, channel_id, new.id)
             with contextlib.suppress(discord.HTTPException):
