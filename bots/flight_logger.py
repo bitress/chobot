@@ -18,6 +18,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ui import View, UserSelect, Select, button
 from utils.config import Config
+from bots.cogs.dropbot.ui_base import _v2
 from sqlalchemy import and_, case, delete, func, insert, literal, or_, select, update
 
 from utils.database import connect_async_db
@@ -472,7 +473,7 @@ class CancelButton(discord.ui.Button):
         self.parent_view = parent_view
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(content="Action cancelled.", view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Action cancelled.", view=None, replace=True))
         self.parent_view.stop()
 
 # --- REFACTORED BUILDER VIEW ---
@@ -526,20 +527,20 @@ class PunishmentBuilderView(discord.ui.View):
         
         # Use edit_original_response if the interaction has already been responded to (e.g. Modal)
         if interaction.response.is_done():
-            await interaction.edit_original_response(view=self)
+            await interaction.edit_original_response(**_v2(interaction, view=self, replace=True))
         else:
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(**_v2(interaction, view=self, replace=True))
 
     async def execute_punishment(self, interaction: discord.Interaction):
         """Pass execution to the Cog for cleaner logic."""
         cog = interaction.client.get_cog("FlightLoggerCog")
         if not cog:
-            return await interaction.response.send_message("Error: FlightLoggerCog not found.", ephemeral=True)
+            return await interaction.response.send_message(**_v2(interaction, content="Error: FlightLoggerCog not found."), ephemeral=True)
 
         # Disable EVERYTHING in the builder view to prevent double-click
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(**_v2(interaction, view=self, replace=True))
 
         target = self.selected_member
         
@@ -930,7 +931,7 @@ class InvestigationReportView(View):
         await interaction.response.defer()
         data = await asyncio.to_thread(_fetch_investigation, self.visit_id, str(interaction.user.id),
                                        interaction.user.display_name)
-        await interaction.edit_original_response(embed=_investigation_embed(self.visit_id, data, self.claim_note), view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=_investigation_embed(self.visit_id, data, self.claim_note), view=self, replace=True))
 
 
 def _search_website_accounts(query: str, limit: int = 25) -> list[tuple[str, str]]:
@@ -1108,7 +1109,7 @@ class WebsiteAccountSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         member = next((m for m, _ in self.picker.candidates if m["id"] == self.values[0]), None)
         if member is None:
-            return await interaction.response.send_message("That account is no longer listed.", ephemeral=True)
+            return await interaction.response.send_message(**_v2(interaction, content="That account is no longer listed."), ephemeral=True)
         await self.picker.open_builder(interaction, member)
 
 
@@ -1156,17 +1157,13 @@ class WebsiteAccountSearchModal(discord.ui.Modal, title="Find a website account"
             if member:
                 return await self.picker.open_builder(interaction, member)
         if len(str(self.query.value or "").strip()) < 2:
-            return await interaction.response.send_message(
-                "Pick a suggestion or type at least 2 characters to search.", ephemeral=True,
-            )
+            return await interaction.response.send_message(**_v2(interaction, content="Pick a suggestion or type at least 2 characters to search."), ephemeral=True)
         found = await asyncio.to_thread(_website_candidates_for_visit, self.picker.visit_id, str(self.query.value))
         if not found:
-            return await interaction.response.send_message(
-                f"No Patreon / Twitch account matches **{self.query.value}**.", ephemeral=True,
-            )
+            return await interaction.response.send_message(**_v2(interaction, content=f"No Patreon / Twitch account matches **{self.query.value}**."), ephemeral=True)
         self.picker.candidates = found
         self.picker.rebuild()
-        await interaction.response.edit_message(content=self.picker.prompt(), view=self.picker)
+        await interaction.response.edit_message(**_v2(interaction, content=self.picker.prompt(), view=self.picker, replace=True))
 
 
 class WebsiteTargetPickView(discord.ui.View):
@@ -1223,13 +1220,13 @@ class WebsiteTargetPickView(discord.ui.View):
 
     async def _discord_member(self, interaction: discord.Interaction):
         view = PunishmentBuilderView(self.action_type, self.original_view, log_message=self.log_message)
-        await interaction.response.edit_message(content=f"**Build {self.action_type.title()}:**", view=view)
+        await interaction.response.edit_message(**_v2(interaction, content=f"**Build {self.action_type.title()}:**", view=view, replace=True))
         self.stop()
 
     async def open_builder(self, interaction: discord.Interaction, member: dict) -> None:
         if self.action_type == "ADMIT":
             view = WebsiteAdmitView(self.original_view, self.log_message, member, self.visit_id)
-            await interaction.response.edit_message(content=view.prompt(), view=view)
+            await interaction.response.edit_message(**_v2(interaction, content=view.prompt(), view=view, replace=True))
             self.stop()
             return
         what = {
@@ -1241,11 +1238,8 @@ class WebsiteTargetPickView(discord.ui.View):
         signs_in = " / ".join(p.title() for p in member.get("providers") or []) or "website"
         builder = WebsitePunishmentView(self.action_type, self.original_view, self.log_message,
                                         member=member, visit_id=self.visit_id)
-        await interaction.response.edit_message(
-            content=f"🌐 **Build {self.action_type.title()}** for **{name}** ({signs_in} login, not in this server). "
-                    f"No Discord DM is possible: {what}",
-            view=builder,
-        )
+        await interaction.response.edit_message(**_v2(interaction, content=f"🌐 **Build {self.action_type.title()}** for **{name}** ({signs_in} login, not in this server). "
+                    f"No Discord DM is possible: {what}", view=builder, replace=True))
         self.stop()
 
 
@@ -1271,7 +1265,7 @@ class WebsiteAdmitView(discord.ui.View):
     async def _admit(self, interaction: discord.Interaction, save: bool) -> None:
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(**_v2(interaction, view=self, replace=True))
         mod = interaction.user
         ok, message = await asyncio.to_thread(
             _apply_website_action_via_api,
@@ -1281,7 +1275,7 @@ class WebsiteAdmitView(discord.ui.View):
         )
         logger.info(f"[FLIGHT] Website admit of visit #{self.visit_id} as {self.member.get('id')} by {mod.id}: "
                     f"{'ok' if ok else 'failed'} - {message}")
-        await interaction.followup.send(("✅ " if ok else "⚠️ ") + message, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=("✅ " if ok else "⚠️ ") + message), ephemeral=True)
         self.stop()
 
     @discord.ui.button(label="Admit & save IGN", style=discord.ButtonStyle.success, emoji="🌐")
@@ -1294,7 +1288,7 @@ class WebsiteAdmitView(discord.ui.View):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Admission cancelled.", view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Admission cancelled.", view=None, replace=True))
         self.stop()
 
 
@@ -1326,16 +1320,16 @@ class WebsitePunishmentView(PunishmentBuilderView):
         text = "⚠️ Something went wrong building this action. Press the button on the alert again."
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(text, ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, content=text), ephemeral=True)
             else:
-                await interaction.response.send_message(text, ephemeral=True)
+                await interaction.response.send_message(**_v2(interaction, content=text), ephemeral=True)
         except discord.HTTPException:
             pass
 
     async def execute_punishment(self, interaction: discord.Interaction):
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(**_v2(interaction, view=self, replace=True))
 
         if self.selected_reason == "custom" and self.custom_reason_text:
             reason_text = self.custom_reason_text
@@ -1350,7 +1344,7 @@ class WebsitePunishmentView(PunishmentBuilderView):
         )
         logger.info(f"[FLIGHT] Website {self.action_type} on {self.website_member.get('id')} "
                     f"(visit #{self.website_visit_id}) by {mod.id}: {'ok' if ok else 'failed'} - {message}")
-        await interaction.followup.send(("✅ " if ok else "⚠️ ") + message, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=("✅ " if ok else "⚠️ ") + message), ephemeral=True)
         self.stop()
 
 
@@ -1369,7 +1363,7 @@ class AdmitUserSelect(discord.ui.UserSelect):
     async def callback(self, interaction: discord.Interaction):
         self.parent_view.selected_member = self.values[0] if self.values else None
         try:
-            await interaction.response.edit_message(content=self.parent_view._build_content())
+            await interaction.response.edit_message(**_v2(interaction, content=self.parent_view._build_content(), replace=True))
         except discord.NotFound:
             pass
 
@@ -1423,13 +1417,13 @@ class AdmitConfirmView(discord.ui.View):
             target_id = self.selected_member.id if self.selected_member else None
             await cog.add_warning(target_id, interaction.guild.id, None, interaction.user.id, visit_id, action_type='ADMIT')
         # Update the confirmation message to show success
-        await interaction.response.edit_message(content=msg, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content=msg, view=None, replace=True))
         self.stop()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
     async def cancel_admit(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Cancel admission."""
-        await interaction.response.edit_message(content="Admission cancelled.", view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Admission cancelled.", view=None, replace=True))
         self.stop()
 
 
@@ -1475,10 +1469,10 @@ class NoteModal(discord.ui.Modal, title="Add Note"):
                     visit_id = await cog._get_recent_visit_id_by_ign(ign)
                 target_id = self.linked_user.id if self.linked_user else None
                 await cog.add_warning(target_id, interaction.guild.id, self.note_input.value, interaction.user.id, visit_id, action_type='NOTE')
-            await interaction.response.send_message("<:Cho_Notes:1474311464688029817> Note added to the alert.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="<:Cho_Notes:1474311464688029817> Note added to the alert."), ephemeral=True)
         except Exception as e:
             logger.error(f"Error adding note: {e}", exc_info=True)
-            await interaction.response.send_message(f"Error: {e}", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content=f"Error: {e}"), ephemeral=True)
 
 
 class NoteUserSelect(discord.ui.UserSelect):
@@ -1499,7 +1493,7 @@ class NoteUserSelect(discord.ui.UserSelect):
         if self.parent_view.selected_member:
             content += f"\n👤 Linked to: {_format_user_for_embed(self.parent_view.selected_member)}"
         try:
-            await interaction.response.edit_message(content=content)
+            await interaction.response.edit_message(**_v2(interaction, content=content, replace=True))
         except discord.NotFound:
             pass
 
@@ -1523,7 +1517,7 @@ class NoteBuilderView(discord.ui.View):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
     async def cancel_note(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Cancelled.", view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Cancelled.", view=None, replace=True))
         self.stop()
 
 
@@ -1715,7 +1709,7 @@ class TravelerActionView(discord.ui.View):
 
             async def admit_as(inter: discord.Interaction, member=m):
                 view = WebsiteAdmitView(self, interaction.message, member, int(visit_id))
-                await inter.response.edit_message(content=view.prompt() + f"\n_Why: {why}._", view=view)
+                await inter.response.edit_message(**_v2(inter, content=view.prompt() + f"\n_Why: {why}._", view=view, replace=True))
                 confirm_view.stop()
             btn.callback = admit_as
             confirm_view.add_item(btn)
@@ -1723,7 +1717,7 @@ class TravelerActionView(discord.ui.View):
 
         async def pick_account(inter: discord.Interaction):
             picker = WebsiteTargetPickView("ADMIT", self, interaction.message, int(visit_id), candidates)
-            await inter.response.edit_message(content=picker.prompt(), view=picker)
+            await inter.response.edit_message(**_v2(inter, content=picker.prompt(), view=picker, replace=True))
             confirm_view.stop()
         pick.callback = pick_account
         confirm_view.add_item(pick)
@@ -1746,7 +1740,7 @@ class TravelerActionView(discord.ui.View):
             # Unknown traveler: they may be a Patreon / Twitch account that isn't in the server
             candidates = await asyncio.to_thread(_website_candidates_for_visit, int(visit_id))
             picker = WebsiteTargetPickView(action, self, interaction.message, int(visit_id), candidates)
-            await interaction.followup.send(picker.prompt(), view=picker, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=picker.prompt(), view=picker), ephemeral=True)
             return True
         if member.get("kind") != "website":
             return False
@@ -1754,20 +1748,13 @@ class TravelerActionView(discord.ui.View):
         # Applied through the dashboard API with its secret, so only people the dashboard itself
         # would let act may use it (the buttons are otherwise open to anyone in the channel).
         if not _can_moderate_on_web(interaction.user):
-            await interaction.followup.send(
-                f"🌐 **{name}** is a website account. Only Islanders and Senior Mods can act on website accounts.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"🌐 **{name}** is a website account. Only Islanders and Senior Mods can act on website accounts."), ephemeral=True)
             return True
         if not getattr(Config, "DASHBOARD_SECRET", ""):
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
-            await interaction.followup.send(
-                f"🌐 **{name}** is a website account. The bot can't apply website actions here "
-                "(DASHBOARD_SECRET is not set): use the dashboard.",
-                view=view,
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"🌐 **{name}** is a website account. The bot can't apply website actions here "
+                "(DASHBOARD_SECRET is not set): use the dashboard.", view=view), ephemeral=True)
             return True
         what = {
             "WARN": "They get the warning on the website (popup + bell) and must accept the sub rules again.",
@@ -1776,12 +1763,8 @@ class TravelerActionView(discord.ui.View):
         }.get(action, "")
         signs_in = " / ".join(p.title() for p in member.get("providers") or []) or "website"
         builder = WebsitePunishmentView(action, self, interaction.message, member=member, visit_id=int(visit_id))
-        await interaction.followup.send(
-            f"🌐 **Build {action.title()}** for **{name}** ({signs_in} login, not in this server). "
-            f"No Discord DM is possible: {what}",
-            view=builder,
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"🌐 **Build {action.title()}** for **{name}** ({signs_in} login, not in this server). "
+            f"No Discord DM is possible: {what}", view=builder), ephemeral=True)
         return True
 
     @discord.ui.button(label="Investigate", style=discord.ButtonStyle.secondary, emoji="<:Cho_Investigate:1474310726381338666>", custom_id="fl_investigate", row=0)
@@ -1842,20 +1825,16 @@ class TravelerActionView(discord.ui.View):
                 interaction, visit_id, "<:Cho_Investigate:1474310726381338666> Marked as under investigation by you.")
         except Exception as e:
             logger.error(f"Error marking as under investigation: {e}", exc_info=True)
-            await interaction.followup.send(f"Error: {e}", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"Error: {e}"), ephemeral=True)
 
     async def _send_investigation_report(self, interaction: discord.Interaction, visit_id: int | None, note: str) -> None:
         """Ephemeral version of the dashboard's Investigate panel for this flight."""
         if not visit_id:
-            await interaction.followup.send(f"{note}\nThis alert has no flight ID, so there is nothing to look up.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"{note}\nThis alert has no flight ID, so there is nothing to look up."), ephemeral=True)
             return
         data = await asyncio.to_thread(_fetch_investigation, int(visit_id), str(interaction.user.id),
                                        interaction.user.display_name)
-        await interaction.followup.send(
-            embed=_investigation_embed(int(visit_id), data, note),
-            view=InvestigationReportView(int(visit_id), note),
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, embed=_investigation_embed(int(visit_id), data, note), view=InvestigationReportView(int(visit_id), note)), ephemeral=True)
 
     @discord.ui.button(label="Admit", style=discord.ButtonStyle.success, emoji="<:Cho_Check:1456715827213504593>", custom_id="fl_admit", row=0)
     async def confirm_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1867,11 +1846,7 @@ class TravelerActionView(discord.ui.View):
         # Show confirmation dialog
         confirm_view = AdmitConfirmView(self, ign, interaction.message)
         await self._offer_website_admit(interaction, confirm_view)
-        await interaction.followup.send(
-            f"Are you sure you want to admit **{ign or 'Visitor'}**?",
-            view=confirm_view,
-            ephemeral=True
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"Are you sure you want to admit **{ign or 'Visitor'}**?", view=confirm_view), ephemeral=True)
 
     @discord.ui.button(label="Warn", style=discord.ButtonStyle.primary, emoji="<:Cho_Warn:1456712416271405188>", custom_id="fl_warn", row=1)
     async def warn_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1882,7 +1857,7 @@ class TravelerActionView(discord.ui.View):
         if await self._send_to_dashboard_if_website(interaction, "WARN"):
             return
         view = PunishmentBuilderView("WARN", self, log_message=interaction.message)
-        await interaction.followup.send("<:Cho_Warn:1456712416271405188> **Build Warning:**", view=view, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content="<:Cho_Warn:1456712416271405188> **Build Warning:**", view=view), ephemeral=True)
 
     @discord.ui.button(label="Kick", style=discord.ButtonStyle.secondary, emoji="<:Cho_Kick:1456714701630214349>", custom_id="fl_kick", row=1)
     async def kick_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1893,7 +1868,7 @@ class TravelerActionView(discord.ui.View):
         if await self._send_to_dashboard_if_website(interaction, "KICK"):
             return
         view = PunishmentBuilderView("KICK", self, log_message=interaction.message)
-        await interaction.followup.send("<:Cho_Kick:1456714701630214349> **Build Kick:**", view=view, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content="<:Cho_Kick:1456714701630214349> **Build Kick:**", view=view), ephemeral=True)
 
     @discord.ui.button(label="Ban", style=discord.ButtonStyle.danger, emoji="<:Cho_Ban:1473530840725061793>", custom_id="fl_ban", row=1)
     async def ban_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1904,7 +1879,7 @@ class TravelerActionView(discord.ui.View):
         if await self._send_to_dashboard_if_website(interaction, "BAN"):
             return
         view = PunishmentBuilderView("BAN", self, log_message=interaction.message)
-        await interaction.followup.send("<:Cho_Ban:1473530840725061793> **Build Ban:**", view=view, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content="<:Cho_Ban:1473530840725061793> **Build Ban:**", view=view), ephemeral=True)
 
     @discord.ui.button(label="Dismiss", style=discord.ButtonStyle.secondary, emoji="<:Cho_Dismiss:1474955282026332180>", custom_id="fl_dismiss", row=2)
     async def dismiss_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1926,7 +1901,7 @@ class TravelerActionView(discord.ui.View):
             if not visit_id and ign:
                 visit_id = await cog._get_recent_visit_id_by_ign(ign)
             await cog.add_warning(None, interaction.guild.id, None, interaction.user.id, visit_id, action_type='DISMISS')
-        await interaction.followup.send(f"**{ign or 'Visitor'}** case has been dismissed.", ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=f"**{ign or 'Visitor'}** case has been dismissed."), ephemeral=True)
 
     @discord.ui.button(label="Note", style=discord.ButtonStyle.secondary, emoji="<:Cho_Notes:1474311464688029817>", custom_id="fl_note", row=2)
     async def note_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1936,11 +1911,7 @@ class TravelerActionView(discord.ui.View):
         except (discord.NotFound, discord.HTTPException):
             return
         view = NoteBuilderView(self, interaction.message)
-        await interaction.followup.send(
-            "<:Cho_Notes:1474311464688029817> **Add Note:**\nOptionally link a Discord user, then click **Write Note...**",
-            view=view,
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, content="<:Cho_Notes:1474311464688029817> **Add Note:**\nOptionally link a Discord user, then click **Write Note...**", view=view), ephemeral=True)
 
 class FlagConfirmView(discord.ui.View):
     """Confirmation dialog for flagging a verified flight."""
@@ -1957,22 +1928,19 @@ class FlagConfirmView(discord.ui.View):
         try:
             await self.parent_view._execute_flag(interaction, self.original_message)
             try:
-                await interaction.response.edit_message(content="🚩 Flight flagged for review.", view=None)
+                await interaction.response.edit_message(**_v2(interaction, content="🚩 Flight flagged for review.", view=None, replace=True))
             except Exception:
                 try:
-                    await interaction.followup.send("🚩 Flight flagged for review (alert created in flight log channel).", ephemeral=True)
+                    await interaction.followup.send(**_v2(interaction, content="🚩 Flight flagged for review (alert created in flight log channel)."), ephemeral=True)
                 except Exception:
                     pass  # Silently ignore if even followup fails
         except Exception as e:
             logger.error(f"[FLAG] Error in confirm_flag: {e}", exc_info=True)
             try:
-                await interaction.response.edit_message(
-                    content="🚩 Flight flagged for review (alert created in flight log channel).",
-                    view=None
-                )
+                await interaction.response.edit_message(**_v2(interaction, content="🚩 Flight flagged for review (alert created in flight log channel).", view=None, replace=True))
             except Exception:
                 try:
-                    await interaction.followup.send("🚩 Flight flagged for review (alert created in flight log channel).", ephemeral=True)
+                    await interaction.followup.send(**_v2(interaction, content="🚩 Flight flagged for review (alert created in flight log channel)."), ephemeral=True)
                 except Exception:
                     pass
         finally:
@@ -1981,7 +1949,7 @@ class FlagConfirmView(discord.ui.View):
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=0)
     async def cancel_flag(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Cancel flag action."""
-        await interaction.response.edit_message(content="Flag action cancelled.", view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Flag action cancelled.", view=None, replace=True))
         self.stop()
 
 
@@ -2195,14 +2163,10 @@ class VerifiedFlightFlagView(discord.ui.View):
 
             # Show confirmation dialog
             confirm_view = FlagConfirmView(self, ign, interaction.message)
-            await interaction.followup.send(
-                f"🚩 Are you sure you want to flag **{ign}** for review?",
-                view=confirm_view,
-                ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"🚩 Are you sure you want to flag **{ign}** for review?", view=confirm_view), ephemeral=True)
         except Exception as e:
             logger.error(f"[FLAG] Error in flag_action: {e}", exc_info=True)
-            await interaction.followup.send(f"Error: {e}", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"Error: {e}"), ephemeral=True)
 
 class ProfileTimelineView(discord.ui.View):
     def __init__(self, timeline: list, base_embed: discord.Embed, items_per_page: int = 5):
@@ -2257,13 +2221,13 @@ class ProfileTimelineView(discord.ui.View):
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.current_page -= 1
         self._update_buttons()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self._build_embed(), view=self, replace=True))
 
     @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, custom_id="next")
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.current_page += 1
         self._update_buttons()
-        await interaction.response.edit_message(embed=self._build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self._build_embed(), view=self, replace=True))
 
 # Compiled once at module level; shared by all flight-monitoring cogs.
 JOIN_PATTERN = re.compile(
@@ -3011,7 +2975,7 @@ class FlightLoggerCog(commands.Cog):
                 if guild.icon:
                     dm_embed.set_thumbnail(url=guild.icon.url)
 
-                await target.send(embed=dm_embed)
+                await target.send(**_v2(None, embed=dm_embed))
             except discord.HTTPException:
                 pass # DM Closed
 
@@ -3049,10 +3013,10 @@ class FlightLoggerCog(commands.Cog):
             
             if sub_mod_channel:
                 sent_log = await sub_mod_channel.send(content=target.mention, embed=log_embed)
-                await interaction.followup.send(f"✅ Case `{case_id}` logged in {sub_mod_channel.mention}", ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, content=f"✅ Case `{case_id}` logged in {sub_mod_channel.mention}"), ephemeral=True)
             else:
                 sent_log = None
-                await interaction.followup.send(f"✅ Action executed (Case `{case_id}`), but log channel is missing.", ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, content=f"✅ Action executed (Case `{case_id}`), but log channel is missing."), ephemeral=True)
 
             # 6. Update Original Alert
             msg_to_mod = f"✅ **{target.display_name}** processed ({action_verb}). Case: `{case_id}`"
@@ -3066,10 +3030,10 @@ class FlightLoggerCog(commands.Cog):
             # The R1 Notification Reminder is now handled by the persistent background task check_r1_reminders_task
 
         except discord.Forbidden:
-            await interaction.followup.send("Permission Denied. Check bot role hierarchy.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="Permission Denied. Check bot role hierarchy."), ephemeral=True)
         except Exception as e:
             logger.error(f"Punishment Error: {e}", exc_info=True)
-            await interaction.followup.send(f"System Error: {e}", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"System Error: {e}"), ephemeral=True)
 
     async def cog_load(self):
         self.bot.add_view(TravelerActionView(bot=self.bot))
@@ -5025,12 +4989,12 @@ class FlightLoggerCog(commands.Cog):
         """
         listen_channel = self.bot.get_channel(Config.FLIGHT_LISTEN_CHANNEL_ID)
         if not listen_channel:
-            return await ctx.send(f"[ERR] Listener channel {Config.FLIGHT_LISTEN_CHANNEL_ID} not found.")
+            return await ctx.send(**_v2(None, content=f"[ERR] Listener channel {Config.FLIGHT_LISTEN_CHANNEL_ID} not found."))
 
         dry_run = mode.lower() != "run"
         status_header = f"Scanning history for the last **{hours} hours**..."
         status_mode = "DRY RUN" if dry_run else "LIVE EXECUTION"
-        status_msg = await ctx.send(f"**{status_header}**\nMode: {status_mode}")
+        status_msg = await ctx.send(**_v2(None, content=f"**{status_header}**\nMode: {status_mode}"))
 
         cutoff = discord.utils.utcnow() - datetime.timedelta(hours=hours)
         found_count = 0
@@ -5070,9 +5034,9 @@ class FlightLoggerCog(commands.Cog):
                         logger.error(f"[RECOVER] Failed to process message {message.id}: {e}", exc_info=True)
 
         if dry_run:
-            await status_msg.edit(content=f"**Scan Complete (Dry Run)**\nFound: {found_count} matches.\n\nCommand to execute:\n`!recover_flights {hours} run`")
+            await status_msg.edit(**_v2(status_msg, content=f"**Scan Complete (Dry Run)**\nFound: {found_count} matches.\n\nCommand to execute:\n`!recover_flights {hours} run`", replace=True))
         else:
-            await status_msg.edit(content=f"**Recovery Complete**\nProcessed: {processed_count} flights.")
+            await status_msg.edit(**_v2(status_msg, content=f"**Recovery Complete**\nProcessed: {processed_count} flights.", replace=True))
 
     @commands.hybrid_command(name="flight_status", aliases=["flightstatus", "fstatus"])
     @commands.has_permissions(manage_messages=True)
@@ -5122,7 +5086,7 @@ class FlightLoggerCog(commands.Cog):
             description="```ini\n" + "\n".join(lines) + "\n```",
             color=0x2b2d31  # Dark/Neutral
         )
-        await ctx.send(embed=embed)
+        await ctx.send(**_v2(None, embed=embed))
 
     @commands.hybrid_command(name="flightdebug", aliases=["fdebug"])
     @app_commands.describe(
@@ -5136,10 +5100,8 @@ class FlightLoggerCog(commands.Cog):
         Usage: /flightdebug character_name island_name
         """
         if not character_name or not island_name:
-            return await ctx.send(
-                "**Usage:** `/flightdebug character_name island_name`\n"
-                "Prefix usage for names with spaces: `!fdebug \"Character Name\" \"Island Name\"`"
-            )
+            return await ctx.send(**_v2(None, content="**Usage:** `/flightdebug character_name island_name`\n"
+                "Prefix usage for names with spaces: `!fdebug \"Character Name\" \"Island Name\"`"))
 
         ign = character_name.strip()
         island = island_name.strip()
@@ -5204,7 +5166,7 @@ class FlightLoggerCog(commands.Cog):
                 embed.add_field(name="Closest Candidates", value="None found.", inline=False)
 
         embed.set_footer(text="Debug only — no database writes or channel posts.")
-        await ctx.send(embed=embed)
+        await ctx.send(**_v2(None, embed=embed))
 
     def _flight_test_destinations(self) -> list[str]:
         """Sub-island names the logger knows, without the channel-order digits ("01alapaap" -> "Alapaap")."""
@@ -5268,7 +5230,7 @@ class FlightLoggerCog(commands.Cog):
 
         def fail(text: str):
             embed = discord.Embed(title="Flight Test Failed", description=text, color=0xFF0000)
-            return ctx.send(embed=embed, ephemeral=True)
+            return ctx.send(**_v2(None, embed=embed), ephemeral=True)
 
         guild = ctx.guild or self.bot.get_guild(Config.GUILD_ID)
         if guild is None:
@@ -5375,7 +5337,7 @@ class FlightLoggerCog(commands.Cog):
                 visit_id, alert_channel_id, alert_message_id, started, (clean_text(test_ign), clean_text(dest)),
             ))
 
-        await ctx.send(embed=embed, ephemeral=True)
+        await ctx.send(**_v2(None, embed=embed), ephemeral=True)
 
     @commands.hybrid_command(name="unwarn", aliases=["removewarn"])
     @app_commands.describe(
@@ -5396,9 +5358,9 @@ class FlightLoggerCog(commands.Cog):
         if user is None:
             msg = "Pick a Discord member, or a Patreon / Twitch account."
             if is_slash:
-                await ctx.interaction.response.send_message(msg, ephemeral=True)
+                await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.send(msg)
+                await ctx.send(**_v2(None, content=msg))
             return
         await self._unwarn_internal(ctx.interaction if is_slash else ctx, user, reason, is_slash=is_slash)
 
@@ -5414,17 +5376,17 @@ class FlightLoggerCog(commands.Cog):
         """Remove a website account's warnings through the dashboard API (they get a website notice)."""
         await interaction.response.defer(ephemeral=True)
         if not _can_moderate_on_web(interaction.user):
-            return await interaction.followup.send("Only Islanders and Senior Mods can act on website accounts.", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content="Only Islanders and Senior Mods can act on website accounts."), ephemeral=True)
         mod = interaction.user
         ok, data = await asyncio.to_thread(
             _dashboard_api, "GET", "/xlog", str(mod.id), mod.display_name,
             params={"q": account, "action_type": "WARN", "limit": 200},
         )
         if not ok:
-            return await interaction.followup.send(f"⚠️ {data.get('error')}", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content=f"⚠️ {data.get('error')}"), ephemeral=True)
         warning_ids = [e["id"] for e in data.get("entries") or [] if str(e.get("user_id")) == account]
         if not warning_ids:
-            return await interaction.followup.send(f"`{account}` has no warnings to remove.", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content=f"`{account}` has no warnings to remove."), ephemeral=True)
         removed = 0
         for wid in warning_ids:
             done, _ = await asyncio.to_thread(
@@ -5432,11 +5394,8 @@ class FlightLoggerCog(commands.Cog):
                 payload={"reason": reason or "Removed with /unwarn"},
             )
             removed += 1 if done else 0
-        await interaction.followup.send(
-            f"✅ Removed {removed} warning{'s' if removed != 1 else ''} from `{account}`. "
-            "They see it on the website; the removal is in #xlog.",
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"✅ Removed {removed} warning{'s' if removed != 1 else ''} from `{account}`. "
+            "They see it on the website; the removal is in #xlog."), ephemeral=True)
 
     @app_commands.command(name="pardon", description="Lift a member's or a Patreon/Twitch account's ban on ChoPaeng islands")
     @app_commands.describe(
@@ -5473,16 +5432,16 @@ class FlightLoggerCog(commands.Cog):
         timeout that chobot never recorded."""
         await interaction.response.defer(ephemeral=True)
         if not _can_moderate_on_web(interaction.user):
-            return await interaction.followup.send("Only Islanders and Senior Mods can pardon.", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content="Only Islanders and Senior Mods can pardon."), ephemeral=True)
         if not user and not account:
-            return await interaction.followup.send("Pick a Discord member, or a Patreon / Twitch account.", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content="Pick a Discord member, or a Patreon / Twitch account."), ephemeral=True)
         mod = interaction.user
         target = account or str(user.id)
         what = "ban" if kinds == ("BAN",) else "timeout"
         command = "pardon" if what == "ban" else "untimeout"
         ok, data = await asyncio.to_thread(_dashboard_api, "GET", "/sanctions", str(mod.id), mod.display_name)
         if not ok:
-            return await interaction.followup.send(f"⚠️ {data.get('error')}", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content=f"⚠️ {data.get('error')}"), ephemeral=True)
         rows = [
             r for r in data.get("sanctions") or []
             if str(r.get("action_type") or "").upper() in kinds
@@ -5509,9 +5468,9 @@ class FlightLoggerCog(commands.Cog):
                 notes.append(f"Couldn't lift the Discord timeout ({exc.status}).")
         name = user.display_name if user is not None else f"`{account}`"
         if not lifted and not notes:
-            return await interaction.followup.send(f"{name} has no active {what}.", ephemeral=True)
+            return await interaction.followup.send(**_v2(interaction, content=f"{name} has no active {what}."), ephemeral=True)
         text = f"✅ Lifted {lifted} {what}{'s' if lifted != 1 else ''} for {name}." if lifted else f"⚠️ Nothing lifted for {name}."
-        await interaction.followup.send(" ".join([text, *notes]), ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=" ".join([text, *notes])), ephemeral=True)
 
     async def _unwarn_internal(self, ctx_or_interaction, user: discord.Member, reason: str = None, is_slash: bool = True):
         """Internal method for unwarn logic."""
@@ -5532,9 +5491,9 @@ class FlightLoggerCog(commands.Cog):
         if removed_count == 0:
             msg = f"**{user.display_name}** has no warnings to remove."
             if is_slash:
-                await ctx_or_interaction.followup.send(msg, ephemeral=True)
+                await ctx_or_interaction.followup.send(**_v2(ctx_or_interaction, content=msg), ephemeral=True)
             else:
-                await ctx_or_interaction.send(msg)
+                await ctx_or_interaction.send(**_v2(None, content=msg))
             return
 
         # Generate case ID
@@ -5566,7 +5525,7 @@ class FlightLoggerCog(commands.Cog):
             if guild.icon:
                 dm_embed.set_thumbnail(url=guild.icon.url)
             
-            await user.send(embed=dm_embed)
+            await user.send(**_v2(None, embed=dm_embed))
         except discord.HTTPException:
             pass  # DM closed
 
@@ -5581,9 +5540,9 @@ class FlightLoggerCog(commands.Cog):
             msg = f"Removed {removed_count} warning(s) (Case `{case_id}`), but log channel is missing."
 
         if is_slash:
-            await ctx_or_interaction.followup.send(msg, ephemeral=True)
+            await ctx_or_interaction.followup.send(**_v2(ctx_or_interaction, content=msg), ephemeral=True)
         else:
-            await ctx_or_interaction.send(msg)
+            await ctx_or_interaction.send(**_v2(None, content=msg))
 
     def _create_unwarn_log(self, member: discord.Member, mod: discord.Member, reason: str, case_id: str, removed_count: int):
         """Creates a green log embed for unwarn action.
@@ -5639,9 +5598,9 @@ class FlightLoggerCog(commands.Cog):
         if not warnings:
             msg = f"**{user.display_name}** has no warnings in the last {days} days."
             if is_slash:
-                await ctx_or_interaction.followup.send(msg, ephemeral=True)
+                await ctx_or_interaction.followup.send(**_v2(ctx_or_interaction, content=msg), ephemeral=True)
             else:
-                await ctx_or_interaction.send(msg)
+                await ctx_or_interaction.send(**_v2(None, content=msg))
             return
 
         # Build embed
@@ -5675,9 +5634,9 @@ class FlightLoggerCog(commands.Cog):
             )
 
         if is_slash:
-            await ctx_or_interaction.followup.send(embed=embed, ephemeral=True)
+            await ctx_or_interaction.followup.send(**_v2(ctx_or_interaction, embed=embed), ephemeral=True)
         else:
-            await ctx_or_interaction.send(embed=embed)
+            await ctx_or_interaction.send(**_v2(None, embed=embed))
 
     @commands.hybrid_command(name="flighthistory", aliases=["fhistory"])
     @app_commands.describe(user="The user to check", days="Number of days to look back (default: 30)")
@@ -5734,9 +5693,9 @@ class FlightLoggerCog(commands.Cog):
             embed.add_field(name="⚠️ Warnings", value=f"No warnings recorded in the last {days} days.", inline=False)
 
         if is_slash:
-            await ctx.interaction.followup.send(embed=embed, ephemeral=True)
+            await ctx.interaction.followup.send(**_v2(ctx.interaction, embed=embed), ephemeral=True)
         else:
-            await ctx.send(embed=embed)
+            await ctx.send(**_v2(None, embed=embed))
 
     @commands.hybrid_command(name="profile")
     @app_commands.describe(user="The user to check")
@@ -5970,9 +5929,9 @@ class FlightLoggerCog(commands.Cog):
         view = ProfileTimelineView(timeline, embed, items_per_page=5)
         
         if is_slash:
-            await ctx.interaction.followup.send(embed=view._build_embed(), view=view, ephemeral=True)
+            await ctx.interaction.followup.send(**_v2(ctx.interaction, embed=view._build_embed(), view=view), ephemeral=True)
         else:
-            await ctx.send(embed=view._build_embed(), view=view)
+            await ctx.send(**_v2(None, embed=view._build_embed(), view=view))
 
 async def setup(bot):
     await bot.add_cog(FlightLoggerCog(bot))

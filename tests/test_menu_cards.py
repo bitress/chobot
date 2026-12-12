@@ -218,3 +218,15 @@ def test_footer_line_image_is_dropped(monkeypatch):
     monkeypatch.setattr(ub.Config, "FOOTER_LINE", "https://x/line.png", raising=False)
     embed = discord.Embed(title="t").set_image(url="https://x/line.png")
     assert ub._card_from_embed(embed).image is None
+
+
+def test_text_only_edit_keeps_the_clicked_menu():
+    async def run():
+        menu, msg = _Plain(), _message(11)
+        host = ub._v2(msg, content="Pick a member", view=menu)["view"]
+        assert await host.interaction_check(SimpleNamespace(message=msg, user=SimpleNamespace(id=1))) is True
+        return ub._v2(SimpleNamespace(message=msg), content="Picked: Ily", replace=True)["view"], menu
+
+    card, menu = asyncio.run(run())
+    assert isinstance(card, ub._MenuHost) and card.menu is menu and _texts(card)[0] == "Picked: Ily"
+    assert [b.label for b in card.walk_children() if isinstance(b, discord.ui.Button)] == ["Confirm"]
