@@ -14,7 +14,7 @@ from .db import _clear_sanrio_wizard_state, _load_sanrio_wizard_state, _save_san
 from .islands import _canonical_island, _island_url
 from .parsing import _match_villagers, is_villager_list, parse_villager_list
 from .status import _err_embed, build_villager_picker_embed
-from .ui_base import _OwnedView, _adopt, _reply
+from .ui_base import _OwnedView, _adopt, _reply, _v2
 from .actions import _fetch_residents, _injection_guard, _multi_injection_guard, _perform_injection, _perform_multi_injection
 
 logger = logging.getLogger("DropBotCog")
@@ -54,11 +54,11 @@ async def _start_injection(
             wizard.last_status = "✈️ **Resumed Session (Step 2 Ready):** Pick up right where you left off!"
         embed = wizard.build_embed()
         if interaction.response.is_done():
-            await interaction.edit_original_response(content=None, embed=embed, view=_adopt(wizard, interaction))
+            await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=_adopt(wizard, interaction), replace=True))
         elif interaction.type == discord.InteractionType.component:
-            await interaction.response.edit_message(content=None, embed=embed, view=_adopt(wizard, interaction))
+            await interaction.response.edit_message(**_v2(interaction, content=None, embed=embed, view=_adopt(wizard, interaction), replace=True))
         else:
-            await interaction.response.send_message(embed=embed, view=_adopt(wizard, interaction), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=_adopt(wizard, interaction)), ephemeral=True)
         await wizard.load_residents(interaction)
         return
 
@@ -70,17 +70,15 @@ async def _start_injection(
     residents = await _fetch_residents(canonical_island)
     blocked, confirm = _injection_guard(canonical_island, villager, plot, residents)
     if blocked:
-        await interaction.edit_original_response(content=None, embed=blocked, view=None)
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=blocked, view=None, replace=True))
         return
     if confirm:
         view = InjectionConfirmView(interaction.user.id, island_name, villager, plot, replacing=confirm[1])
-        await interaction.edit_original_response(
-            content=None, embed=confirm[0], view=_adopt(view, interaction)
-        )
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=confirm[0], view=_adopt(view, interaction), replace=True))
         return
 
     embed, _ = await _perform_injection(interaction.user, island_name, villager, plot)
-    await interaction.edit_original_response(content=None, embed=embed, view=None)
+    await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=None, replace=True))
 
 
 async def _resolve_villager_list(raw: str) -> tuple[list[tuple[str, int | None]], discord.Embed | None]:
@@ -140,7 +138,7 @@ async def _start_multi_injection(
     residents = await _fetch_residents(canonical_island)
     blocked, replacements = _multi_injection_guard(canonical_island, entries, residents)
     if blocked:
-        await interaction.edit_original_response(content=None, embed=blocked, view=None)
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=blocked, view=None, replace=True))
         return
     if replacements:
         embed = discord.Embed(
@@ -159,11 +157,11 @@ async def _start_multi_injection(
         )
         embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
         view = MultiInjectionConfirmView(interaction.user.id, island_name, entries, len(replacements))
-        await interaction.edit_original_response(content=None, embed=embed, view=_adopt(view, interaction))
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=_adopt(view, interaction), replace=True))
         return
 
     embed, _ = await _perform_multi_injection(interaction.user, island_name, entries)
-    await interaction.edit_original_response(content=None, embed=embed, view=None)
+    await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=None, replace=True))
 
 
 class CustomAmiiboModal(discord.ui.Modal, title="✏️ Custom Amiibo / Villager"):
@@ -188,10 +186,7 @@ class CustomAmiiboModal(discord.ui.Modal, title="✏️ Custom Amiibo / Villager
         self.wizard_view.target_villager = target
         await self.wizard_view._persist()
         self.wizard_view._rebuild_items()
-        await interaction.response.edit_message(
-            embed=self.wizard_view.build_embed(),
-            view=self.wizard_view,
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=self.wizard_view.build_embed(), view=self.wizard_view, replace=True))
 
 
 class CustomPlaceholderModal(discord.ui.Modal, title="✏️ Custom Placeholder"):
@@ -213,10 +208,7 @@ class CustomPlaceholderModal(discord.ui.Modal, title="✏️ Custom Placeholder"
         self.wizard_view.placeholder_villager = exact or raw_name.title()
         await self.wizard_view._persist()
         self.wizard_view._rebuild_items()
-        await interaction.response.edit_message(
-            embed=self.wizard_view.build_embed(),
-            view=self.wizard_view,
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=self.wizard_view.build_embed(), view=self.wizard_view, replace=True))
 
 
 class InjectionConfirmView(_OwnedView):
@@ -244,11 +236,11 @@ class InjectionConfirmView(_OwnedView):
         embed, ok = await _perform_injection(interaction.user, self.island_name, self.villager, self.plot)
         if ok:
             embed.add_field(name="Replaced", value=f"{self.replacing} → {self.villager}", inline=False)
-        await interaction.edit_original_response(content=None, embed=embed, view=None)
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=None, replace=True))
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
-        await interaction.response.edit_message(content="Injection cancelled.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Injection cancelled.", embed=None, view=None, replace=True))
 
 
 class MultiInjectionConfirmView(_OwnedView):
@@ -272,11 +264,11 @@ class MultiInjectionConfirmView(_OwnedView):
         self.stop()
         await interaction.response.defer()
         embed, _ = await _perform_multi_injection(interaction.user, self.island_name, self.entries)
-        await interaction.edit_original_response(content=None, embed=embed, view=None)
+        await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=None, replace=True))
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
-        await interaction.response.edit_message(content="Injection cancelled.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Injection cancelled.", embed=None, view=None, replace=True))
 
 
 class SanrioInjectionWizardView(_OwnedView):
@@ -347,7 +339,7 @@ class SanrioInjectionWizardView(_OwnedView):
                 await self._persist()
         self._rebuild_items()
         with contextlib.suppress(Exception):
-            await interaction.edit_original_response(embed=self.build_embed(), view=self)
+            await interaction.edit_original_response(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     def _rebuild_items(self) -> None:
         self.clear_items()
@@ -592,7 +584,7 @@ class SanrioInjectionWizardView(_OwnedView):
         self.last_status = "⏭️ Marked Step 1 as done. Click **2️⃣ Inject** once you land on the island!"
         await self._persist()
         self._rebuild_items()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_target_select(self, interaction: discord.Interaction) -> None:
         vals = (interaction.data or {}).get("values", [])
@@ -605,7 +597,7 @@ class SanrioInjectionWizardView(_OwnedView):
         self.target_villager = val
         await self._persist()
         self._rebuild_items()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_house_select(self, interaction: discord.Interaction) -> None:
         vals = (interaction.data or {}).get("values", [])
@@ -617,7 +609,7 @@ class SanrioInjectionWizardView(_OwnedView):
         self.plot = house
         await self._persist()
         self._rebuild_items()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_placeholder_select(self, interaction: discord.Interaction) -> None:
         vals = (interaction.data or {}).get("values", [])
@@ -630,14 +622,14 @@ class SanrioInjectionWizardView(_OwnedView):
         self.placeholder_villager = val
         await self._persist()
         self._rebuild_items()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _needs_house(self, interaction: discord.Interaction) -> bool:
         if self.plot is not None:
             return False
         self.last_status = "🏠 Choose which house to use first."
         self._rebuild_items()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
         return True
 
     async def _on_step1(self, interaction: discord.Interaction) -> None:
@@ -649,7 +641,7 @@ class SanrioInjectionWizardView(_OwnedView):
                 "Pick someone else from the 📦 menu."
             )
             self._rebuild_items()
-            await interaction.response.edit_message(embed=self.build_embed(), view=self)
+            await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
             return
         await interaction.response.defer()
         embed_res, ok = await _perform_injection(
@@ -672,7 +664,7 @@ class SanrioInjectionWizardView(_OwnedView):
             self.last_status = f"⚠️ **Step 1 Error:** {reason}"
 
         self._rebuild_items()
-        await interaction.edit_original_response(embed=self.build_embed(), view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_step2(self, interaction: discord.Interaction) -> None:
         if await self._needs_house(interaction):
@@ -696,7 +688,7 @@ class SanrioInjectionWizardView(_OwnedView):
                 f"*If you are already outside the airport gates, click **⚠️ Confirm On Island, Inject**.*"
             )
             self._rebuild_items()
-            await interaction.edit_original_response(embed=self.build_embed(), view=self)
+            await interaction.edit_original_response(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
             return
 
         embed_res, ok = await _perform_injection(
@@ -722,7 +714,7 @@ class SanrioInjectionWizardView(_OwnedView):
             self.last_status = f"⚠️ **Step 2 Error:** {reason}"
 
         self._rebuild_items()
-        await interaction.edit_original_response(embed=self.build_embed(), view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_force_step2(self, interaction: discord.Interaction) -> None:
         if await self._needs_house(interaction):
@@ -751,15 +743,15 @@ class SanrioInjectionWizardView(_OwnedView):
             self.last_status = f"⚠️ **Step 2 Error:** {reason}"
 
         self._rebuild_items()
-        await interaction.edit_original_response(embed=self.build_embed(), view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=self.build_embed(), view=self, replace=True))
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
         picker = InteractiveVillagerPickerView(self.island_name, self.user_id)
         embed = build_villager_picker_embed(self.island_name)
-        await interaction.response.edit_message(embed=embed, view=_adopt(picker, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(picker, interaction), replace=True))
 
     async def _on_close(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Sanrio Wizard closed.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Sanrio Wizard closed.", embed=None, view=None, replace=True))
         self.stop()
 
 
@@ -843,7 +835,7 @@ class InjectVillagerModal(discord.ui.Modal, title="🐱 Inject Villager(s)"):
             color=PANEL_EMBED_COLOR_WARN,
         )
         prompt.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.followup.send(embed=prompt, view=_adopt(view, interaction), ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=prompt, view=_adopt(view, interaction)), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error("[DropBot] InjectVillagerModal error: %s", error, exc_info=error)
@@ -894,7 +886,7 @@ class VillagerChoiceView(_OwnedView):
         return callback
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Cancelled.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Cancelled.", embed=None, view=None, replace=True))
         self.stop()
 
 
@@ -966,7 +958,7 @@ class VillagerPlotPickView(_OwnedView):
         )
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Injection cancelled.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Injection cancelled.", embed=None, view=None, replace=True))
         self.stop()
 
 
@@ -1011,13 +1003,11 @@ class MultiVillagerPickView(_OwnedView):
     async def _on_back(self, interaction: discord.Interaction) -> None:
         self.stop()
         view = InteractiveVillagerPickerView(island_name=self.island_name, user_id=self.user_id)
-        await interaction.response.edit_message(
-            embed=build_villager_picker_embed(self.island_name), view=_adopt(view, interaction)
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=build_villager_picker_embed(self.island_name), view=_adopt(view, interaction), replace=True))
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
-        await interaction.response.edit_message(content="Injection cancelled.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Injection cancelled.", embed=None, view=None, replace=True))
 
 
 class VillagerSearchModal(discord.ui.Modal, title="🔍 Search Villager"):
@@ -1058,7 +1048,7 @@ class VillagerSearchModal(discord.ui.Modal, title="🔍 Search Villager"):
             color=PANEL_EMBED_COLOR,
         )
         prompt.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.followup.send(embed=prompt, view=_adopt(view, interaction), ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=prompt, view=_adopt(view, interaction)), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error("[DropBot] VillagerSearchModal error: %s", error, exc_info=error)
@@ -1150,7 +1140,7 @@ class InteractiveVillagerPickerView(_OwnedView):
             color=PANEL_EMBED_COLOR,
         )
         embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.response.edit_message(embed=embed, view=_adopt(view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(view, interaction), replace=True))
 
     async def _on_multi_select(self, interaction: discord.Interaction, names: list[str]) -> None:
         sanrio = [n for n in names if is_sanrio_villager(n)]
@@ -1158,7 +1148,7 @@ class InteractiveVillagerPickerView(_OwnedView):
             await interaction.response.send_message(embed=_sanrio_in_batch_embed(sanrio), ephemeral=True)
             return
         view = MultiVillagerPickView(user_id=self.user_id, island_name=self.island_name, villagers=names)
-        await interaction.response.edit_message(embed=view.build_embed(), view=_adopt(view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=view.build_embed(), view=_adopt(view, interaction), replace=True))
 
     async def _on_sanrio_wizard(self, interaction: discord.Interaction) -> None:
         saved = await asyncio.to_thread(_load_sanrio_wizard_state, self.user_id, self.island_name)
@@ -1173,7 +1163,7 @@ class InteractiveVillagerPickerView(_OwnedView):
         )
         if resumed:
             wizard.last_status = "✈️ **Resumed (Step 2 ready):** pick up where you left off."
-        await interaction.response.edit_message(embed=wizard.build_embed(), view=wizard)
+        await interaction.response.edit_message(**_v2(interaction, embed=wizard.build_embed(), view=wizard, replace=True))
         await wizard.load_residents(interaction)
 
     async def _on_search_villager(self, interaction: discord.Interaction) -> None:
@@ -1183,5 +1173,5 @@ class InteractiveVillagerPickerView(_OwnedView):
         await interaction.response.send_modal(InjectVillagerModal(island_name=self.island_name))
 
     async def _on_close(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Menu closed.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Menu closed.", embed=None, view=None, replace=True))
         self.stop()

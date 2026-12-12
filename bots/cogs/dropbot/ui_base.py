@@ -1,12 +1,18 @@
-"""Shared view plumbing: the owner-only base view, ephemeral reply helpers."""
+"""Shared view plumbing: the owner-only base view, menu cards (Components V2), ephemeral reply helpers."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import discord
 import logging
+import weakref
+from dataclasses import dataclass
 from typing import Any
+from discord.utils import MISSING
 from utils.config import Config
+
+from .constants import PANEL_EMBED_COLOR, PANEL_FOOTER_TEXT
 
 logger = logging.getLogger("DropBotCog")
 
@@ -70,6 +76,220 @@ def _adopt(view: discord.ui.View, interaction: discord.Interaction) -> discord.u
     return view
 
 
+# ─── Menu cards ───────────────────────────────────────────────────────────────
+# Menus are classic Views (buttons, selects and their state) written against embeds. They are shown as
+# Components V2 cards: _v2() turns the embed (and/or text) into card blocks and wraps the menu in a
+# _MenuHost, which puts the menu's controls inside the card and hands clicks back to the menu.
+
+CARD_TEXT_MAX = 3900   # Discord allows 4000 characters of text per message; the footer needs a little
+_INLINE_LINE_MAX = 140  # inline embed fields share one line up to this length
+
+
+@dataclass(frozen=True)
+class MenuCard:
+    """What a menu shows above its controls: text blocks (the first is the header, shown beside
+    `thumbnail`), a big `image` under the text, the accent colour and a footer line."""
+
+    blocks: tuple[str, ...]
+    color: int = PANEL_EMBED_COLOR
+    thumbnail: str | None = None
+    image: str | None = None
+    footer: str | None = None
+
+
+def _notice_block(notice: str | None) -> str:
+    """A one-off message ("✅ Added …", "❌ …") as a quote, so it stands out under the header."""
+    return f">>> {notice.strip()[:1000]}" if notice and notice.strip() else ""
+
+
+def _card_from_embed(embed: discord.Embed) -> MenuCard:
+    """
+    An embed as card blocks: the author, title and the description's first paragraph are the header,
+    the rest of the description follows, an "ℹ️" notice field goes right under the header, short
+    single-line inline fields share one line, and every other field is its own block.
+    """
+    first, _, rest = (embed.description or "").partition("\n\n")
+    author = f"-# {embed.author.name}" if embed.author and embed.author.name else ""
+    head = "\n".join(p for p in (author, f"## {embed.title}" if embed.title else "", first) if p)
+    notices: list[str] = []
+    blocks: list[str] = [rest]
+    inline: list[tuple[str, str]] = []
+
+    def flush() -> None:
+        labelled = [f"**{n}** {v}" if n else v for n, v in inline]
+        if any("\n" in v for _, v in inline):
+            blocks.extend(f"**{n}**\n{v}" if n else v for n, v in inline)
+        elif len(" · ".join(labelled)) <= _INLINE_LINE_MAX:
+            blocks.append(" · ".join(labelled))
+        else:   # one short line per field
+            blocks.append("\n".join(labelled))
+        inline.clear()
+
+    for f in embed.fields:
+        name, value = (f.name or "").strip().strip("\u200b").strip(), (f.value or "").strip()
+        if name == "ℹ️":
+            notices.append(_notice_block(value))
+        elif f.inline:
+            inline.append((name, value))
+        else:
+            if inline:
+                flush()
+            blocks.append(f"**{name}**\n{value}" if name else value)
+    if inline:
+        flush()
+    footer = embed.footer.text if embed.footer and embed.footer.text else None
+    return MenuCard(
+        tuple(b for b in [head or "\u200b", *notices, *blocks] if b and b.strip("\u200b").strip()) or ("\u200b",),
+        embed.colour.value if embed.colour else PANEL_EMBED_COLOR,
+        embed.thumbnail.url if embed.thumbnail and embed.thumbnail.url else None,
+        embed.image.url if embed.image and embed.image.url else None,
+        footer if footer and footer != PANEL_FOOTER_TEXT else None,
+    )
+
+
+def _menu_card(content: str | None = None, embed: discord.Embed | None = None) -> MenuCard:
+    """A card for a message's text and/or embed; the text comes first."""
+    if embed is None:
+        return MenuCard((content or "\u200b",))
+    card = _card_from_embed(embed)
+    return dataclasses.replace(card, blocks=(content, *card.blocks)) if content else card
+
+
+def _fit_blocks(blocks: list[str], limit: int = CARD_TEXT_MAX) -> list[str]:
+    """Drop empty blocks and shorten the longest one (at a line break) until all of them fit `limit`."""
+    blocks = [b for b in blocks if b]
+    over = sum(map(len, blocks)) - limit
+    if over > 0 and blocks:
+        i = max(range(len(blocks)), key=lambda k: len(blocks[k]))
+        cut = blocks[i][: max(0, len(blocks[i]) - over - 2)]
+        blocks[i] = (cut.rsplit("\n", 1)[0] if "\n" in cut else cut) + "\n…"
+    return blocks
+
+
+def _menu_rows(menu: discord.ui.View) -> list[list[discord.ui.Item]]:
+    """The menu's buttons and selects grouped into action rows by their `row`, in row order."""
+    fixed: dict[int, list[discord.ui.Item]] = {}
+    loose: list[discord.ui.Item] = []
+    for item in menu.children:
+        (fixed.setdefault(item.row, []) if item.row is not None else loose).append(item)
+    rows = [fixed[r] for r in sorted(fixed)]
+    for item in loose:
+        if rows and len(rows[-1]) < 5 and sum(i.width for i in rows[-1]) + item.width <= 5:
+            rows[-1].append(item)
+        else:
+            rows.append([item])
+    return rows
+
+
+def _card_container(card: MenuCard, rows: list[list[discord.ui.Item]] = (), notice: str | None = None) -> discord.ui.Container:
+    """The card: header (with the thumbnail beside it), a divider, the other blocks, the image, the
+    control rows, then a small footer line."""
+    blocks = _fit_blocks([*card.blocks, notice or ""], CARD_TEXT_MAX - len(card.footer or PANEL_FOOTER_TEXT))
+    head = discord.ui.TextDisplay(blocks[0])
+    parts: list[discord.ui.Item] = [
+        discord.ui.Section(head, accessory=discord.ui.Thumbnail(card.thumbnail)) if card.thumbnail else head
+    ]
+    if len(blocks) > 1:
+        parts.append(discord.ui.Separator())
+        parts += [discord.ui.TextDisplay(b) for b in blocks[1:]]
+    if card.image:
+        parts.append(discord.ui.MediaGallery(discord.MediaGalleryItem(card.image)))
+    parts += [discord.ui.ActionRow(*row) for row in rows]
+    parts.append(discord.ui.TextDisplay(f"-# {card.footer or PANEL_FOOTER_TEXT}"))
+    return discord.ui.Container(*parts, accent_colour=card.color)
+
+
+def _static_card(card: MenuCard) -> discord.ui.LayoutView:
+    """A card without controls (a result, "Cancelled.", an error)."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(_card_container(card))
+    return view
+
+
+# The card last clicked on each message, so showing something else there stops it (and its timeout).
+_SHOWN: "weakref.WeakValueDictionary[int, _MenuHost]" = weakref.WeakValueDictionary()
+
+
+class _MenuHost(discord.ui.LayoutView):
+    """
+    Shows a menu (a classic View holding the buttons, selects and state) as one Components V2 card:
+    the card's text, then the menu's controls in rows inside the card. Clicks go to the menu's own
+    callbacks and owner check; when the card times out it shows the menu's "expired" notice.
+    A menu that is shown again gets a new host, and the old one is stopped.
+    """
+
+    def __init__(self, menu: discord.ui.View, card: MenuCard):
+        super().__init__(timeout=menu.timeout)
+        previous = getattr(menu, "_host", None)
+        if previous is not None:
+            previous.stop()
+        menu._host = self   # type: ignore[attr-defined]
+        self.menu, self.card = menu, card
+        self._build()
+
+    def _build(self, notice: str | None = None) -> None:
+        self.clear_items()
+        self.add_item(_card_container(self.card, _menu_rows(self.menu), notice))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        allowed = await self.menu.interaction_check(interaction)
+        message = getattr(interaction, "message", None)
+        if allowed and message is not None:
+            _SHOWN[message.id] = self
+        return allowed
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        await self.menu.on_error(interaction, error, item)
+
+    async def on_timeout(self) -> None:
+        menu = self.menu
+        if not isinstance(menu, _OwnedView):
+            return
+        menu.disable_all()
+        self._build(f"-# {menu.expired_notice}")
+        target = menu._interaction or menu._orig_interaction
+        editor = target.edit_original_response if target else (menu.message.edit if menu.message else None)
+        if editor is not None:
+            with contextlib.suppress(Exception):
+                await editor(view=self)
+
+
+def _v2(
+    interaction: discord.Interaction | None,
+    content: Any = MISSING,
+    *,
+    embed: Any = MISSING,
+    view: Any = MISSING,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """
+    Keyword arguments that show `content` / `embed` / a classic menu `view` as one Components V2 card,
+    for send_message, followup.send, edit_message and edit_original_response. A LayoutView is used as
+    it is. On an older embed message the text and embed are cleared, which turns it into a card.
+    `replace=True` (edits): the card last clicked on that message is stopped, so its timeout can't
+    overwrite what is shown now.
+    """
+    text = content if isinstance(content, str) and content else None
+    emb = embed if isinstance(embed, discord.Embed) else None
+    if isinstance(view, discord.ui.LayoutView):
+        layout = view
+    elif isinstance(view, discord.ui.View):
+        layout = _MenuHost(view, _menu_card(text, emb))
+    elif text is None and emb is None:
+        return {} if view is MISSING else {"view": view}
+    else:
+        layout = _static_card(_menu_card(text, emb))
+    message = getattr(interaction, "message", None)
+    kwargs: dict[str, Any] = {"view": layout}
+    if message is not None and not message.flags.components_v2:
+        kwargs.update(content=None, embed=None)
+    if replace and message is not None:
+        shown = _SHOWN.get(message.id)
+        if shown is not None and shown is not layout:
+            shown.stop()
+    return kwargs
+
+
 async def _reply(
     interaction: discord.Interaction,
     content: str | None = None,
@@ -80,14 +300,17 @@ async def _reply(
 ) -> None:
     """Ephemeral reply that works before AND after interaction.response was used/deferred."""
     kwargs: dict[str, Any] = {"ephemeral": ephemeral}
-    if content is not None:
-        kwargs["content"] = content
-    if embed is not None:
-        kwargs["embed"] = embed
-    if view is not None:
-        kwargs["view"] = view
-        if isinstance(view, _OwnedView) and view._orig_interaction is None:
+    if isinstance(view, _OwnedView):
+        if view._orig_interaction is None:
             view._orig_interaction = interaction   # lets the view expire cleanly even if never clicked
+        kwargs.update(_v2(interaction, content, embed=embed, view=view))
+    else:
+        if content is not None:
+            kwargs["content"] = content
+        if embed is not None:
+            kwargs["embed"] = embed
+        if view is not None:
+            kwargs["view"] = view
     try:
         if interaction.response.is_done():
             await interaction.followup.send(**kwargs)
@@ -137,6 +360,12 @@ class _OwnedView(discord.ui.View):
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         logger.error("[DropBot] %s error: %s", type(self).__name__, error, exc_info=error)
         await _reply(interaction, "❌ Something went wrong. Please try again.")
+
+    def stop(self) -> None:
+        super().stop()
+        host = getattr(self, "_host", None)
+        if host is not None:
+            host.stop()
 
     def disable_all(self) -> None:
         for c in self.children:

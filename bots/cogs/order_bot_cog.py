@@ -107,7 +107,10 @@ from .dropbot.cart import _Variant, _item_variants
 from .dropbot.islands import _denied_reason, _has_order_role
 from .dropbot.state import _cooldown_left, _pop_cooldown, _spawn
 from .dropbot.status import _lookup_saved_character
-from .dropbot.ui_base import _OwnedView, _adopt, _component_custom_ids, _edit_panel, _reply
+from .dropbot.ui_base import (
+    MenuCard, _MenuHost, _OwnedView, _adopt, _card_from_embed, _component_custom_ids, _edit_panel,
+    _fit_blocks, _menu_rows, _notice_block, _reply,
+)
 from .dropbot.views_filters import CatalogFilterView
 
 D = OrderBotDiscordOrder.__table__
@@ -225,158 +228,6 @@ async def _edit_original_card(interaction: discord.Interaction, view: discord.ui
         if exc.status != 400:
             raise
         await interaction.edit_original_response(view=view)   # already a card
-
-
-# ─── Menu cards: the pocket builder's menus shown as Components V2 cards ──────────
-
-CARD_TEXT_MAX = 3900   # Discord allows 4000 characters of text per message; the footer needs a little
-
-
-@dataclass(frozen=True)
-class MenuCard:
-    """What a pocket menu shows above its controls: text blocks (the first is the header, shown beside
-    `thumbnail`), and the card's accent colour."""
-
-    blocks: tuple[str, ...]
-    color: int = PANEL_EMBED_COLOR
-    thumbnail: str | None = None
-
-
-def _notice_block(notice: str | None) -> str:
-    """A one-off message ("✅ Added …", "❌ …") as a quote, so it stands out under the header."""
-    return f">>> {notice.strip()[:1000]}" if notice and notice.strip() else ""
-
-
-def _card_from_embed(embed: discord.Embed) -> MenuCard:
-    """
-    A menu embed as card blocks: the title and the description's first paragraph are the header, the
-    rest of the description follows, an "ℹ️" notice field goes right under the header, inline fields
-    share one line, and every other field is its own block.
-    """
-    first, _, rest = (embed.description or "").partition("\n\n")
-    head = "\n".join(p for p in (f"## {embed.title}" if embed.title else "", first) if p)
-    notices: list[str] = []
-    blocks: list[str] = [rest]
-    inline: list[str] = []
-
-    def flush() -> None:
-        if inline:
-            blocks.append(" · ".join(inline))
-            inline.clear()
-
-    for f in embed.fields:
-        name, value = (f.name or "").strip(), (f.value or "").strip()
-        if name == "ℹ️":
-            notices.append(_notice_block(value))
-        elif f.inline:
-            inline.append(f"**{name}** {' '.join(value.splitlines())}")
-        else:
-            flush()
-            blocks.append(f"**{name}**\n{value}")
-    flush()
-    color = embed.colour.value if embed.colour else PANEL_EMBED_COLOR
-    thumbnail = embed.thumbnail.url if embed.thumbnail and embed.thumbnail.url else None
-    return MenuCard(tuple(b for b in [head or "\u200b", *notices, *blocks] if b), color, thumbnail)
-
-
-def _fit_blocks(blocks: list[str], limit: int = CARD_TEXT_MAX) -> list[str]:
-    """Drop empty blocks and shorten the longest one (at a line break) until all of them fit `limit`."""
-    blocks = [b for b in blocks if b]
-    over = sum(map(len, blocks)) - limit
-    if over > 0 and blocks:
-        i = max(range(len(blocks)), key=lambda k: len(blocks[k]))
-        cut = blocks[i][: max(0, len(blocks[i]) - over - 2)]
-        blocks[i] = (cut.rsplit("\n", 1)[0] if "\n" in cut else cut) + "\n…"
-    return blocks
-
-
-def _menu_rows(menu: discord.ui.View) -> list[list[discord.ui.Item]]:
-    """The menu's buttons and selects grouped into action rows by their `row`, in row order."""
-    fixed: dict[int, list[discord.ui.Item]] = {}
-    loose: list[discord.ui.Item] = []
-    for item in menu.children:
-        (fixed.setdefault(item.row, []) if item.row is not None else loose).append(item)
-    rows = [fixed[r] for r in sorted(fixed)]
-    for item in loose:
-        if rows and len(rows[-1]) < 5 and sum(i.width for i in rows[-1]) + item.width <= 5:
-            rows[-1].append(item)
-        else:
-            rows.append([item])
-    return rows
-
-
-class _MenuHost(discord.ui.LayoutView):
-    """
-    Shows a menu (a classic View holding the buttons, selects and state) as one Components V2 card:
-    the card's text, then the menu's controls in rows inside the card. Clicks go to the menu's own
-    callbacks and owner check; when the card times out it shows the menu's "expired" notice.
-    A menu that is shown again gets a new host, and the old one is stopped.
-    """
-
-    def __init__(self, menu: discord.ui.View, card: MenuCard):
-        super().__init__(timeout=menu.timeout)
-        previous = getattr(menu, "_host", None)
-        if previous is not None:
-            previous.stop()
-        menu._host = self   # type: ignore[attr-defined]
-        self.menu, self.card = menu, card
-        self._build()
-
-    def _build(self, notice: str | None = None) -> None:
-        self.clear_items()
-        card = self.card
-        blocks = _fit_blocks([*card.blocks, notice or ""])
-        head = discord.ui.TextDisplay(blocks[0])
-        parts: list[discord.ui.Item] = [
-            discord.ui.Section(head, accessory=discord.ui.Thumbnail(card.thumbnail)) if card.thumbnail else head
-        ]
-        if len(blocks) > 1:
-            parts.append(discord.ui.Separator())
-            parts += [discord.ui.TextDisplay(b) for b in blocks[1:]]
-        parts += [discord.ui.ActionRow(*row) for row in _menu_rows(self.menu)]
-        parts.append(discord.ui.TextDisplay(f"-# {PANEL_FOOTER_TEXT}"))
-        self.add_item(discord.ui.Container(*parts, accent_colour=card.color))
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self.menu.interaction_check(interaction)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
-        await self.menu.on_error(interaction, error, item)
-
-    async def on_timeout(self) -> None:
-        menu = self.menu
-        if not isinstance(menu, _OwnedView):
-            return
-        menu.disable_all()
-        self._build(f"-# {menu.expired_notice}")
-        target = menu._interaction or menu._orig_interaction
-        editor = target.edit_original_response if target else (menu.message.edit if menu.message else None)
-        if editor is not None:
-            with contextlib.suppress(Exception):
-                await editor(view=self)
-
-
-class _Hosted:
-    """Mixin for menus shown by a _MenuHost: stopping the menu also stops its card."""
-
-    _host: _MenuHost | None = None
-
-    def stop(self) -> None:
-        super().stop()   # type: ignore[misc]
-        if self._host is not None:
-            self._host.stop()
-
-
-class _Menu(_Hosted, _OwnedView):
-    """Base of the pocket builder's menus."""
-
-
-class _OrderFilterView(_Hosted, CatalogFilterView):
-    """The shared catalog filter menu, re-shown as a card after every change."""
-
-    async def _refresh(self, interaction: discord.Interaction) -> None:
-        self._build()
-        await _swap(interaction, None, self.embed(), self)
 
 
 async def _send_menu(interaction: discord.Interaction, menu: _OwnedView, card: MenuCard | discord.Embed) -> None:
@@ -1450,7 +1301,7 @@ async def _swap(
             new.message = await interaction.original_response()
 
 
-class PocketView(_Menu):
+class PocketView(_OwnedView):
     """
     The order builder ("pocket"). A fresh instance is created for every render.
 
@@ -1712,7 +1563,7 @@ class VillagerModal(discord.ui.Modal, title="Move-in villager"):
         await self.parent.render(interaction, notice)
 
 
-class _SubView(_Menu):
+class _SubView(_OwnedView):
     """A menu opened from the pocket; "Back" returns to it."""
 
     expired_notice = PocketView.expired_notice
@@ -2007,7 +1858,7 @@ class SearchResultsView(_SubView):
     @discord.ui.button(label="Filters", emoji="🎛️", style=discord.ButtonStyle.secondary, row=3)
     async def open_filters(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Category, colour, season and language menu (shared with the DropBot catalog)."""
-        view = _OrderFilterView(self.user_id, self.all_hits, self.filters, self.language, self._filters_done)
+        view = CatalogFilterView(self.user_id, self.all_hits, self.filters, self.language, self._filters_done)
         await _swap(interaction, self, view.embed(), view)
 
     async def _filters_done(self, interaction: discord.Interaction, filters: CatalogFilters, language: str) -> None:

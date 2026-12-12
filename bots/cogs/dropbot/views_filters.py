@@ -14,7 +14,7 @@ from utils.acnh_catalog import CatalogItem
 from utils.catalog_filters import CatalogFilters
 
 from .constants import PANEL_EMBED_COLOR, PANEL_FOOTER_ICON, PANEL_FOOTER_TEXT
-from .ui_base import _OwnedView
+from .ui_base import _OwnedView, _v2
 
 logger = logging.getLogger("DropBotCog")
 
@@ -124,7 +124,7 @@ class CatalogFilterView(_OwnedView):
     # ── handlers ──
     async def _refresh(self, interaction: discord.Interaction) -> None:
         self._build()
-        await interaction.response.edit_message(embed=self.embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.embed(), view=self, replace=True))
 
     @staticmethod
     def _value(interaction: discord.Interaction) -> str | None:

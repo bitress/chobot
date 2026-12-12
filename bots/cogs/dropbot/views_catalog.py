@@ -20,7 +20,7 @@ from .db import _get_user_last_drop, _load_cart_rows
 from .islands import _island_url
 from .parsing import _normalize_items, _search_catalog, parse_drop_items
 from .status import _err_embed, _presence_line, build_drop_picker_embed
-from .ui_base import _OwnedView, _adopt, _reply
+from .ui_base import _OwnedView, _adopt, _reply, _v2
 from .actions import _perform_drop
 from .cart import _CartEntry, _HEX_INPUT_RE, _NO_PATTERN_LABEL, _PersistentCart, _cart_key, _cart_summary, _default_qty, _item_variants, _match_variant_index, _restore_cart_entries, _unique
 from .views_filters import CatalogFilterView
@@ -60,11 +60,7 @@ class CustomDropModal(discord.ui.Modal, title="📦 Custom Item Drop"):
             retry_view = RetryDropView(
                 island=self.island_name, text=self.items_input.value, user_id=interaction.user.id
             )
-            await interaction.followup.send(
-                f"❌ {err}\n\nPress **Fix & retry** to re-open the form with your input pre-filled.",
-                view=_adopt(retry_view, interaction),
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"❌ {err}\n\nPress **Fix & retry** to re-open the form with your input pre-filled.", view=_adopt(retry_view, interaction)), ephemeral=True)
             return
 
         # Human-readable summary for success; hex payload for SysBot
@@ -378,7 +374,7 @@ class ItemDetailView(_OwnedView):
 
     async def refresh(self, interaction: discord.Interaction, notice: str | None = None) -> None:
         self._rebuild()
-        await interaction.response.edit_message(embed=self.build_embed(notice), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed(notice), view=self, replace=True))
 
     async def on_body_select(self, interaction: discord.Interaction) -> None:
         val = (interaction.data or {}).get("values", ["0"])[0]
@@ -487,7 +483,7 @@ class ItemDetailView(_OwnedView):
     async def on_back_to_search(self, interaction: discord.Interaction) -> None:
         self.stop()
         self.search_view._rebuild()
-        await interaction.response.edit_message(embed=self.search_view.build_search_embed(), view=self.search_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.search_view.build_search_embed(), view=self.search_view, replace=True))
 
     async def on_custom_hex(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(ItemHexModal(self))
@@ -599,7 +595,7 @@ class CartManagerView(_OwnedView):
             initial_hex_override=entry.hex_override,
         )
         view._orig_interaction = self.search_view._orig_interaction
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.response.edit_message(**_v2(interaction, embed=view.build_embed(), view=view, replace=True))
 
     async def on_drop_cart(self, interaction: discord.Interaction) -> None:
         await self.search_view.on_drop_cart(interaction)
@@ -607,12 +603,12 @@ class CartManagerView(_OwnedView):
     async def on_clear_cart(self, interaction: discord.Interaction) -> None:
         self.search_view.cart.clear()
         self._rebuild()
-        await interaction.response.edit_message(embed=self.build_embed("🗑️ Cart cleared."), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_embed("🗑️ Cart cleared."), view=self, replace=True))
 
     async def on_back(self, interaction: discord.Interaction) -> None:
         self.stop()
         self.search_view._rebuild()
-        await interaction.response.edit_message(embed=self.search_view.build_search_embed(), view=self.search_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.search_view.build_search_embed(), view=self.search_view, replace=True))
 
 
 async def _show_catalog(
@@ -647,7 +643,7 @@ async def _show_catalog(
     if parent is not None:
         parent.is_staff = is_staff
         parent.apply_search(query, items, villagers)
-        await interaction.edit_original_response(embed=parent.build_search_embed(), view=parent)
+        await interaction.edit_original_response(**_v2(interaction, embed=parent.build_search_embed(), view=parent, replace=True))
         return
 
     view = CatalogSearchView(
@@ -670,7 +666,7 @@ async def _show_catalog(
             if restored:
                 view._rebuild()
                 notice = f"🛒 Restored **{len(restored)}** item(s) from your saved cart."
-    view.message = await interaction.followup.send(embed=view.build_search_embed(notice), view=view, ephemeral=True)
+    view.message = await interaction.followup.send(**_v2(interaction, embed=view.build_search_embed(notice), view=view), ephemeral=True)
 
 
 class CatalogSearchModal(discord.ui.Modal, title="🔍 Search ACNH Catalog"):
@@ -758,9 +754,7 @@ class CartEditModal(discord.ui.Modal, title="🛒 Edit Drop Cart"):
 
         self.parent_view._rebuild()
         if hasattr(self.parent_view, "build_search_embed"):
-            await interaction.response.edit_message(
-                embed=self.parent_view.build_search_embed("✏️ Cart updated."), view=self.parent_view
-            )
+            await interaction.response.edit_message(**_v2(interaction, embed=self.parent_view.build_search_embed("✏️ Cart updated."), view=self.parent_view, replace=True))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error("[DropBot] CartEditModal error: %s", error, exc_info=error)
@@ -1033,7 +1027,7 @@ class CatalogSearchView(_OwnedView):
             self.type_filter = "all"
         self._apply_filters()
         self._rebuild()
-        await interaction.response.edit_message(embed=self.build_search_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_search_embed(), view=self, replace=True))
 
     async def on_open_series_filter(self, interaction: discord.Interaction, button: Any = None) -> None:
         view = SeriesFilterView(self)
@@ -1044,7 +1038,7 @@ class CatalogSearchView(_OwnedView):
             color=PANEL_EMBED_COLOR,
         )
         embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.response.edit_message(embed=embed, view=_adopt(view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(view, interaction), replace=True))
 
     async def on_open_filters(self, interaction: discord.Interaction, button: Any = None) -> None:
         """Category, colour, season and language menu (shared with the OrderBot catalog)."""
@@ -1055,19 +1049,19 @@ class CatalogSearchView(_OwnedView):
             self.language,
             self._filters_done,
         )
-        await interaction.response.edit_message(embed=view.embed(), view=_adopt(view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=view.embed(), view=_adopt(view, interaction), replace=True))
 
     async def _filters_done(self, interaction: discord.Interaction, filters: CatalogFilters, language: str) -> None:
         self.category, self.color, self.season = filters.category, filters.color, filters.season
         self.language = language
         self._apply_filters()
         self._rebuild()
-        await interaction.response.edit_message(embed=self.build_search_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_search_embed(), view=self, replace=True))
 
     async def on_open_saved_pockets(self, interaction: discord.Interaction, button: Any = None) -> None:
         view = SavedPocketPickerView(self.island_name or "Island", self.user_id, parent_view=self)
         view._orig_interaction = getattr(self, "_orig_interaction", None)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.response.edit_message(**_v2(interaction, embed=view.build_embed(), view=view, replace=True))
 
     async def on_load_last_cart(self, interaction: discord.Interaction, button: Any = None) -> None:
         last = _get_user_last_drop(self.user_id)
@@ -1100,10 +1094,7 @@ class CatalogSearchView(_OwnedView):
 
         self._rebuild()
         msg = f"✅ Restored **{loaded_count}** item(s) from your previous order!" if loaded_count else "Could not restore items."
-        await interaction.response.edit_message(
-            embed=self.build_search_embed(notice=msg),
-            view=self,
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_search_embed(notice=msg), view=self, replace=True))
 
     # ── embed ──
     def build_search_embed(self, notice: str | None = None) -> discord.Embed:
@@ -1210,7 +1201,7 @@ class CatalogSearchView(_OwnedView):
 
     async def _refresh(self, interaction: discord.Interaction, notice: str | None = None) -> None:
         self._rebuild()
-        await interaction.response.edit_message(embed=self.build_search_embed(notice), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_search_embed(notice), view=self, replace=True))
 
     # ── navigation / filter ──
     async def on_prev_page(self, interaction: discord.Interaction) -> None:
@@ -1224,7 +1215,7 @@ class CatalogSearchView(_OwnedView):
     async def on_category_select(self, interaction: discord.Interaction) -> None:
         val = (interaction.data or {}).get("values", ["__all__"])[0]
         self._set_category(None if val == "__all__" else val)
-        await interaction.response.edit_message(embed=self.build_search_embed(), view=self)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.build_search_embed(), view=self, replace=True))
 
     async def on_search_button(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(CatalogSearchModal(island_name=self.island_name, parent=self))
@@ -1275,7 +1266,7 @@ class CatalogSearchView(_OwnedView):
                 initial_hex_override=initial_hex,
             )
             detail_view._orig_interaction = self._orig_interaction
-            await interaction.response.edit_message(embed=detail_view.build_embed(), view=detail_view)
+            await interaction.response.edit_message(**_v2(interaction, embed=detail_view.build_embed(), view=detail_view, replace=True))
             return
 
         # Multiple items selected → Batch add directly to cart
@@ -1328,7 +1319,7 @@ class CatalogSearchView(_OwnedView):
     async def on_open_cart_manager(self, interaction: discord.Interaction) -> None:
         cart_view = CartManagerView(self)
         cart_view._orig_interaction = self._orig_interaction
-        await interaction.response.edit_message(embed=cart_view.build_embed(), view=cart_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=cart_view.build_embed(), view=cart_view, replace=True))
 
     async def on_clear_cart(self, interaction: discord.Interaction) -> None:
         self.cart.clear()
@@ -1357,7 +1348,7 @@ class CatalogSearchView(_OwnedView):
             self._rebuild()
             notice = "✅ Drop queued — cart cleared." if ok else "⚠️ Drop not sent — your cart is kept."
             with contextlib.suppress(discord.HTTPException):
-                await interaction.edit_original_response(embed=self.build_search_embed(notice), view=self)
+                await interaction.edit_original_response(**_v2(interaction, embed=self.build_search_embed(notice), view=self, replace=True))
             await interaction.followup.send(embed=embed, ephemeral=True)
         finally:
             self._busy = False
@@ -1398,7 +1389,7 @@ class CatalogSearchView(_OwnedView):
                 prompt.set_thumbnail(url=v.photo_url)
             prompt.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
             view = VillagerChoiceView(interaction.user.id, self.island_name, [v.name], None)
-            await interaction.response.send_message(embed=prompt, view=_adopt(view, interaction), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=prompt, view=_adopt(view, interaction)), ephemeral=True)
         else:
             embed = discord.Embed(
                 title=f"🐱 Villager: {v.name}",
@@ -1439,17 +1430,14 @@ class DropFollowupView(_OwnedView):
             contents=self.display_name,
         )
         followup = DropFollowupView(self.island_name, self.user_id, self.last_drop, self.display_name)
-        await interaction.edit_original_response(
-            embed=embed,
-            view=followup,
-        )
+        await interaction.edit_original_response(**_v2(interaction, embed=embed, view=followup, replace=True))
         self.stop()
 
     @discord.ui.button(label="New Drop Menu", emoji="📦", style=discord.ButtonStyle.secondary)
     async def on_new_drop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         picker = InteractiveDropPickerView(self.island_name, self.user_id)
         embed = await build_drop_picker_embed(self.island_name, user=interaction.user)
-        await interaction.response.edit_message(embed=embed, view=_adopt(picker, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(picker, interaction), replace=True))
         self.stop()
 
 
@@ -1473,17 +1461,14 @@ class PresetDropConfirmView(_OwnedView):
             heading="📦 Drop queued",
             contents=self.label,
         )
-        await interaction.edit_original_response(
-            embed=embed,
-            view=DropFollowupView(self.island_name, self.user_id, self.item_code, self.label),
-        )
+        await interaction.edit_original_response(**_v2(interaction, embed=embed, view=DropFollowupView(self.island_name, self.user_id, self.item_code, self.label), replace=True))
         self.stop()
 
     @discord.ui.button(label="Back", emoji="🔙", style=discord.ButtonStyle.secondary)
     async def on_back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         picker = InteractiveDropPickerView(self.island_name, self.user_id)
         embed = await build_drop_picker_embed(self.island_name, user=interaction.user)
-        await interaction.response.edit_message(embed=embed, view=_adopt(picker, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(picker, interaction), replace=True))
         self.stop()
 
 
@@ -1542,11 +1527,11 @@ class SeriesFilterView(_OwnedView):
         kw = vals[0] if vals else ""
         items, villagers = await asyncio.to_thread(_search_catalog, kw)
         self.search_view.apply_search(kw, items, villagers)
-        await interaction.response.edit_message(embed=self.search_view.build_search_embed(), view=self.search_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.search_view.build_search_embed(), view=self.search_view, replace=True))
         self.stop()
 
     async def on_back(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(embed=self.search_view.build_search_embed(), view=self.search_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=self.search_view.build_search_embed(), view=self.search_view, replace=True))
         self.stop()
 
 
@@ -1621,18 +1606,18 @@ class SavedPocketPickerView(_OwnedView):
         )
         confirm_embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
         confirm_view = PresetDropConfirmView(self.island_name, self.user_id, item_code, name, emoji)
-        await interaction.response.edit_message(embed=confirm_embed, view=_adopt(confirm_view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=confirm_embed, view=_adopt(confirm_view, interaction), replace=True))
 
     async def on_back(self, interaction: discord.Interaction) -> None:
         if self.parent_view and hasattr(self.parent_view, "build_search_embed"):
-            await interaction.response.edit_message(embed=self.parent_view.build_search_embed(), view=self.parent_view)
+            await interaction.response.edit_message(**_v2(interaction, embed=self.parent_view.build_search_embed(), view=self.parent_view, replace=True))
         elif self.parent_view:
             embed = await build_drop_picker_embed(self.island_name, user=interaction.user)
-            await interaction.response.edit_message(embed=embed, view=_adopt(self.parent_view, interaction))
+            await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(self.parent_view, interaction), replace=True))
         else:
             picker = InteractiveDropPickerView(self.island_name, self.user_id)
             embed = await build_drop_picker_embed(self.island_name, user=interaction.user)
-            await interaction.response.edit_message(embed=embed, view=_adopt(picker, interaction))
+            await interaction.response.edit_message(**_v2(interaction, embed=embed, view=_adopt(picker, interaction), replace=True))
         self.stop()
 
 
@@ -1696,7 +1681,7 @@ class InteractiveDropPickerView(_OwnedView):
 
     async def _on_saved_pockets(self, interaction: discord.Interaction) -> None:
         view = SavedPocketPickerView(self.island_name, self.user_id, parent_view=self)
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.response.edit_message(**_v2(interaction, embed=view.build_embed(), view=view, replace=True))
 
     async def _on_redrop_last(self, interaction: discord.Interaction) -> None:
         last = _get_user_last_drop(self.user_id)
@@ -1718,7 +1703,7 @@ class InteractiveDropPickerView(_OwnedView):
         confirm_view = PresetDropConfirmView(
             self.island_name, self.user_id, last["payload"], f"Last Order ({last['display_name'][:30]})", emoji="🔁"
         )
-        await interaction.response.edit_message(embed=confirm_embed, view=_adopt(confirm_view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=confirm_embed, view=_adopt(confirm_view, interaction), replace=True))
 
     async def _on_preset_select(self, interaction: discord.Interaction) -> None:
         vals = (interaction.data or {}).get("values", [])
@@ -1747,7 +1732,7 @@ class InteractiveDropPickerView(_OwnedView):
         )
         confirm_embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
         confirm_view = PresetDropConfirmView(self.island_name, self.user_id, select, label, emoji)
-        await interaction.response.edit_message(embed=confirm_embed, view=_adopt(confirm_view, interaction))
+        await interaction.response.edit_message(**_v2(interaction, embed=confirm_embed, view=_adopt(confirm_view, interaction), replace=True))
 
     async def _on_search_catalog(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(CatalogSearchModal(island_name=self.island_name))
@@ -1759,5 +1744,5 @@ class InteractiveDropPickerView(_OwnedView):
         await interaction.response.send_modal(CustomDropModal(island_name=self.island_name))
 
     async def _on_close(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Menu closed.", embed=None, view=None)
+        await interaction.response.edit_message(**_v2(interaction, content="Menu closed.", embed=None, view=None, replace=True))
         self.stop()

@@ -1,0 +1,121 @@
+"""Menu cards (bots/cogs/dropbot/ui_base.py): classic menus shown as Components V2 cards."""
+
+import asyncio
+from types import SimpleNamespace
+
+import discord
+
+from bots.cogs.dropbot import ui_base as ub
+
+
+class _Menu(ub._OwnedView):
+    def __init__(self):
+        super().__init__(42, timeout=60)
+        self.clicks = 0
+
+    @discord.ui.button(label="Go", row=0)
+    async def go(self, interaction, button):
+        self.clicks += 1
+
+
+def _built(fn):
+    async def build():
+        return fn()
+    return asyncio.run(build())
+
+
+def _texts(view):
+    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+
+
+def _interaction(v2: bool | None, message_id: int = 1, user_id: int = 42):
+    message = None if v2 is None else SimpleNamespace(id=message_id, flags=discord.MessageFlags(components_v2=v2))
+    return SimpleNamespace(message=message, user=SimpleNamespace(id=user_id))
+
+
+def test_card_from_embed_keeps_image_footer_and_author():
+    embed = discord.Embed(title="Item", description="Pick a colour.", color=0x123456)
+    embed.set_author(name="Adhika")
+    embed.set_image(url="https://x/big.png")
+    embed.set_footer(text=f"{ub.PANEL_FOOTER_TEXT} • Cart: 2/9 slots")
+    embed.add_field(name="​", value="spacer text", inline=False)
+    card = ub._card_from_embed(embed)
+    assert card.blocks == ("-# Adhika\n## Item\nPick a colour.", "spacer text")
+    assert (card.color, card.image, card.footer) == (0x123456, "https://x/big.png", f"{ub.PANEL_FOOTER_TEXT} • Cart: 2/9 slots")
+    assert ub._card_from_embed(discord.Embed(title="x").set_footer(text=ub.PANEL_FOOTER_TEXT)).footer is None
+
+
+def test_card_from_embed_inline_fields():
+    long = discord.Embed(title="t")
+    for name in ("📋 Menu", "🔍 Search", "🎀 Sanrio", "✏️ Any name"):
+        long.add_field(name=name, value="Something you can do from this menu.", inline=True)
+    assert ub._card_from_embed(long).blocks[1].count("\n") == 3   # too long for one line: one line each
+    multi = discord.Embed(title="t").add_field(name="A", value="1\n2").add_field(name="B", value="3")
+    assert ub._card_from_embed(multi).blocks[1:] == ("**A**\n1\n2", "**B**\n3")
+
+
+def test_v2_wraps_a_menu_and_clears_an_embed_message():
+    menu = _built(_Menu)
+    kw = _built(lambda: ub._v2(_interaction(False), embed=discord.Embed(title="Hi"), view=menu))
+    host = kw["view"]
+    assert isinstance(host, ub._MenuHost) and kw["content"] is None and kw["embed"] is None
+    assert host.menu is menu and menu._host is host and _texts(host)[0] == "## Hi"
+    rows = [c for c in host.walk_children() if isinstance(c, discord.ui.ActionRow)]
+    assert [b.label for b in rows[0].children] == ["Go"]
+
+    on_card = _built(lambda: ub._v2(_interaction(True), embed=discord.Embed(title="Hi"), view=menu))
+    assert set(on_card) == {"view"} and host.is_finished()   # shown again: the old card is stopped
+
+
+def test_v2_text_only_becomes_a_static_card():
+    kw = _built(lambda: ub._v2(_interaction(True), content="Injection cancelled.", embed=None, view=None))
+    assert _texts(kw["view"])[0] == "Injection cancelled." and kw["view"].timeout is None
+    assert ub._v2(_interaction(True)) == {}
+
+
+def test_v2_replace_stops_the_card_last_clicked():
+    async def run():
+        menu = _Menu()
+        host = ub._v2(None, embed=discord.Embed(title="menu"), view=menu)["view"]
+        assert await host.interaction_check(_interaction(True, message_id=9)) is True
+        ub._v2(_interaction(True, message_id=9), embed=discord.Embed(title="done"), view=None, replace=True)
+        return host
+
+    assert asyncio.run(run()).is_finished()
+
+
+def test_stopping_a_menu_stops_its_card():
+    menu = _built(_Menu)
+    host = _built(lambda: ub._v2(None, embed=discord.Embed(title="m"), view=menu)["view"])
+    menu.stop()
+    assert host.is_finished()
+
+
+def test_host_hands_clicks_to_the_menu():
+    async def run():
+        menu = _Menu()
+        host = ub._MenuHost(menu, ub.MenuCard(("m",)))
+        await menu.go.callback(_interaction(True))
+        return menu, host
+
+    menu, host = asyncio.run(run())
+    assert menu.clicks == 1 and menu.go.view is host
+
+
+def test_reply_sends_menus_as_cards():
+    sent = []
+
+    async def send_message(**kwargs):
+        sent.append(kwargs)
+
+    interaction = SimpleNamespace(message=None, response=SimpleNamespace(is_done=lambda: False, send_message=send_message))
+
+    async def run():
+        menu = _Menu()
+        await ub._reply(interaction, embed=discord.Embed(title="Pick"), view=menu)
+        await ub._reply(interaction, embed=discord.Embed(title="Nope"))
+        return menu
+
+    menu = asyncio.run(run())
+    assert sent[0]["view"] is menu._host and "embed" not in sent[0] and sent[0]["ephemeral"] is True
+    assert sent[1]["embed"].title == "Nope" and "view" not in sent[1]

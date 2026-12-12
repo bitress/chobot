@@ -19,7 +19,7 @@ from .db import _get_panel_row, _init_tables, _load_all_panels, _load_sanrio_wiz
 from .islands import _access_denied, _canonical_island, _infer_island, _sub_category_id, _user_can_target
 from .parsing import _get_villager_names, _match_villagers, is_villager_list, parse_villager_list
 from .status import _err_embed, _panel_signature, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
-from .ui_base import SubRulesPromptView, _adopt, _edit_panel, _reply
+from .ui_base import SubRulesPromptView, _adopt, _edit_panel, _reply, _v2
 from .actions import _perform_drop
 from .views_villager import InteractiveVillagerPickerView, SanrioInjectionWizardView, VillagerChoiceView, _resolve_villager_list, _start_injection, _start_multi_injection
 from .views_catalog import CatalogSearchModal, InteractiveDropPickerView, _show_catalog
@@ -659,7 +659,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         if not item or not item.strip():
             embed = await build_drop_picker_embed(target_island, user=interaction.user)
             view = InteractiveDropPickerView(island_name=target_island, user_id=interaction.user.id)
-            await interaction.response.send_message(embed=embed, view=_adopt(view, interaction), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=_adopt(view, interaction)), ephemeral=True)
             return
 
         clean_item = item.strip()
@@ -719,7 +719,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         if not villager or not villager.strip():
             embed = build_villager_picker_embed(target_island)
             view = InteractiveVillagerPickerView(island_name=target_island, user_id=interaction.user.id)
-            await interaction.response.send_message(embed=embed, view=_adopt(view, interaction), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=_adopt(view, interaction)), ephemeral=True)
             return
 
         if is_villager_list(villager):
@@ -760,7 +760,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
             color=PANEL_EMBED_COLOR_WARN,
         )
         prompt.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.followup.send(embed=prompt, view=_adopt(view, interaction), ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=prompt, view=_adopt(view, interaction)), ephemeral=True)
 
     async def _handle_multi_inject(
         self,
@@ -853,7 +853,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
                 target_villager=target_v,
             )
         wizard._orig_interaction = interaction
-        await interaction.response.send_message(embed=wizard.build_embed(), view=wizard, ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, embed=wizard.build_embed(), view=wizard), ephemeral=True)
         await wizard.load_residents(interaction)
 
     # ── Registered slash commands (/dropbot X and /X) ─────────────────────────
