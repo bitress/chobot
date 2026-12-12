@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import discord
 from discord import app_commands
 
+from bots.cogs.dropbot.ui_base import _v2
 from utils import island_access
 from utils.flight_matching import calculate_max_identities, get_allowed_identity_count, parse_member_nick
 from utils.nickname_format import (
@@ -255,7 +256,7 @@ class NicknameModal(discord.ui.Modal, title="Set Nickname"):
     async def on_submit(self, interaction: discord.Interaction):
         target = await _resolve_target(interaction, self.session)
         if target is None:
-            await interaction.response.send_message("That member isn't in the server anymore.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="That member isn't in the server anymore."), ephemeral=True)
             return
         extra_pairs, line_errors = parse_identity_lines(self.extras.value)
         pairs = [(self.character.value, self.island.value), *extra_pairs]
@@ -269,7 +270,7 @@ class NicknameModal(discord.ui.Modal, title="Set Nickname"):
             view = PreviewView(self.session, None, pairs, values)
         else:
             embed, view = build_preview(target, self.session, pairs, interaction.client)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, embed=embed, view=view), ephemeral=True)
 
 
 class KeepIdentitiesSelect(discord.ui.Select):
@@ -290,17 +291,17 @@ class KeepIdentitiesSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        view: PreviewView = self.view
+        view: PreviewView = getattr(self.view, "menu", self.view)   # inside a card, the card holds the menu
         if _not_yours(interaction, view.session):
-            await interaction.response.send_message("This preview isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This preview isn't yours."), ephemeral=True)
             return
         target = await _resolve_target(interaction, view.session)
         if target is None:
-            await interaction.response.edit_message(content="That member isn't in the server anymore.", embed=None, view=None)
+            await interaction.response.edit_message(**_v2(interaction, content="That member isn't in the server anymore.", embed=None, view=None, replace=True))
             return
         kept = [self.identities[int(v)] for v in self.values]
         embed, new_view = build_preview(target, view.session, kept, interaction.client)
-        await interaction.response.edit_message(embed=embed, view=new_view)
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=new_view, replace=True))
 
 
 class PreviewView(discord.ui.View):
@@ -321,52 +322,44 @@ class PreviewView(discord.ui.View):
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success, emoji="✅", row=0)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         if _not_yours(interaction, self.session) or not self.nickname:
-            await interaction.response.send_message("This preview isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This preview isn't yours."), ephemeral=True)
             return
         target = await _resolve_target(interaction, self.session)
         if target is None:
-            await interaction.response.edit_message(content="That member isn't in the server anymore.", embed=None, view=None)
+            await interaction.response.edit_message(**_v2(interaction, content="That member isn't in the server anymore.", embed=None, view=None, replace=True))
             return
         # Re-check: subscriptions may have changed since the preview
         report = identity_report(target, self.nickname, interaction.client)
         if report["over_limit"]:
             embed, view = build_preview(target, self.session, nickname_to_pairs(self.nickname), interaction.client)
-            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.response.edit_message(**_v2(interaction, embed=embed, view=view, replace=True))
             return
         old = target.nick
         reason = f"Nickname panel (by {interaction.user} {interaction.user.id})" if self.session.for_other else "Nickname panel"
         try:
             await target.edit(nick=self.nickname, reason=reason)
         except discord.Forbidden:
-            await interaction.response.edit_message(
-                embed=discord.Embed(
+            await interaction.response.edit_message(**_v2(interaction, embed=discord.Embed(
                     title="Couldn't change the nickname",
                     description=(
                         "I don't have permission. This happens for the server owner and members with a role "
                         f"above mine. Set it by hand to `{self.nickname}`."
                     ),
                     color=COLOR_BAD,
-                ),
-                view=None,
-            )
+                ), view=None, replace=True))
             return
         except discord.HTTPException as exc:
             logger.error(f"[NICK] Failed to set nickname for {target.id}: {exc}")
-            await interaction.response.edit_message(
-                embed=discord.Embed(
+            await interaction.response.edit_message(**_v2(interaction, embed=discord.Embed(
                     title="Something went wrong",
                     description="Couldn't update the nickname. Please try again or contact staff.",
                     color=COLOR_BAD,
-                ),
-                view=None,
-            )
+                ), view=None, replace=True))
             return
 
         self.stop()
         done = f"{target.mention} is now **{self.nickname}**." if self.session.for_other else f"You're now **{self.nickname}**."
-        await interaction.response.edit_message(
-            embed=discord.Embed(title="Nickname updated", description=done, color=COLOR_OK), view=None
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=discord.Embed(title="Nickname updated", description=done, color=COLOR_OK), view=None, replace=True))
         logger.info(
             f"[NICK] {interaction.user} ({interaction.user.id}) set nickname of {target} ({target.id}) "
             f"via panel: {old!r} -> {self.nickname!r}"
@@ -375,16 +368,14 @@ class PreviewView(discord.ui.View):
     @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary, emoji="✏️", row=0)
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
         if _not_yours(interaction, self.session):
-            await interaction.response.send_message("This preview isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This preview isn't yours."), ephemeral=True)
             return
         await interaction.response.send_modal(NicknameModal(self.session, *self.values))
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=0)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        await interaction.response.edit_message(
-            embed=discord.Embed(description="Cancelled. The nickname wasn't changed.", color=COLOR_PANEL), view=None
-        )
+        await interaction.response.edit_message(**_v2(interaction, embed=discord.Embed(description="Cancelled. The nickname wasn't changed.", color=COLOR_PANEL), view=None, replace=True))
 
 
 class SavedCharactersSelect(discord.ui.Select):
@@ -403,17 +394,17 @@ class SavedCharactersSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        view: SavedCharactersView = self.view
+        view: SavedCharactersView = getattr(self.view, "menu", self.view)   # inside a card, the card holds the menu
         if _not_yours(interaction, view.session):
-            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This isn't yours."), ephemeral=True)
             return
         target = await _resolve_target(interaction, view.session)
         if target is None:
-            await interaction.response.edit_message(content="That member isn't in the server anymore.", embed=None, view=None)
+            await interaction.response.edit_message(**_v2(interaction, content="That member isn't in the server anymore.", embed=None, view=None, replace=True))
             return
         chosen = [self.saved[int(v)] for v in self.values]
         embed, preview = build_preview(target, view.session, chosen, interaction.client)
-        await interaction.response.edit_message(embed=embed, view=preview)
+        await interaction.response.edit_message(**_v2(interaction, embed=embed, view=preview, replace=True))
 
 
 class SavedCharactersView(discord.ui.View):
@@ -428,7 +419,7 @@ class SavedCharactersView(discord.ui.View):
     @discord.ui.button(label="Type it instead", style=discord.ButtonStyle.secondary, emoji="✏️", row=1)
     async def type_instead(self, interaction: discord.Interaction, button: discord.ui.Button):
         if _not_yours(interaction, self.session):
-            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This isn't yours."), ephemeral=True)
             return
         await interaction.response.send_modal(NicknameModal(self.session, *self.prefill))
 
@@ -454,7 +445,7 @@ async def start_nickname_flow(interaction: discord.Interaction, target: discord.
         ),
         color=COLOR_PANEL,
     )
-    await interaction.response.send_message(embed=embed, view=SavedCharactersView(session, saved, prefill), ephemeral=True)
+    await interaction.response.send_message(**_v2(interaction, embed=embed, view=SavedCharactersView(session, saved, prefill)), ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -594,14 +585,14 @@ class NicknamePanelView(discord.ui.LayoutView):
     async def set_nickname(self, interaction: discord.Interaction):
         member = _member_or_none(interaction)
         if member is None:
-            await interaction.response.send_message("Use this in the server.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="Use this in the server."), ephemeral=True)
             return
         await start_nickname_flow(interaction, member)
 
     async def check_nickname(self, interaction: discord.Interaction):
         member = _member_or_none(interaction)
         if member is None:
-            await interaction.response.send_message("Use this in the server.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="Use this in the server."), ephemeral=True)
             return
         report = identity_report(member, member.display_name, interaction.client)
         if not report["valid"]:
@@ -622,10 +613,10 @@ class NicknamePanelView(discord.ui.LayoutView):
             )
             if over:
                 embed.add_field(name="Why", value=_limit_message(report), inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, embed=embed), ephemeral=True)
 
     async def rules(self, interaction: discord.Interaction):
-        await interaction.response.send_message(RULES_TEXT, ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, content=RULES_TEXT), ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -643,10 +634,10 @@ def can_fix_nicknames(member: discord.Member) -> bool:
 async def fix_nickname_context_menu(interaction: discord.Interaction, member: discord.Member):
     actor = _member_or_none(interaction)
     if actor is None or not can_fix_nicknames(actor):
-        await interaction.response.send_message("Only staff can fix other members' nicknames.", ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, content="Only staff can fix other members' nicknames."), ephemeral=True)
         return
     if member.bot:
-        await interaction.response.send_message("That's a bot.", ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, content="That's a bot."), ephemeral=True)
         return
     await start_nickname_flow(interaction, member)
 

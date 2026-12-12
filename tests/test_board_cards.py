@@ -117,13 +117,13 @@ def test_nickname_card():
 def test_nickname_rules_button_replies():
     sent = []
 
-    async def send_message(text, ephemeral):
-        sent.append((text, ephemeral))
+    async def send_message(view, ephemeral):
+        sent.append((_texts(view)[0], ephemeral))
 
     view = _built(NicknamePanelView)
     rules = next(b for b in view.walk_children() if isinstance(b, discord.ui.Button) and b.label == "Rules")
-    asyncio.run(rules.callback(SimpleNamespace(response=SimpleNamespace(send_message=send_message))))
-    assert sent and sent[0][1] is True and "Nickname rules" in sent[0][0]
+    asyncio.run(rules.callback(SimpleNamespace(message=None, response=SimpleNamespace(send_message=send_message))))
+    assert sent and sent[0][1] is True and "Nickname rules" in sent[0][0]   # a card
 
 
 def test_long_description_is_clipped_at_a_word():
@@ -236,11 +236,11 @@ def test_upgrade_panels_edits_and_forgets_deleted(nick_state):
 def test_click_on_old_embed_panel_upgrades_and_remembers_it(nick_state):
     calls = []
 
-    async def send_message(text, ephemeral):
-        calls.append(text)
+    async def send_message(ephemeral, **kwargs):
+        calls.append(kwargs)
 
     old_panel = SimpleNamespace(id=300, embeds=[object()], author=SimpleNamespace(id=1),
-                                channel=SimpleNamespace(id=30))
+                                channel=SimpleNamespace(id=30), flags=discord.MessageFlags())
     interaction = SimpleNamespace(message=old_panel, client=SimpleNamespace(user=SimpleNamespace(id=1)),
                                   response=SimpleNamespace(send_message=send_message))
 
@@ -345,3 +345,29 @@ def test_island_details_long_lists_fit():
     assert card.content_length() < 4000
     _, loot, residents, _ = _texts(card)
     assert loot.endswith("more") and residents.endswith("more")
+
+
+def test_nickname_keep_picker_finds_its_menu_inside_the_card():
+    from bots import nickname_panel as npanel
+    from bots.cogs.dropbot import ui_base as ub
+
+    sent = []
+
+    async def send_message(**kwargs):
+        sent.append(kwargs)
+
+    async def run():
+        session = npanel.NickSession(target_id=1, actor_id=42)
+        pairs = [("Ily", "Celestia"), ("Mo", "Kilig"), ("Bo", "Adhika")]
+        preview = npanel.PreviewView(session, None, pairs, ("Ily", "Celestia", ""), keep_limit=1)
+        host = ub._v2(None, embed=discord.Embed(title="Preview"), view=preview)["view"]
+        select = next(c for c in preview.children if isinstance(c, npanel.KeepIdentitiesSelect))
+        stranger = SimpleNamespace(user=SimpleNamespace(id=7), message=None,
+                                   response=SimpleNamespace(send_message=send_message))
+        await select.callback(stranger)
+        return host, select
+
+    host, select = asyncio.run(run())
+    assert select.view is host and host.menu.session.actor_id == 42
+    texts = [c.content for c in sent[0]["view"].walk_children() if isinstance(c, discord.ui.TextDisplay)]
+    assert texts[0] == "This preview isn't yours." and sent[0]["ephemeral"] is True
