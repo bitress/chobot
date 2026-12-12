@@ -1067,6 +1067,35 @@ def _user_has_order_rules(user: dict | None) -> bool:
     return in_db or has_role
 
 
+MAX_GAME_NAME_LEN = 10  # in-game character and island names
+
+
+def _user_needs_ign(user: dict | None) -> bool:
+    """True when the signed-in account has no saved in-game character under any of its linked IDs.
+
+    The website sends such accounts to its first-sign-in setup. A failed lookup answers False:
+    a database hiccup must not lock members out behind the setup page.
+    """
+    if not user:
+        return False
+    from utils.unified_auth import resolve_all_user_ids
+    cand_ids = resolve_all_user_ids(user)
+    if not cand_ids:
+        return False
+    conn = None
+    try:
+        conn = get_db()
+        row = conn.run(select(UserSavedCharacter.id).where(
+            UserSavedCharacter.user_id.in_(cand_ids), UserSavedCharacter.ign != "").limit(1)).fetchone()
+        return row is None
+    except Exception as exc:
+        logger.debug("Failed to read saved characters for needs_ign: %s", exc)
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _user_id_param(user_id: str) -> int | str:
     """Use integer IDs for SQLite INTEGER comparisons, falling back to text."""
     return int(user_id) if str(user_id).isdigit() else str(user_id)
@@ -2249,6 +2278,8 @@ def auth_me():
         "is_subscriber": bool(user.get("is_subscriber", False)),
         "sub_rules_accepted": sub_rules_accepted,
         "order_rules_accepted": order_rules_accepted,
+        # No saved in-game character yet: the website asks for one before anything else
+        "needs_ign": _user_needs_ign(user),
         "moderation": moderation_data,
     })
 
@@ -6795,6 +6826,18 @@ def api_user_characters():
         char_list = data.get("characters") if isinstance(data, dict) else data
         if not isinstance(char_list, list):
             char_list = [data] if isinstance(data, dict) and data.get("ign") else []
+
+        # The game caps names and islands at 10 characters: refuse longer ones instead of saving a cut-off name
+        for item in char_list[:3]:
+            if not isinstance(item, dict):
+                continue
+            ign = str(item.get("ign") or "").strip()
+            island = str(item.get("islandName") or item.get("island_name") or "").strip()
+            if len(ign) > MAX_GAME_NAME_LEN or len(island) > MAX_GAME_NAME_LEN:
+                return jsonify({
+                    "ok": False, "success": False, "error": "name_too_long",
+                    "message": f"In-game and island names are at most {MAX_GAME_NAME_LEN} characters.",
+                }), 400
 
         now_iso = datetime.utcnow().isoformat()
         # Clear existing across all candidate alias IDs and replace with new state
