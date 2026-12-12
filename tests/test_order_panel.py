@@ -436,3 +436,12 @@ def test_edit_original_card_retries_without_embed():
     interaction = SimpleNamespace(edit_original_response=edit_original_response)
     asyncio.run(ob._edit_original_card(interaction, "card"))
     assert calls == [{"content", "embed", "view"}, {"view"}]
+
+
+def test_open_again_dm_card():
+    card = _built(lambda: ob.build_open_again_card(55, "https://discord.com/channels/1/55"))
+    texts = [c.content for c in card.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+    assert texts[0].startswith("## 🟢 The Order Bot is open again!\n**Sinta** is taking orders. Head to <#55>")
+    assert _btns(card)["Go to the Order Bot"].url == "https://discord.com/channels/1/55"
+    assert texts[-1].endswith("one-time alert with the 🔔 button")
+    assert not _btns(_built(lambda: ob.build_open_again_card(55)))

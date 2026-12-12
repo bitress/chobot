@@ -1134,6 +1134,17 @@ def build_guide_card() -> discord.ui.LayoutView:
     )
 
 
+def build_open_again_card(channel_id: int, channel_url: str | None = None) -> discord.ui.LayoutView:
+    """The one-time 🔔 DM: the Order Bot takes orders again, with a button to the order channel."""
+    buttons = [discord.ui.Button(label="Go to the Order Bot", emoji="🛒", url=channel_url)] if channel_url else []
+    return _card(
+        "## 🟢 The Order Bot is open again!\n"
+        f"**{_order_island()}** is taking orders. Head to <#{channel_id}> and press **Start Order**.",
+        buttons=buttons,
+        footer=f"{PANEL_FOOTER_TEXT} · You asked for this one-time alert with the 🔔 button",
+    )
+
+
 def _queue_entries(queue_data: Any) -> list[dict]:
     if not isinstance(queue_data, dict):
         return []
@@ -3166,16 +3177,13 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         user_ids = await asyncio.to_thread(_pop_subscribers)
         if not user_ids:
             return
-        embed = _embed(
-            "🟢 The Order Bot is open again!",
-            f"**{_order_island()}** is taking orders. Head to <#{channel_id}> and press **Start Order**.\n"
-            "-# You asked for this one-time alert with the 🔔 button.",
-        )
+        channel = self.bot.get_channel(channel_id)
+        card = build_open_again_card(channel_id, getattr(channel, "jump_url", None))
         sent = 0
         for user_id in user_ids[:NOTIFY_MAX]:
             try:
                 user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-                await user.send(embed=embed)
+                await user.send(view=card)
                 sent += 1
             except discord.HTTPException:
                 pass
