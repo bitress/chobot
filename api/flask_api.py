@@ -8486,9 +8486,6 @@ def api_presence_leave():
     return jsonify({"ok": True, "success": True})
 
 
-FRIENDS_MAX = 200
-
-
 
 
 
@@ -8641,7 +8638,8 @@ def _friend_ids(conn, user_id: str) -> set[str]:
 
 
 def _friend_names(conn, now: int, user_id: str) -> dict[str, str]:
-    """{current username, lowercased: friend's account id}. The site marks roster entries by name."""
+    """{current username, lowercased: friend's account id}. The site no longer offers friends; these
+    lists are kept only so the data export and account deletion still cover them."""
     cards = _member_cards(conn, now, _friend_ids(conn, user_id))
     return {c["username"].lower(): uid for uid, c in cards.items() if c.get("username")}
 
@@ -8650,57 +8648,6 @@ def _auth_user_id(auth_user: dict | None) -> str:
     if not auth_user:
         return ""
     return str(auth_user.get("user_id") or auth_user.get("discord_id") or auth_user.get("id") or "").strip()
-
-
-@app.route("/api/user/friends", methods=["GET", "POST", "DELETE"])
-def api_user_friends():
-    """One-way friends list: residents you follow so their online status is easy to spot."""
-    auth_user = _current_auth_user()
-    user_id = _auth_user_id(auth_user)
-    if not user_id:
-        return jsonify({"ok": False, "error": "Authentication required"}), 401
-
-    now = int(time.time())
-    conn = get_db()
-    try:
-        _ensure_friends_table(conn)
-        if request.method == "GET":
-            return jsonify({"ok": True, "friends": sorted(_friend_names(conn, now, user_id))})
-
-        # The resident's roster id (exact) and/or their username (matched only when unambiguous)
-        data = request.get_json(silent=True) or {}
-        username = str(data.get("username") or request.args.get("username") or "").strip().lower()
-        presence_id = str(data.get("id") or request.args.get("id") or "").strip()
-        if (not username and not presence_id) or len(username) > 64 or len(presence_id) > 64:
-            return jsonify({"ok": False, "error": "A valid username is required"}), 400
-
-        if request.method == "POST":
-            friend_id, _ = _resolve_resident(conn, now, presence_id, username)
-            if not friend_id:
-                return jsonify({"ok": False, "error": "Couldn't find that resident. Try again while they're online."}), 404
-            if friend_id == user_id:
-                return jsonify({"ok": False, "error": "You cannot add yourself"}), 400
-            friends = _friend_ids(conn, user_id)
-            if friend_id not in friends:
-                if len(friends) >= FRIENDS_MAX:
-                    return jsonify({"ok": False, "error": f"Friends list is full ({FRIENDS_MAX})"}), 400
-                conn.run(insert(UserFriend).values(user_id=user_id, friend_user_id=friend_id, created_at=now))
-                conn.commit()
-        else:
-            # A friend who is offline can only be named by their current name, so look in the list first
-            friend_id = _friend_names(conn, now, user_id).get(username) if username else None
-            if not friend_id:
-                friend_id, _ = _resolve_resident(conn, now, presence_id, username)
-            if friend_id:
-                conn.run(delete(UserFriend).where(UserFriend.user_id == user_id,
-                                                  UserFriend.friend_user_id == friend_id))
-                conn.commit()
-        return jsonify({"ok": True, "friends": sorted(_friend_names(conn, now, user_id))})
-    except Exception as exc:
-        logger.warning("[Friends] Error handling friends request: %s", exc)
-        return jsonify({"ok": False, "error": _safe_error(exc)}), 500
-    finally:
-        conn.close()
 
 
 @app.route("/api/presence/online", methods=["GET"])
@@ -8788,13 +8735,6 @@ def api_presence_online():
         # Who is online is for signed-in members only; signed-out visitors get the counts.
         residents = [to_resident(r) for r in people[:PRESENCE_ROSTER_LIMIT]] if signed_in else []
 
-        # Friends are returned in full so one past the roster cap is not missed.
-        friend_ids = _friend_ids(conn, viewer_uid) if signed_in else set()
-        friends_online = [
-            to_resident(r) for r in people
-            if not r.get("is_guest") and str(r.get("user_id") or "") in friend_ids
-        ]
-
         radar = _radar_summary(people)
         if not signed_in:
             radar = redact_radar(radar)
@@ -8809,7 +8749,6 @@ def api_presence_online():
             "roster_truncated": signed_in and radar["totalOnline"] > len(residents),
             "roster_requires_auth": not signed_in,
             "residents": residents,
-            "friends_online": friends_online,
             "radar": radar,
             "traffic": _site_traffic(conn, now),
             "timestamp": now,

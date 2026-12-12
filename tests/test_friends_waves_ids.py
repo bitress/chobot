@@ -1,4 +1,5 @@
-"""Friends and waves are stored by account id, so renames and look-alike names don't break them."""
+"""Waves are stored by account id, so renames and look-alike names don't break them. The friends
+feature is gone from the site; its stored lists are kept for the data export and account deletion."""
 
 import pytest
 
@@ -50,37 +51,10 @@ def _sql(sql, params=()):
         conn.close()
 
 
-def test_friend_is_kept_by_account_through_a_rename(api):
+def test_friends_are_no_longer_served(api):
     api.beat(ALICE)
-    api.beat(BOB)
-    r = api.as_user(ALICE).post("/api/user/friends", json={"username": "bob", "id": api.roster_id(BOB)})
-    assert r.get_json()["friends"] == ["bob"]
-    assert _sql("SELECT user_id, friend_user_id FROM user_friends") == [(ALICE["user_id"], BOB["user_id"])]
-
-    api.beat({**BOB, "username": "robert"})   # Bob renames
-    assert api.as_user(ALICE).get("/api/user/friends").get_json()["friends"] == ["robert"]
-    online = api.as_user(ALICE).get("/api/presence/online").get_json()
-    assert [f["username"] for f in online["friends_online"]] == ["robert"]
-
-    r = api.as_user(ALICE).delete("/api/user/friends", json={"username": "robert"})
-    assert r.get_json()["friends"] == []
-
-
-def test_a_shared_name_needs_the_roster_id(api):
-    api.beat(ALICE)
-    api.beat(BOB)
-    api.beat(BOB2)
-    r = api.as_user(ALICE).post("/api/user/friends", json={"username": "bob"})
-    assert r.status_code == 404   # two "bob"s online: never guess
-    r = api.as_user(ALICE).post("/api/user/friends", json={"username": "bob", "id": api.roster_id(BOB2)})
-    assert r.status_code == 200
-    assert _sql("SELECT friend_user_id FROM user_friends") == [(BOB2["user_id"],)]
-
-
-def test_cannot_friend_yourself(api):
-    api.beat(ALICE)
-    r = api.as_user(ALICE).post("/api/user/friends", json={"username": "alice", "id": api.roster_id(ALICE)})
-    assert r.status_code == 400
+    assert api.as_user(ALICE).get("/api/user/friends").status_code == 404
+    assert "friends_online" not in api.as_user(ALICE).get("/api/presence/online").get_json()
 
 
 def test_wave_and_wave_back_go_by_account_and_tab(api):
@@ -124,7 +98,11 @@ def test_old_friends_table_is_converted(scratch_db, api):
     for name in ("bob", "twin", "ghost"):
         _sql("INSERT INTO user_friends VALUES (%s, %s, 5)", (ALICE["user_id"], name))
 
-    assert api.as_user(ALICE).get("/api/user/friends").get_json()["friends"] == ["bob"]
+    conn = connect_db()
+    try:
+        assert sorted(api.mod._friend_names(conn, 0, ALICE["user_id"])) == ["bob"]
+    finally:
+        conn.close()
     # "twin" is two accounts and "ghost" none: both stay behind in the legacy table
     assert _sql("SELECT friend_user_id, created_at FROM user_friends") == [(BOB["user_id"], 5)]
     assert len(_sql("SELECT * FROM user_friends_legacy")) == 3
