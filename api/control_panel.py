@@ -1099,7 +1099,7 @@ def _role_check_like_logger(
             ign_opts, island_opts = parse_member_nick(display_name)
             if ign_opts and island_opts:
                 return "nickname_mismatch", {
-                    "reason": f"Nickname does not match {ign} | {origin.title()} (matched via {found_via})",
+                    "reason": f"Nickname does not match {ign} | {origin} (matched via {found_via})",
                     "member": member,
                 }
             return "nickname_format", {
@@ -1119,7 +1119,11 @@ def _announce_web_verdict(conn, flight: dict, verdict: str, detail: dict, user_i
     try:
         member = detail.get("member") or {}
         if LOGGER_VERDICT_KIND.get(verdict) == "verified" and member.get("kind") == "website":
-            flight_discord.post_verified_website_flight(flight, member.get("name") or "", detail.get("subs") or [])
+            flight_discord.post_verified_website_flight(
+                flight, member.get("name") or "", detail.get("subs") or [],
+                providers=member.get("providers"), member_id=member.get("id"),
+                found_via=detail.get("found_via"), reveal=detail.get("dodo_reveal"),
+            )
         elif LOGGER_VERDICT_KIND.get(verdict) == "verified":
             member_name, has_access, island_subs = member.get("name"), False, []
             if str(user_id or "").isdigit():
@@ -1133,7 +1137,8 @@ def _announce_web_verdict(conn, flight: dict, verdict: str, detail: dict, user_i
                     island_subs = sorted(roles & {str(r) for r in required if str(r).isdigit()})
                 except Exception:
                     pass
-            flight_discord.post_verified_flight(flight, str(user_id or ""), member_name or "", has_access, island_subs)
+            flight_discord.post_verified_flight(flight, str(user_id or ""), member_name or "", has_access, island_subs,
+                                                found_via=detail.get("found_via"), reveal=detail.get("dodo_reveal"))
         else:
             message = flight_discord.post_flight_alert(flight, verdict, detail)
             if message and message.get("id"):

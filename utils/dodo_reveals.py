@@ -90,6 +90,9 @@ def reveal_status(
         if uid and uid in mine:
             if out["by_traveler"] is None:
                 out["by_traveler"] = entry
+            elif not out["by_traveler"]["message_url"] and entry["message_url"]:
+                # Reveals within the webhook's debounce have no message: link their earlier one
+                out["by_traveler"]["message_url"] = entry["message_url"]
             continue
         if ign and uid not in seen_others and ign_matches_dodo_reveal(ign, username, nickname):
             seen_others.add(uid)

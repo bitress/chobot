@@ -18,7 +18,8 @@ from typing import Any
 
 from utils.config import Config
 from utils.discord_http import json_request
-from utils.helpers import clean_text
+from utils.helpers import clean_text, pretty_name
+from utils import verified_flight_card as vfc
 
 logger = logging.getLogger("FlightDiscord")
 
@@ -147,7 +148,7 @@ def island_channel_link(destination: str) -> str:
         name = clean_text(ch.get("name") or "")
         if ch.get("type") == 0 and island and (name == island or island in name):
             return f"<#{ch['id']}>"
-    return (destination or "Unknown").title()
+    return pretty_name(destination or "Unknown")
 
 
 def _user_label(user_id: Any, name: str | None = None) -> str:
@@ -290,62 +291,55 @@ TRAVELER_ACTION_COMPONENTS = [
         _button("Note", 2, "fl_note", _emoji("Cho_Notes", "1474311464688029817")),
     ]},
 ]
-VERIFIED_FLAG_COMPONENTS = [
-    {"type": 1, "components": [{"type": 2, "label": "Flag", "style": 2, "custom_id": "fl_flag_verified", "emoji": {"name": "\U0001f6a9"}}]},
-]
+def _visit_reveal(visit: dict, member_id: Any, status: dict | None) -> dict | None:
+    """Who revealed the destination's Dodo code before this flight (utils/dodo_reveals.py)."""
+    if status:
+        return status
+    try:
+        from utils.dodo_reveals import reveal_status
+        return reveal_status(visit["destination"], int(visit["timestamp"]),
+                             member_id=str(member_id) if member_id else None, ign=visit["ign"])
+    except Exception as exc:
+        logger.debug("[FlightDiscord] Reveal lookup skipped for visit %s: %s", visit.get("id"), exc)
+        return None
 
 
-def post_verified_flight(visit: dict, member_id: str, member_name: str, has_access: bool, sub_role_ids: list[str]) -> str | None:
-    """The logger's 'Verified Flight' post in #xlog-verbose."""
-    lines = [f"Member Linked: {_user_label(member_id, member_name)}"]
-    if has_access:
-        lines.append(f"{EMOJI_STAR} **Has Island Access?** Yes")
-        if sub_role_ids:
-            lines.append(f"{EMOJI_HEART} **Subscription(s):**\n> " + "\n> ".join(f"<@&{r}>" for r in sub_role_ids))
-        else:
-            lines.append(f"{EMOJI_WARNING} **Subscription(s):**\n> None detected for this island.")
-    else:
-        lines.append(f"{EMOJI_WARNING} **No Island Access Role**")
-    lines.append("\nLog details matched with a member.")
-    embed = {
-        "title": f"{EMOJI_CHECK} Verified Flight",
-        "description": "\n".join(lines),
-        "color": COLOR_SUCCESS,
-        "fields": [
-            {"name": "IGN", "value": f"```yaml\n{visit['ign']}```", "inline": True},
-            {"name": "Island Name", "value": f"```yaml\n{(visit['origin_island'] or '?').title()}```", "inline": True},
-            {"name": "Destination", "value": island_channel_link(visit["destination"]), "inline": True},
-            {"name": "Visit ID", "value": f"`#{visit['id']}`", "inline": True},
-        ],
-        "image": {"url": Config.FOOTER_LINE},
-        "footer": _footer("Chopaeng Camp™ • Match Log (website check)"),
-        "timestamp": datetime.fromtimestamp(visit["timestamp"], tz=timezone.utc).isoformat(),
-    }
-    return message_url(_send(Config.XLOG_VERBOSE_CHANNEL_ID, {"embeds": [embed], "components": VERIFIED_FLAG_COMPONENTS}))
+def _post_card(visit: dict, who: str, subs: str, *, member_id: Any, found_via: str | None,
+               reveal: dict | None, access_warning: str | None = None) -> str | None:
+    """A 'Verified Flight' card (utils/verified_flight_card.py, the same one the bot posts) in #xlog-verbose."""
+    ts = int(visit["timestamp"])
+    status = _visit_reveal(visit, member_id, reveal)
+    standing = ((status or {}).get("by_traveler") or {}).get("message_url")
+    card = vfc.build_card(
+        who=who, subs=subs, access_warning=access_warning,
+        ign=visit["ign"], island=visit.get("origin_island") or "?",
+        destination=island_channel_link(visit["destination"]),
+        flight_ts=ts, visit_id=visit.get("id"), via=found_via,
+        dodo=vfc.dodo_lines(status, ts) if status else [],
+        footer_label="Match Log (website check)",
+        message_url=standing,
+    )
+    return message_url(_send(Config.XLOG_VERBOSE_CHANNEL_ID, vfc.card_payload(card)))
 
 
-def post_verified_website_flight(visit: dict, account_name: str, tiers: list[str]) -> str | None:
-    """'Verified Flight' in #xlog-verbose for a website account that is not in the server."""
-    lines = [
-        f"Website Account: **{account_name or 'Unknown'}** (not in the Discord server)",
-        f"{EMOJI_HEART} **Subscription(s):** {', '.join(tiers) or 'None'}",
-        "\nLog details matched a website account.",
-    ]
-    embed = {
-        "title": f"{EMOJI_CHECK} Verified Flight",
-        "description": "\n".join(lines),
-        "color": COLOR_SUCCESS,
-        "fields": [
-            {"name": "IGN", "value": f"```yaml\n{visit['ign']}```", "inline": True},
-            {"name": "Island Name", "value": f"```yaml\n{(visit['origin_island'] or '?').title()}```", "inline": True},
-            {"name": "Destination", "value": island_channel_link(visit["destination"]), "inline": True},
-            {"name": "Visit ID", "value": f"`#{visit['id']}`", "inline": True},
-        ],
-        "image": {"url": Config.FOOTER_LINE},
-        "footer": _footer("Chopaeng Camp™ • Match Log (website check)"),
-        "timestamp": datetime.fromtimestamp(visit["timestamp"], tz=timezone.utc).isoformat(),
-    }
-    return message_url(_send(Config.XLOG_VERBOSE_CHANNEL_ID, {"embeds": [embed]}))
+def post_verified_flight(visit: dict, member_id: str, member_name: str, has_access: bool, sub_role_ids: list[str],
+                         *, found_via: str | None = None, reveal: dict | None = None) -> str | None:
+    """The logger's 'Verified Flight' card in #xlog-verbose."""
+    subs = vfc.subs_line(
+        [f"<@&{r}>" for r in sub_role_ids],
+        none_note=f"{vfc.EMOJI_WARN} none detected for this island" if has_access else "none",
+    )
+    warning = f"{vfc.EMOJI_WARN} **No Island Access Role**" if not has_access and not sub_role_ids else None
+    return _post_card(visit, vfc.member_who(member_name, member_id if str(member_id or "").isdigit() else None),
+                      subs, member_id=member_id, found_via=found_via, reveal=reveal, access_warning=warning)
+
+
+def post_verified_website_flight(visit: dict, account_name: str, tiers: list[str], *,
+                                 providers: list[str] | None = None, member_id: str | None = None,
+                                 found_via: str | None = None, reveal: dict | None = None) -> str | None:
+    """'Verified Flight' card in #xlog-verbose for a website account that is not in the server."""
+    return _post_card(visit, vfc.website_who(account_name, providers), vfc.subs_line(list(tiers)),
+                      member_id=member_id, found_via=found_via, reveal=reveal)
 
 
 def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
@@ -371,8 +365,8 @@ def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
         body = f"{detail.get('reason') or 'Flagged for review'}\nUse the buttons below to take action."
     fields = [
         {"name": "Traveler (IGN)", "value": f"```yaml\n{visit['ign']}```", "inline": True},
-        {"name": "Origin Island", "value": f"```yaml\n{(visit['origin_island'] or '?').title()}```", "inline": True},
-        {"name": "Destination", "value": f"```yaml\n{visit['destination'].title()}```", "inline": True},
+        {"name": "Origin Island", "value": f"```yaml\n{visit['origin_island'] or '?'}```", "inline": True},
+        {"name": "Destination", "value": f"```yaml\n{visit['destination']}```", "inline": True},
     ]
     if detail.get("member"):
         member = detail["member"]

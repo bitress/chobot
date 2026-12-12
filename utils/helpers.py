@@ -49,6 +49,18 @@ def normalize_text(s: str) -> str:
     return s
 
 
+def pretty_name(text: str) -> str:
+    """Capitalise a name for display without str.title()'s mangling.
+
+    str.title() turns "lou's land" into "Lou'S Land" and "DIY" into "Diy". Names that
+    already carry capitals (as the game log spelled them) are returned untouched.
+    """
+    text = str(text or "").strip()
+    if any(c.isupper() for c in text):
+        return text
+    return " ".join(w[:1].upper() + w[1:] for w in text.split(" "))
+
+
 def clean_text(text: str) -> str:
     """Cached wrapper: island/IGN matching calls this thousands of times per request on the same
     few dozen names, and the Unicode normalisation below is the expensive part."""

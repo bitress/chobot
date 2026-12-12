@@ -34,7 +34,7 @@ from utils.db_core import insert_ignore
 from utils.db_models import (
     CommandClaim, CommunityLoadout, Island, IslandStatusPanel, OrderBotQueue, PocketBundle, SharedPocket,
 )
-from utils.helpers import normalize_text, get_best_suggestions, clean_text
+from utils.helpers import normalize_text, get_best_suggestions, clean_text, pretty_name
 from utils.island_access import configured_subscription_role_ids, is_mod, resolved_island_required_roles
 from utils.nookipedia import NookipediaClient
 from utils.acnh_catalog import ACNHCatalog
@@ -569,18 +569,6 @@ def is_admin_only():
         raise commands.CheckFailure("You must be an administrator to use this command.")
 
     return commands.check(predicate)
-
-def pretty_name(text: str) -> str:
-    """Capitalise a name for display without str.title()'s mangling.
-
-    str.title() turns "nook's" into "Nook'S" and "DIY" into "Diy". Names that
-    already carry capitals (catalog display names) are returned untouched.
-    """
-    text = str(text or "").strip()
-    if any(c.isupper() for c in text):
-        return text
-    return " ".join(w[:1].upper() + w[1:] for w in text.split(" "))
-
 
 def hey_line(user_id: int, private: bool, tail: str = "...") -> str | None:
     """Mention line for public find replies.

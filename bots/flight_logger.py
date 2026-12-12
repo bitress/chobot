@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ui import View, UserSelect, Select, button
 from utils.config import Config
-from bots.cogs.dropbot.ui_base import _v2
+from bots.cogs.dropbot.ui_base import _card_container, _component_texts, _menu_rows, _v2, MenuCard
 from sqlalchemy import and_, case, delete, func, insert, literal, or_, select, update
 
 from utils.database import connect_async_db
@@ -40,7 +40,8 @@ def _recent_reveals(island_clean: str, since: int, *columns):
     """The latest 40 Dodo reveals for an island since `since`."""
     return (select(*columns).where(RV.c.island_clean == island_clean, RV.c.created_at >= since)
             .order_by(RV.c.created_at.desc()).limit(40))
-from utils.helpers import clean_text
+from utils.helpers import clean_text, pretty_name
+from utils import verified_flight_card as vfc
 from utils import island_access
 from utils.identity_events import (
     WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_IGN_SETUP,
@@ -579,12 +580,12 @@ def _flight_flag_headline(verdict: str, detail: dict, who: str, ign: str, island
         )
     if verdict == "island_unconfirmed":
         return (
-            f"### {warn} Island Not Confirmed\n{who} by in-game name only: **{ign}** from **{island.title()}** "
+            f"### {warn} Island Not Confirmed\n{who} by in-game name only: **{ign}** from **{island}** "
             "isn't one of their saved characters. Check it's really them.\n"
         )
     if verdict == "dodo_not_revealed":
         return (
-            f"### {warn} Dodo Code Not Revealed\n{who}, but **{ign}** from **{island.title()}** doesn't match "
+            f"### {warn} Dodo Code Not Revealed\n{who}, but **{ign}** from **{island}** doesn't match "
             "their nickname and they didn't reveal the Dodo code themselves. Was it shared with them?\n"
         )
     return f"### {warn} Flagged Flight\n{who}.\n{detail.get('reason') or ''}\n"
@@ -1998,12 +1999,15 @@ class VerifiedFlightFlagView(discord.ui.View):
     async def _execute_flag(self, interaction: discord.Interaction, xlog_message: discord.Message):
         """Execute the flag action: create alert and update xlog message. Also flag for xlog if multiple IGNs/islands and multiple subscriptions."""
         embed = xlog_message.embeds[0] if xlog_message.embeds else None
-        ign = self.ign or self._extract_field(embed, "IGN")
-        island = None
+        # Components V2 card (utils/verified_flight_card.py): the state is in its text
+        card_texts = _component_texts(xlog_message.components) if _is_v2(xlog_message) else []
+        card = vfc.card_state(card_texts) if card_texts else {}
+        ign = self.ign or card.get("ign") or self._extract_field(embed, "IGN")
+        island = card.get("island")
         if embed:
             island = self._extract_field(embed, "Island Name") or self._extract_field(embed, "Origin Island")
-        destination_display = self._extract_field(embed, "Destination") if embed else "Unknown"
-        visit_id = self.visit_id
+        destination_display = card.get("destination") or (self._extract_field(embed, "Destination") if embed else "Unknown")
+        visit_id = self.visit_id or card.get("visit_id")
         if not visit_id and embed:
             for field in embed.fields:
                 if field.name == "Visit ID":
@@ -2011,7 +2015,7 @@ class VerifiedFlightFlagView(discord.ui.View):
                     if m:
                         visit_id = int(m.group(1))
                         break
-        msg_url = self.message_url
+        msg_url = self.message_url or _component_link_url(xlog_message.components, vfc.STANDING_LABEL)
         if not msg_url and embed and embed.description:
             m = re.search(r'\[.*?\]\((https?://[^)]+)\)', embed.description)
             if m:
@@ -2022,7 +2026,9 @@ class VerifiedFlightFlagView(discord.ui.View):
         debug_info = None
         guild = self.bot.get_guild(Config.GUILD_ID) if self.bot else None
         traveler_member = None
-        if guild and embed and embed.description:
+        if guild and card.get("member_id"):
+            traveler_member = await self._resolve_member(guild, card["member_id"])
+        elif guild and embed and embed.description:
             # Prefer resolving the linked traveler from the verbose-xlog embed.
             # (The interaction user is the mod clicking the button, not the traveler.)
             m = re.search(r"<@!?(?P<uid>\d+)>", embed.description)
@@ -2037,10 +2043,23 @@ class VerifiedFlightFlagView(discord.ui.View):
                 async with connect_async_db() as db:
                     cur = await db.run(select(V.c.user_id).where(V.c.id == visit_id).limit(1))
                     row = await cur.fetchone()
-                if row and row[0]:
+                if row and str(row[0] or "").isdigit():
                     traveler_member = await self._resolve_member(guild, int(row[0]))
             except Exception:
                 traveler_member = None
+
+        # The verdict detail names the traveler; a website account (not in the server) must stay
+        # one after the flag, so the alert's Kick / Ban go to the website instead of Discord.
+        prior_detail: dict = {}
+        if visit_id is not None:
+            try:
+                async with connect_async_db() as db:
+                    cur = await db.run(select(V.c.logger_detail).where(V.c.id == visit_id).limit(1))
+                    row = await cur.fetchone()
+                prior_detail = json.loads(row[0]) if row and row[0] else {}
+            except Exception as exc:
+                logger.debug(f"[FLAG] Could not read the verdict of visit #{visit_id}: {exc}")
+        website_member = prior_detail.get("member") if (prior_detail.get("member") or {}).get("kind") == "website" else None
 
         # If we cannot reliably resolve the traveler, leave `traveler_member` as None.
         # Do NOT fall back to the moderator who clicked the button; that causes false positives.
@@ -2078,14 +2097,19 @@ class VerifiedFlightFlagView(discord.ui.View):
                 description=(
                     f"### {Config.EMOJI_FAIL} Flight Flagged for Review\n"
                     f"A verified flight was manually flagged by {_format_user_for_embed(interaction.user)}.\n"
-                    f"Use the buttons below to take action."
+                    + (
+                        f"Website account **{website_member.get('name') or website_member.get('id')}** is not in the "
+                        "server, so there is no DM: use the buttons below (Kick is applied as a 24h timeout). "
+                        "They see the action on the website."
+                        if website_member else "Use the buttons below to take action."
+                    )
                 ),
                 color=COLOR_INVESTIGATION,
                 timestamp=discord.utils.utcnow(),
             )
             alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign or 'Unknown'}```", inline=True)
             if island:
-                alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+                alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
             alert_embed.add_field(name="Destination", value=destination_display or "Unknown", inline=True)
             alert_embed.add_field(name="Flagged", value=f"<t:{alert_ts}:R>", inline=True)
             alert_embed.add_field(name="Status", value="<:Cho_Investigate:1474310726381338666> **PENDING REVIEW**", inline=True)
@@ -2120,6 +2144,7 @@ class VerifiedFlightFlagView(discord.ui.View):
                 visit_id,
                 "flagged_by_mod",
                 {
+                    **{k: prior_detail[k] for k in _FLAG_KEEPS_DETAIL if k in prior_detail},
                     "reason": "Flagged for review by a moderator"
                     + (" (multiple IGNs/subscriptions)" if flagged_for_multi else ""),
                     "flagged_by": interaction.user.display_name,
@@ -2128,6 +2153,18 @@ class VerifiedFlightFlagView(discord.ui.View):
             )
 
         # --- Update the xlog message: mark as flagged, swap button for link ---
+        flag_line = f"{vfc.EMOJI_FLAG} **Flagged** by {_format_user_for_embed(interaction.user)} <t:{int(discord.utils.utcnow().timestamp())}:R>"
+        if card_texts:
+            header, blocks, footer = vfc.flagged_texts(card_texts, flag_line)
+            links = [(vfc.STANDING_LABEL, msg_url)] if msg_url else []
+            if alert_msg:
+                links.append((vfc.ALERT_LABEL, alert_msg.jump_url))
+            flagged = vfc.FlightCard(header, blocks, footer, color=COLOR_INVESTIGATION, flag=False, links=links)
+            try:
+                await xlog_message.edit(view=_flight_card_layout(flagged), allowed_mentions=discord.AllowedMentions.none())
+            except (discord.NotFound, discord.HTTPException):
+                logger.debug("[FLAG] Could not update the xlog card, but the alert was created in the flight log")
+            return
         try:
             if embed:
                 embed.color = COLOR_INVESTIGATION
@@ -2159,7 +2196,10 @@ class VerifiedFlightFlagView(discord.ui.View):
 
         try:
             embed = interaction.message.embeds[0] if interaction.message.embeds else None
-            ign = self.ign or (self._extract_field(embed, "IGN") if embed else None) or "Unknown"
+            ign = self.ign or (self._extract_field(embed, "IGN") if embed else None)
+            if not ign and _is_v2(interaction.message):
+                ign = vfc.card_state(_component_texts(interaction.message.components)).get("ign")
+            ign = ign or "Unknown"
 
             # Show confirmation dialog
             confirm_view = FlagConfirmView(self, ign, interaction.message)
@@ -2167,6 +2207,41 @@ class VerifiedFlightFlagView(discord.ui.View):
         except Exception as e:
             logger.error(f"[FLAG] Error in flag_action: {e}", exc_info=True)
             await interaction.followup.send(**_v2(interaction, content=f"Error: {e}"), ephemeral=True)
+
+# What a manual flag keeps from the visit's previous verdict detail (who the traveler is, how they
+# were matched, the Dodo reveal): the dashboard and the alert's buttons read them.
+_FLAG_KEEPS_DETAIL = ("member", "found_via", "matched_from", "subs", "dodo_reveal", "dodo_channel")
+
+
+def _is_v2(message) -> bool:
+    flags = getattr(message, "flags", None)
+    return bool(getattr(flags, "components_v2", False))
+
+
+def _component_link_url(components, label: str) -> str | None:
+    """The URL of the link button labelled `label`, through containers and action rows."""
+    for comp in components or ():
+        if getattr(comp, "label", None) == label and getattr(comp, "url", None):
+            return comp.url
+        found = _component_link_url(getattr(comp, "children", None), label)
+        if found:
+            return found
+    return None
+
+
+def _flight_card_layout(card: "vfc.FlightCard", bot=None) -> discord.ui.LayoutView:
+    """A match-log card (utils/verified_flight_card.py) as one Components V2 card. The Flag button is
+    the persistent VerifiedFlightFlagView's own (custom_id fl_flag_verified), so it keeps working
+    after a restart; the links follow it in the same row."""
+    buttons = VerifiedFlightFlagView(bot=bot) if card.flag else discord.ui.View(timeout=None)
+    for label, url in card.links:
+        buttons.add_item(discord.ui.Button(label=label, url=url, style=discord.ButtonStyle.link))
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(_card_container(
+        MenuCard((card.header, *card.blocks), card.color, footer=card.footer), _menu_rows(buttons),
+    ))
+    return layout
+
 
 class ProfileTimelineView(discord.ui.View):
     def __init__(self, timeline: list, base_embed: discord.Embed, items_per_page: int = 5):
@@ -3119,7 +3194,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
             alert_embed.add_field(name="Destination", value=destination or "Unknown", inline=True)
             if identity_summary:
                 alert_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3174,7 +3249,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             xlog_embed.add_field(name="IGN", value=f"```yaml\n{ign}```", inline=True)
-            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
+            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island}```", inline=True)
             xlog_embed.add_field(name="Destination", value=self.get_island_channel_link(destination), inline=True)
             if identity_summary:
                 xlog_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3242,7 +3317,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
             alert_embed.add_field(name="Destination", value=destination_link, inline=True)
             if identity_summary:
                 alert_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3282,7 +3357,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             xlog_embed.add_field(name="IGN", value=f"```yaml\n{ign}```", inline=True)
-            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
+            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island}```", inline=True)
             xlog_embed.add_field(name="Destination", value=destination_link, inline=True)
             if identity_summary:
                 xlog_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3332,9 +3407,9 @@ class FlightLoggerCog(commands.Cog):
             title = "Invalid Nickname Format"
             problem = "their nickname is not `IGN | Island`, so it could not be checked"
         else:
-            reason_text = f"Nickname does not match {ign} | {island.title()} (matched via {source_label})"
+            reason_text = f"Nickname does not match {ign} | {island} (matched via {source_label})"
             title = "Nickname Doesn't Match Flight"
-            problem = f"their nickname does not name `{ign} | {island.title()}`"
+            problem = f"their nickname does not name `{ign} | {island}`"
         await self.set_visit_verdict(
             visit_id,
             "nickname_format" if bad_format else "nickname_mismatch",
@@ -3363,7 +3438,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
             alert_embed.add_field(name="Destination", value=destination_link, inline=True)
             if visit_id:
                 alert_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
@@ -3400,7 +3475,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             xlog_embed.add_field(name="IGN", value=f"```yaml\n{ign}```", inline=True)
-            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
+            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island}```", inline=True)
             xlog_embed.add_field(name="Destination", value=destination_link, inline=True)
             if dodo_req is not None:
                 xlog_embed.add_field(name="Dodo Requested", value=dodo_req['channel'].mention, inline=True)
@@ -3424,19 +3499,32 @@ class FlightLoggerCog(commands.Cog):
         """'Dodo Code' field: revealed by the traveler, by someone whose name matches the IGN, or
         nobody (utils/dodo_reveals.py). Also saved on the visit for the dashboard."""
         try:
-            from utils.dodo_reveals import reveal_line, reveal_status
-            ts = int(timestamp.timestamp()) if hasattr(timestamp, "timestamp") else int(timestamp or time.time())
+            from utils.dodo_reveals import reveal_line
             if status is None:
-                status = await asyncio.to_thread(
-                    reveal_status, destination, ts, member_id=str(member_id) if member_id else None, ign=ign,
-                )
-            line = reveal_line(status, traveler_known=bool(member_id))
+                status = await self._dodo_reveal_status(destination, timestamp, ign, member_id, visit_id)
+            elif visit_id and status.get("checked"):
+                await self.merge_visit_detail(visit_id, dodo_reveal=status)
+            line = reveal_line(status, traveler_known=bool(member_id)) if status else None
             if line:
                 embed.add_field(name="Dodo Code", value=line[:1024], inline=False)
-            if visit_id and status.get("checked"):
-                await self.merge_visit_detail(visit_id, dodo_reveal=status)
         except Exception as exc:
             logger.debug(f"[FLIGHT] Dodo reveal field skipped for {ign}: {exc}")
+
+    async def _dodo_reveal_status(self, destination, timestamp, ign, member_id=None, visit_id=None) -> dict | None:
+        """Who revealed the destination's Dodo code before this flight (utils/dodo_reveals.py), saved
+        on the visit for the dashboard. None when it couldn't be looked up."""
+        try:
+            from utils.dodo_reveals import reveal_status
+            ts = int(timestamp.timestamp()) if hasattr(timestamp, "timestamp") else int(timestamp or time.time())
+            status = await asyncio.to_thread(
+                reveal_status, destination, ts, member_id=str(member_id) if member_id else None, ign=ign,
+            )
+            if visit_id and status.get("checked"):
+                await self.merge_visit_detail(visit_id, dodo_reveal=status)
+            return status
+        except Exception as exc:
+            logger.debug(f"[FLIGHT] Dodo reveal lookup skipped for {ign}: {exc}")
+            return None
 
     async def _trigger_member_flight_flag(self, ign, island, destination, member, visit_id, verdict, detail, message_url, timestamp):
         """Alert for the shared flight flags (utils/website_identity.member_flight_flag) on a
@@ -3460,7 +3548,7 @@ class FlightLoggerCog(commands.Cog):
             timestamp=timestamp,
         )
         alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-        alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+        alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
         alert_embed.add_field(name="Destination", value=destination_link, inline=True)
         if visit_id:
             alert_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
@@ -3528,7 +3616,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+            alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
             alert_embed.add_field(name="Destination", value=destination_link, inline=True)
             if identity_summary:
                 alert_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3578,7 +3666,7 @@ class FlightLoggerCog(commands.Cog):
                 timestamp=timestamp,
             )
             xlog_embed.add_field(name="IGN", value=f"```yaml\n{ign}```", inline=True)
-            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
+            xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island}```", inline=True)
             xlog_embed.add_field(name="Destination", value=destination_link, inline=True)
             if identity_summary:
                 xlog_embed.add_field(name="Recent Identity Activity", value=identity_summary, inline=False)
@@ -3643,7 +3731,7 @@ class FlightLoggerCog(commands.Cog):
             who = f"🌐 **{account_label(account) if account else report['name']}** (`{rid}`, website account)"
         strangers = report["strangers"]
         lines = [
-            f"**{f['ign']}** from {(f['origin'] or '?').title()} → **{(f['destination'] or '?').title()}** "
+            f"**{f['ign']}** from {(f['origin'] or '?')} → **{pretty_name(f['destination'] or '?')}** "
             f"<t:{f['timestamp']}:R> · `#{f['visit_id']}`"
             for f in strangers[:10]
         ]
@@ -3923,11 +4011,11 @@ class FlightLoggerCog(commands.Cog):
         """Get channel link with robust fallback search"""
         island_clean = clean_text(island_name)
         if not island_clean:
-            return island_name.title()
+            return pretty_name(island_name)
         cid = self._resolve_island_channel_id(island_name)
         if cid:
             return f"<#{cid}>"
-        return island_name.title()
+        return pretty_name(island_name)
 
     def get_island_channel_browser_url(self, destination: str) -> str | None:
         """Open in browser: https://discord.com/channels/GUILD/CHANNEL"""
@@ -4328,12 +4416,18 @@ class FlightLoggerCog(commands.Cog):
         await self.set_visit_verdict(visit_id, verdict, detail)
 
         name = account_label(account)
-        signs_in = " / ".join(p.title() for p in (detail.get("member") or {}).get("providers") or []) or "website"
+        providers = (detail.get("member") or {}).get("providers") or []
+        signs_in = " / ".join(p.title() for p in providers) or "website"
         member_line = f"**{name}** ({signs_in} login · not in the Discord server)"
         tiers_text = ", ".join(detail.get("subs") or []) or "None"
         destination_link = self.get_island_channel_link(destination)
-        source = {"saved_character": "saved character", "dodo_reveal": "Dodo reveal"}.get(found_via, found_via)
         logger.info(f"[FLIGHT] Website account match: {ign} -> {account.get('user_id')} ({verdict}, via {found_via})")
+        reveal = await self._dodo_reveal_status(destination, now, ign, account.get("user_id"), visit_id)
+        if not message_url:
+            # The flight came straight from SysBot (no channel message) and the reveal lookup by IGN
+            # missed: website accounts reveal under their username, and a saved-character match
+            # never looks. Their own reveal, found by account ID, is the flight's standing.
+            message_url = ((reveal or {}).get("by_traveler") or {}).get("message_url")
 
         alert_msg = None
         if not verified:
@@ -4358,7 +4452,7 @@ class FlightLoggerCog(commands.Cog):
                     timestamp=now,
                 )
                 alert_embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-                alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+                alert_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
                 alert_embed.add_field(name="Destination", value=destination_link, inline=True)
                 alert_embed.add_field(name="Detected", value=f"<t:{int(now.timestamp())}:R>", inline=True)
                 alert_embed.add_field(name="Status", value="<:Cho_Investigate:1474310726381338666> **PENDING REVIEW**", inline=True)
@@ -4366,42 +4460,25 @@ class FlightLoggerCog(commands.Cog):
                     alert_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
                 alert_embed.set_image(url=Config.FOOTER_LINE)
                 alert_embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
-                await self._add_dodo_reveal_field(alert_embed, destination, now, ign, account.get("user_id"), visit_id)
+                await self._add_dodo_reveal_field(alert_embed, destination, now, ign, account.get("user_id"), visit_id,
+                                                  status=reveal)
                 alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
                 await self.set_visit_alert(visit_id, alert_msg)
 
         xlog_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
         if not xlog_channel:
             return
-        desc_lines = []
-        if message_url:
-            preview = (message_content or "View original message").strip()
-            desc_lines.append(f"[{preview[:97] + '...' if len(preview) > 100 else preview}]({message_url})")
-        desc_lines.append(f"Website Account: {member_line}")
-        desc_lines.append(f"<a:heartside:784055539881214002> **Subscription(s):** {tiers_text}")
-        if verified:
-            desc_lines.append(f"\nLog details matched a website account via {source}.")
-        else:
-            desc_lines.append(f"\n**Auto-Flag:** {detail.get('reason')}")
-        xlog_embed = discord.Embed(
-            title="<:Cho_Check:1456715827213504593> Verified Flight" if verified else "Flagged Flight",
-            description="\n".join(desc_lines),
-            color=COLOR_SUCCESS if verified else COLOR_INVESTIGATION,
-            timestamp=now,
+        flight_ts = int(now.timestamp())
+        card = vfc.build_card(
+            who=vfc.website_who(name, providers),
+            subs=vfc.subs_line(list(detail.get("subs") or [])),
+            ign=ign, island=island, destination=destination_link, flight_ts=flight_ts, visit_id=visit_id,
+            via=found_via, verified=verified,
+            dodo=vfc.dodo_lines(reveal, flight_ts) if reveal else [],
+            auto_flag_reason=None if verified else detail.get("reason"),
+            message_url=message_url, alert_url=alert_msg.jump_url if alert_msg else None,
         )
-        xlog_embed.add_field(name="IGN", value=f"```yaml\n{ign}```", inline=True)
-        xlog_embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
-        xlog_embed.add_field(name="Destination", value=destination_link, inline=True)
-        if visit_id:
-            xlog_embed.add_field(name="Visit ID", value=f"`#{visit_id}`", inline=True)
-        xlog_embed.set_image(url=Config.FOOTER_LINE)
-        xlog_embed.set_footer(text="Chopaeng Camp™ • Match Log", icon_url=guild_icon)
-        xlog_view = discord.ui.View()
-        if message_url:
-            xlog_view.add_item(discord.ui.Button(label="View Flight Standing", url=message_url, style=discord.ButtonStyle.link))
-        if alert_msg:
-            xlog_view.add_item(discord.ui.Button(label="View Alert", url=alert_msg.jump_url, style=discord.ButtonStyle.link))
-        await xlog_channel.send(embed=xlog_embed, view=xlog_view)
+        await xlog_channel.send(view=_flight_card_layout(card, self.bot), allowed_mentions=discord.AllowedMentions.none())
 
     async def log_result(self, found_members, status, ign, island, destination, timestamp=None, island_type: str = 'sub', message_url=None, message_content=None, match_source=None):
         if status == "JOINING" and not is_valid_origin_island(island):
@@ -4485,17 +4562,8 @@ class FlightLoggerCog(commands.Cog):
 
             # Post authorized-traveler log to the xlog channel.
             xlog_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
-            guild_icon = guild.icon.url if guild and guild.icon else None
             member_line = "\n".join(_format_user_for_embed(m) for m in found_members)
             destination_link = self.get_island_channel_link(destination)
-
-            desc_lines = []
-            if message_url:
-                content_preview = message_content.strip() if message_content else "View original message"
-                if len(content_preview) > 100:
-                    content_preview = content_preview[:97] + "..."
-                desc_lines.append(f"[{content_preview}]({message_url})")
-            desc_lines.append(f"Member Linked: {member_line}")
 
             # Add roles/subscription info for the matched member
             member = found_members[0]
@@ -4632,88 +4700,59 @@ class FlightLoggerCog(commands.Cog):
                 )
                 return
 
-            # Design: Use a block with emoji and clear separation
-            # A subscription opens the island on its own, so subs are always listed; the
-            # Island Access role (rules accepted) is shown separately, not as a gate.
-            if has_access:
-                desc_lines.append(
-                    f"<a:starpink:784055540321091584> **Has Island Access?** Yes"
-                )
-            elif not current_island_subs and not linked_subs:
-                desc_lines.append(
-                    f"<a:CampWarning:1172346431542140961> **No Island Access Role**"
-                )
-
+            # A subscription opens the island on its own, so the Island Access role (rules
+            # accepted) only shows when it's missing and nothing else opens the island.
             if linked_subs:
-                desc_lines.append(
-                    f"<a:heartside:784055539881214002> **Subscription(s) linked on the website:**\n> "
-                    + "\n> ".join(linked_subs)
+                subs = vfc.subs_line(linked_subs, linked=True)
+            else:
+                subs = vfc.subs_line(
+                    [r.mention for r in current_island_subs],
+                    none_note=f"{vfc.EMOJI_WARN} none detected for this island" if has_access else "none",
                 )
-            if current_island_subs:
-                sub_lines = [r.mention for r in current_island_subs]
-                desc_lines.append(
-                    f"<a:heartside:784055539881214002> **Subscription(s):**\n> " + "\n> ".join(sub_lines)
-                )
-            elif has_access and not linked_subs:
-                desc_lines.append(
-                    f"<a:CampWarning:1172346431542140961> **Subscription(s):**\n> None detected for this island."
-                )
-
-            if other_subs:
-                other_lines = [r.mention for r in other_subs]
-                desc_lines.append(
-                    f"<a:heartside:784055539881214002> **Other Subscription(s):**\n> " + "\n> ".join(other_lines)
-                )
-
-            if len(all_member_subs) > 1:
-                desc_lines.append(f"> <:ChoLove:818216528449241128> **Multiple Subscriptions Detected**")
-
-            desc_lines.append("\nLog details matched with a member.")
-
-            embed = discord.Embed(
-                title=f"<:Cho_Check:1456715827213504593> Verified Flight",
-                description="\n".join(desc_lines),
-                color=COLOR_SUCCESS,
-                timestamp=embed_timestamp,
+            other = [r.mention for r in other_subs]
+            if other or len(all_member_subs) > 1:
+                subs += "".join([f" · other {', '.join(other)}" if other else "",
+                                 " · multiple" if len(all_member_subs) > 1 else ""])
+            access_warning = (
+                f"{vfc.EMOJI_WARN} **No Island Access Role**"
+                if not has_access and not current_island_subs and not linked_subs else None
             )
-            embed.add_field(name="IGN",         value=f"```yaml\n{ign}```",           inline=True)
-            embed.add_field(name="Island Name", value=f"```yaml\n{island.title()}```", inline=True)
-            embed.add_field(name="Destination", value=destination_link,               inline=True)
-            if resolved_authorized_target is not None:
-                embed.add_field(
-                    name="Visitor",
-                    value=f"```yaml\n{ign} from {island.title()}```",
-                    inline=True,
-                )
-                embed.add_field(name="Target", value=member_line, inline=True)
-                embed.add_field(name="Cleared By", value="Previous authorization", inline=True)
-                embed.add_field(name="Matched From", value=f"`#{resolved_authorized_target['id']}`", inline=True)
-            if visit_id is not None:
-                embed.add_field(name="Visit ID", value=f"`#{visit_id}`",              inline=True)
-            if match_source in MATCH_SOURCE_LABELS and resolved_authorized_target is None:
-                embed.add_field(name="Matched Via", value=MATCH_SOURCE_LABELS[match_source], inline=True)
 
-            # Merge any pending dodo-code request from this member into the embed,
+            # Merge any pending dodo-code request from this member into the card,
             # suppressing the separate "Dodo Code Requested" xlog entry.
             dodo_req = self.pop_pending_dodo_request(found_members[0].id)
             if dodo_req is not None:
-                embed.add_field(name="Dodo Requested", value=dodo_req['channel'].mention, inline=True)
                 await self.note_dodo_request(visit_id, dodo_req)
 
-            embed.set_image(url=Config.FOOTER_LINE)
-            embed.set_footer(text="Chopaeng Camp™ • Match Log", icon_url=guild_icon)
-
-            flag_view = VerifiedFlightFlagView(bot=self.bot)
-            if message_url:
-                flag_view.add_item(discord.ui.Button(label="View Flight Standing", url=message_url, style=discord.ButtonStyle.link))
-            if dodo_req is not None and dodo_req.get('reply_msg'):
-                flag_view.add_item(discord.ui.Button(label="View Dodo Request", url=dodo_req['reply_msg'].jump_url, style=discord.ButtonStyle.link))
-            
             # The access checks above run even without a verbose xlog channel; only the
             # verified-flight audit entry needs it.
             if xlog_channel:
-                await self._add_dodo_reveal_field(embed, destination, embed_timestamp, ign, member.id, visit_id)
-                await xlog_channel.send(embed=embed, view=flag_view)
+                reveal = await self._dodo_reveal_status(destination, embed_timestamp, ign, member.id, visit_id)
+                if not message_url:
+                    message_url = ((reveal or {}).get("by_traveler") or {}).get("message_url")
+                reply = (dodo_req or {}).get("reply_msg")
+                dodo = vfc.dodo_lines(
+                    reveal, visit_ts,
+                    requested_channel_id=dodo_req["channel"].id if dodo_req is not None else None,
+                    destination_channel_id=channel_id,
+                    request_url=getattr(reply, "jump_url", None),
+                )
+                card = vfc.build_card(
+                    who=vfc.member_who(member.display_name, member.id),
+                    subs=subs,
+                    access_warning=access_warning,
+                    ign=ign, island=island, destination=destination_link,
+                    flight_ts=visit_ts, visit_id=visit_id,
+                    via="recent_authorization" if resolved_authorized_target is not None else match_source,
+                    authorized=(
+                        vfc.authorized_line(ign, island, member_line, resolved_authorized_target["id"])
+                        if resolved_authorized_target is not None else None
+                    ),
+                    dodo=dodo,
+                    message_url=message_url,
+                )
+                await xlog_channel.send(view=_flight_card_layout(card, self.bot),
+                                        allowed_mentions=discord.AllowedMentions.none())
         else:
             # An earlier authorization of this IGN only links the member: log the flight as
             # theirs so the nickname and role checks still run, and a nickname that still
@@ -4845,7 +4884,7 @@ class FlightLoggerCog(commands.Cog):
                             timestamp=embed_timestamp,
                         )
                         xlog_embed.add_field(name="IGN",          value=f"```yaml\n{ign}```",           inline=True)
-                        xlog_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+                        xlog_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
                         xlog_embed.add_field(name="Destination",   value=destination_link,               inline=True)
                         xlog_embed.add_field(name="Re-join #",     value=f"**{rejoin_count}**",           inline=True)
                         xlog_embed.set_image(url=Config.FOOTER_LINE)
@@ -4886,8 +4925,8 @@ class FlightLoggerCog(commands.Cog):
                         timestamp=embed_timestamp
                     )
                     embed.add_field(name="Traveler (IGN)", value=f"```yaml\n{ign}```", inline=True)
-                    embed.add_field(name="Origin Island",  value=f"```yaml\n{island.title()}```", inline=True)
-                    embed.add_field(name="Destination",    value=f"```yaml\n{destination.title()}```", inline=True)
+                    embed.add_field(name="Origin Island",  value=f"```yaml\n{island}```", inline=True)
+                    embed.add_field(name="Destination",    value=f"```yaml\n{destination}```", inline=True)
                     if is_ambiguous:
                         candidate_lines = [
                             _format_user_for_embed(m)
@@ -4946,7 +4985,7 @@ class FlightLoggerCog(commands.Cog):
                             timestamp=embed_timestamp,
                         )
                         xlog_embed.add_field(name="IGN",          value=f"```yaml\n{ign}```",           inline=True)
-                        xlog_embed.add_field(name="Origin Island", value=f"```yaml\n{island.title()}```", inline=True)
+                        xlog_embed.add_field(name="Origin Island", value=f"```yaml\n{island}```", inline=True)
                         xlog_embed.add_field(name="Destination",   value=destination_link,               inline=True)
                         if is_ambiguous:
                             candidate_lines = [
@@ -5171,7 +5210,7 @@ class FlightLoggerCog(commands.Cog):
     def _flight_test_destinations(self) -> list[str]:
         """Sub-island names the logger knows, without the channel-order digits ("01alapaap" -> "Alapaap")."""
         names = {re.sub(r"^\d+", "", key) for key in self.island_map}
-        return sorted(n.title() for n in names if n)
+        return sorted(pretty_name(n) for n in names if n)
 
     def _flight_test_find_destination(self, name: str) -> str | None:
         """Match a typed island name against the logger's own island list only."""
@@ -5623,8 +5662,8 @@ class FlightLoggerCog(commands.Cog):
             visit_line = ""
             if warn.get('visit_id') and warn.get('visit_ign'):
                 visit_ts = warn['visit_ts']
-                origin = (warn.get('visit_origin') or '?').title()
-                dest = (warn.get('visit_destination') or '?').title()
+                origin = (warn.get('visit_origin') or '?')
+                dest = pretty_name(warn.get('visit_destination') or '?')
                 visit_line = f"\n🏝️ **Linked Visit:** {warn['visit_ign']} · {origin} → {dest} (<t:{visit_ts}:R>)"
 
             embed.add_field(
@@ -5666,7 +5705,7 @@ class FlightLoggerCog(commands.Cog):
             lines = []
             for v in visits[:MAX_HISTORY_ENTRIES]:
                 status_icon = "✅" if v['authorized'] else "🔴"
-                dest = (v.get('destination') or '?').title()
+                dest = pretty_name(v.get('destination') or '?')
                 lines.append(f"{status_icon} **{dest}** (<t:{v['timestamp']}:R>)")
             embed.add_field(
                 name=f"✈️ Island Visits ({len(visits)} in {days}d)",
