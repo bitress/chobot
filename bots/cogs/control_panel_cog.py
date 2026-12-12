@@ -43,6 +43,8 @@ from utils.db_models import (
 )
 from utils.sysbot_api import _INVALID_DODO_CODES, get_island_sysbot_client
 
+from .dropbot.ui_base import _component_custom_ids, _edit_panel, _panel_card, _v2
+
 try:
     from utils.sysbot_telemetry import (
         get_cached_island_telemetry,
@@ -1064,7 +1066,7 @@ async def _update_panel_message(
         return
     status = await fetch_island_status(island)
     embed = build_control_panel_embed(island, status)
-    await message.edit(embed=embed, view=IslandControlPanelView(island, status))
+    await _edit_panel(message, _panel_card(embed, IslandControlPanelView(island, status)))
     cog: Any = bot.get_cog("ControlPanelCog")
     channel_id = getattr(message, "channel", None) and message.channel.id
     if cog and channel_id:
@@ -1100,7 +1102,7 @@ async def switch_panel(
             status = await fetch_island_status(new_island)
             embed = build_control_panel_embed(new_island, status)
             if message:
-                await message.edit(embed=embed, view=IslandControlPanelView(new_island, status))
+                await _edit_panel(message, _panel_card(embed, IslandControlPanelView(new_island, status)))
             if cog:
                 cog._sigs[str(channel_id)] = (_embed_signature(embed), time.monotonic())
             ok = True
@@ -1139,20 +1141,14 @@ async def run_action(
     """
     lock = _island_lock(island)
     if lock.locked():
-        await interaction.edit_original_response(
-            content=None, view=None,
-            embed=_embed("⏳ Busy", f"Another action is already running on **{island}**. Try again in a moment.", PANEL_COLOR_WARN),
-        )
+        await interaction.edit_original_response(**_v2(interaction, content=None, view=None, embed=_embed("⏳ Busy", f"Another action is already running on **{island}**. Try again in a moment.", PANEL_COLOR_WARN), replace=True))
         return
 
     ok, msg = False, ""
     async with lock:
         wait = _cooldown_left(island, spec.key)
         if wait:
-            await interaction.edit_original_response(
-                content=None, view=None,
-                embed=_embed("⏳ Slow down", f"**{spec.title}** was just used. Try again in {math.ceil(wait)}s.", PANEL_COLOR_WARN),
-            )
+            await interaction.edit_original_response(**_v2(interaction, content=None, view=None, embed=_embed("⏳ Slow down", f"**{spec.title}** was just used. Try again in {math.ceil(wait)}s.", PANEL_COLOR_WARN), replace=True))
             return
         try:
             client = get_island_sysbot_client(island)
@@ -1202,7 +1198,7 @@ async def run_action(
             f"{msg or 'No response message from SysBot.'}\n\n*You can try again right away. If it keeps failing, use **Refresh Status** first.*",
             PANEL_COLOR_OFFLINE,
         )
-    await interaction.edit_original_response(content=None, embed=result, view=None)
+    await interaction.edit_original_response(**_v2(interaction, content=None, embed=result, view=None, replace=True))
 
     # Refresh the real panel (not the ephemeral result message).
     try:
@@ -1221,23 +1217,17 @@ async def run_revive(interaction: discord.Interaction, island: str, panel_messag
 
     lock = _island_lock(island)
     if lock.locked():
-        await interaction.edit_original_response(
-            content=None, view=None,
-            embed=_embed("⏳ Busy", f"Another action is already running on **{island}**. Try again in a moment.", PANEL_COLOR_WARN),
-        )
+        await interaction.edit_original_response(**_v2(interaction, content=None, view=None, embed=_embed("⏳ Busy", f"Another action is already running on **{island}**. Try again in a moment.", PANEL_COLOR_WARN), replace=True))
         return
     async with lock:
         wait = _cooldown_left(island, "revive", REVIVE_COOLDOWN)
         if wait:
-            await interaction.edit_original_response(
-                content=None, view=None,
-                embed=_embed("⏳ Already revived", f"**{island}** was just revived. Try again in {math.ceil(wait)}s if it's still down.", PANEL_COLOR_WARN),
-            )
+            await interaction.edit_original_response(**_v2(interaction, content=None, view=None, embed=_embed("⏳ Already revived", f"**{island}** was just revived. Try again in {math.ceil(wait)}s if it's still down.", PANEL_COLOR_WARN), replace=True))
             return
         embed = await revive_island(island, None, interaction.user)
         if embed.color and embed.color.value == PANEL_COLOR_OFFLINE:
             _COOLDOWNS.pop((island.lower(), "revive"), None)   # failed: allow a retry right away
-    await interaction.edit_original_response(content=None, embed=embed, view=None)
+    await interaction.edit_original_response(**_v2(interaction, content=None, embed=embed, view=None, replace=True))
 
     with contextlib.suppress(Exception):
         await asyncio.sleep(SETTLE_DELAY)
@@ -1259,28 +1249,21 @@ class ConfirmActionView(discord.ui.View):
         if not self.interaction:
             return
         with contextlib.suppress(discord.HTTPException):
-            await self.interaction.edit_original_response(
-                embed=_embed("⌛ Timed out", f"No confirmation, so nothing was sent to **{self.island}**.", PANEL_COLOR_UNREACHABLE),
-                view=None,
-            )
+            await self.interaction.edit_original_response(**_v2(self.interaction, embed=_embed("⌛ Timed out", f"No confirmation, so nothing was sent to **{self.island}**.", PANEL_COLOR_UNREACHABLE), view=None, replace=True))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message("This confirmation isn't yours.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="This confirmation isn't yours."), ephemeral=True)
             return False
         if not is_authorized(interaction.user):
-            await interaction.response.send_message(embed=_denied_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_denied_embed()), ephemeral=True)
             return False
         return True
 
     @discord.ui.button(label="Confirm", emoji="✅", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.stop()
-        await interaction.response.edit_message(
-            content=None,
-            embed=_embed(f"⏳ Sending — {self.spec.title}", f"Working on **{self.island}**…", PANEL_COLOR_WARN),
-            view=None,
-        )
+        await interaction.response.edit_message(**_v2(interaction, content=None, embed=_embed(f"⏳ Sending — {self.spec.title}", f"Working on **{self.island}**…", PANEL_COLOR_WARN), view=None, replace=True))
         if self.spec.key == "revive":
             await run_revive(interaction, self.island, self.panel_message)
             return
@@ -1289,19 +1272,15 @@ class ConfirmActionView(discord.ui.View):
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.stop()
-        await interaction.response.edit_message(
-            content=None,
-            embed=_embed("Cancelled", f"Nothing was sent to **{self.island}**.", PANEL_COLOR_UNREACHABLE),
-            view=None,
-        )
+        await interaction.response.edit_message(**_v2(interaction, content=None, embed=_embed("Cancelled", f"Nothing was sent to **{self.island}**.", PANEL_COLOR_UNREACHABLE), view=None, replace=True))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         logger.error("[ControlPanel] ConfirmActionView error: %s", error, exc_info=error)
         with contextlib.suppress(discord.HTTPException):
             if interaction.response.is_done():
-                await interaction.followup.send("❌ Something went wrong.", ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, content="❌ Something went wrong."), ephemeral=True)
             else:
-                await interaction.response.send_message("❌ Something went wrong.", ephemeral=True)
+                await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong."), ephemeral=True)
 
 
 # ─── Echo Settings & Island Directory Components ──────────────────────────────
@@ -1359,7 +1338,7 @@ class EchoSettingsView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_authorized(interaction.user):
-            await interaction.response.send_message(embed=_denied_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_denied_embed()), ephemeral=True)
             return False
         return True
 
@@ -1369,7 +1348,7 @@ class EchoSettingsView(discord.ui.View):
                 child.disabled = True
         if self.interaction:
             with contextlib.suppress(Exception):
-                await self.interaction.edit_original_response(view=self)
+                await self.interaction.edit_original_response(**_v2(self.interaction, view=self, replace=True))
 
     def _build_buttons(self) -> None:
         self.clear_items()
@@ -1500,7 +1479,7 @@ class EchoSettingsView(discord.ui.View):
             embed.set_footer(text=f"💾 Saved to backend & synced to SysBot • {self.island}", icon_url=PANEL_FOOTER_ICON)
         else:
             embed.set_footer(text=f"💾 Saved to backend (SysBot offline, will auto-sync once online) • {self.island}", icon_url=PANEL_FOOTER_ICON)
-        await interaction.edit_original_response(embed=embed, view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=embed, view=self, replace=True))
 
         if self.parent_message:
             try:
@@ -1528,14 +1507,14 @@ class EchoSettingsView(discord.ui.View):
             text=f"🌐 Saved & broadcasted to all 48 islands: Dodo={d_str}, Arr={a_str}, Upd={u_str}",
             icon_url=PANEL_FOOTER_ICON,
         )
-        await interaction.edit_original_response(embed=embed, view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=embed, view=self, replace=True))
 
     async def _refresh(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         self.status = await fetch_island_status(self.island)
         self._build_buttons()
         embed = build_echo_settings_embed(self.island, self.status)
-        await interaction.edit_original_response(embed=embed, view=self)
+        await interaction.edit_original_response(**_v2(interaction, embed=embed, view=self, replace=True))
 
 
 def build_all_islands_embed(current_island: str) -> discord.Embed:
@@ -1578,7 +1557,7 @@ class AllIslandsBrowserView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_authorized(interaction.user):
-            await interaction.response.send_message(embed=_denied_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_denied_embed()), ephemeral=True)
             return False
         return True
 
@@ -1588,7 +1567,7 @@ class AllIslandsBrowserView(discord.ui.View):
                 child.disabled = True
         if self.interaction:
             with contextlib.suppress(Exception):
-                await self.interaction.edit_original_response(view=self)
+                await self.interaction.edit_original_response(**_v2(self.interaction, view=self, replace=True))
 
     def _build_dropdowns(self) -> None:
         sub_list, free_list = get_sub_and_free_islands()
@@ -1662,7 +1641,7 @@ class AllIslandsBrowserView(discord.ui.View):
             return
         new_island = _canonical_island(values[0])
         if not new_island:
-            await interaction.response.send_message(embed=_err_embed("Unknown island.", "❌ Error"), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_err_embed("Unknown island.", "❌ Error")), ephemeral=True)
             return
 
         await interaction.response.defer()
@@ -1671,14 +1650,10 @@ class AllIslandsBrowserView(discord.ui.View):
                 interaction.client, interaction.channel_id, self.panel_message, new_island, interaction.user, "browser"
             )
             if not ok:
-                await interaction.edit_original_response(embed=_err_embed(err_msg or "Failed to switch island.", "❌ Error"), view=None)
+                await interaction.edit_original_response(**_v2(interaction, embed=_err_embed(err_msg or "Failed to switch island.", "❌ Error"), view=None, replace=True))
                 return
 
-        await interaction.edit_original_response(
-            content=f"✅ Switched control panel to **{new_island}**!",
-            embed=None,
-            view=None,
-        )
+        await interaction.edit_original_response(**_v2(interaction, content=f"✅ Switched control panel to **{new_island}**!", embed=None, view=None, replace=True))
 
 
 # ─── Dynamic Items & Persistent Components ─────────────────────────────────────
@@ -1688,9 +1663,9 @@ class _PanelErrors:
         logger.error("[ControlPanel] Component error: %s", error, exc_info=error)
         with contextlib.suppress(discord.HTTPException):
             if interaction.response.is_done():
-                await interaction.followup.send("❌ Something went wrong. Please try again.", ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, content="❌ Something went wrong. Please try again."), ephemeral=True)
             else:
-                await interaction.response.send_message("❌ Something went wrong. Please try again.", ephemeral=True)
+                await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong. Please try again."), ephemeral=True)
 
 
 class ControlPanelIslandSelect(
@@ -1736,13 +1711,13 @@ class ControlPanelIslandSelect(
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if not is_authorized(interaction.user):
-            await interaction.response.send_message(embed=_denied_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_denied_embed()), ephemeral=True)
             return
 
         values = (interaction.data or {}).get("values") or [self.current_island]
         new_island = _canonical_island(values[0])
         if not new_island:
-            await interaction.response.send_message(embed=_err_embed("Unknown island.", "❌ Error"), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_err_embed("Unknown island.", "❌ Error")), ephemeral=True)
             return
 
         await interaction.response.defer()
@@ -1751,7 +1726,7 @@ class ControlPanelIslandSelect(
                 interaction.client, interaction.channel_id, interaction.message, new_island, interaction.user, "select dropdown"
             )
             if not ok:
-                await interaction.followup.send(embed=_err_embed(err_msg or "Failed to switch island.", "❌ Error"), ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed(err_msg or "Failed to switch island.", "❌ Error")), ephemeral=True)
 
 
 class ControlPanelActionButton(
@@ -1782,43 +1757,40 @@ class ControlPanelActionButton(
     async def callback(self, interaction: discord.Interaction) -> None:
         spec = ACTIONS.get(self.action)
         if spec is None:
-            await interaction.response.send_message(
-                embed=_err_embed("This button is out of date. Ask a moderator to repost the panel.", "❌ Outdated panel"),
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, embed=_err_embed("This button is out of date. Ask a moderator to repost the panel.", "❌ Outdated panel")), ephemeral=True)
             return
 
         if spec.key == "guide":     # read-only, no role needed
-            await interaction.response.send_message(embed=build_guide_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=build_guide_embed()), ephemeral=True)
             return
 
         if not is_authorized(interaction.user):
-            await interaction.response.send_message(embed=_denied_embed(), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_denied_embed()), ephemeral=True)
             return
 
         island = _canonical_island(self.island)
         if not island:
-            await interaction.response.send_message(embed=_err_embed("Unknown island.", "❌ Error"), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_err_embed("Unknown island.", "❌ Error")), ephemeral=True)
             return
 
         if spec.key == "logs":
             await interaction.response.defer(ephemeral=True)
             status = await fetch_island_status(island)
             embed = await asyncio.to_thread(_build_island_logs_embed, island, 20, status)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
             return
 
         if spec.key == "echo":
             status = await fetch_island_status(island)
             embed = build_echo_settings_embed(island, status)
             view = EchoSettingsView(island, status, interaction.message, interaction=interaction)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=view), ephemeral=True)
             return
 
         if spec.key == "switch":
             embed = build_all_islands_embed(island)
             view = AllIslandsBrowserView(island, interaction.message, interaction=interaction)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=view), ephemeral=True)
             return
 
         if spec.key == "status":
@@ -1827,7 +1799,7 @@ class ControlPanelActionButton(
                 return   # ignore rapid re-clicks
             status = await fetch_island_status(island)
             embed = build_control_panel_embed(island, status)
-            await interaction.edit_original_response(embed=embed, view=IslandControlPanelView(island, status))
+            await interaction.edit_original_response(**_v2(interaction, embed=embed, view=IslandControlPanelView(island, status), replace=True))
             cog: Any = interaction.client.get_cog("ControlPanelCog")
             if cog and interaction.channel_id:
                 cog._sigs[str(interaction.channel_id)] = (_embed_signature(embed), time.monotonic())
@@ -1835,28 +1807,17 @@ class ControlPanelActionButton(
 
         if spec.key == "revive":
             view = ConfirmActionView(interaction.user.id, island, spec, interaction.message)
-            await interaction.response.send_message(
-                embed=_embed(f"⚠️ Confirm: {spec.title}", f"{spec.confirm}\n\nIsland: **{island}**", PANEL_COLOR_WARN),
-                view=view,
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, embed=_embed(f"⚠️ Confirm: {spec.title}", f"{spec.confirm}\n\nIsland: **{island}**", PANEL_COLOR_WARN), view=view), ephemeral=True)
             view.interaction = interaction
             return
 
         if spec.local:
-            await interaction.response.send_message(
-                embed=_err_embed(f"Action '{spec.title}' is marked local but has no handler configured.", "❌ Not Implemented"),
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, embed=_err_embed(f"Action '{spec.title}' is marked local but has no handler configured.", "❌ Not Implemented")), ephemeral=True)
             return
 
         if spec.confirm:
             view = ConfirmActionView(interaction.user.id, island, spec, interaction.message)
-            await interaction.response.send_message(
-                embed=_embed(f"⚠️ Confirm: {spec.title}", f"{spec.confirm}\n\nIsland: **{island}**", PANEL_COLOR_WARN),
-                view=view,
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, embed=_embed(f"⚠️ Confirm: {spec.title}", f"{spec.confirm}\n\nIsland: **{island}**", PANEL_COLOR_WARN), view=view), ephemeral=True)
             view.interaction = interaction
             return
 
@@ -1884,6 +1845,13 @@ class IslandControlPanelView(discord.ui.View):
         for spec in ACTIONS.values():
             if spec.key not in hidden:
                 self.add_item(ControlPanelActionButton(spec.key, island_name))
+
+
+def is_control_panel_message(message: discord.Message) -> bool:
+    """A control panel: the card (found by its button ids) or an older embed panel (by its title)."""
+    if any(cid.startswith("ctrlpanel:") for cid in _component_custom_ids(message.components)):
+        return True
+    return bool(message.embeds) and "Island Remote Control Panel" in (message.embeds[0].title or "")
 
 
 # ─── Cog ───────────────────────────────────────────────────────────────────────
@@ -1924,9 +1892,9 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
             logger.error("[ControlPanelCog] Command error: %s", error, exc_info=error)
         with contextlib.suppress(discord.HTTPException):
             if interaction.response.is_done():
-                await interaction.followup.send(embed=_err_embed(msg, title), ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed(msg, title)), ephemeral=True)
             else:
-                await interaction.response.send_message(embed=_err_embed(msg, title), ephemeral=True)
+                await interaction.response.send_message(**_v2(interaction, embed=_err_embed(msg, title)), ephemeral=True)
 
     # ── Keeping a channel's panel alive ───────────────────────────────────────
 
@@ -1977,7 +1945,7 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
             prev = self._sigs.get(cid)
             # Attach the view on the first edit after startup so older panels pick up new buttons.
             # The view is re-sent too: Start/Stop and Pause/Resume follow the bot's state.
-            edit_kwargs: dict[str, Any] = {"embed": embed, "view": IslandControlPanelView(island, status)}
+            card = _panel_card(embed, IslandControlPanelView(island, status))
 
             # 1. Known message id
             if message_id:
@@ -1985,7 +1953,7 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
                 if prev and prev[0] == sig and now - prev[1] < FORCE_EDIT_SECONDS:
                     return partial
                 try:
-                    await partial.edit(**edit_kwargs)
+                    await _edit_panel(partial, card)   # an older embed panel becomes the card
                     self._sigs[cid] = (sig, now)
                     return partial
                 except discord.NotFound:
@@ -1999,9 +1967,8 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
                 try:
                     bot_id = getattr(self.bot.user, "id", None)
                     async for candidate in channel.history(limit=25):
-                        if candidate.author.id == bot_id and candidate.embeds and \
-                                "Island Remote Control Panel" in (candidate.embeds[0].title or ""):
-                            await candidate.edit(embed=embed, view=IslandControlPanelView(island, status))
+                        if candidate.author.id == bot_id and is_control_panel_message(candidate):
+                            await _edit_panel(candidate, card)
                             self._sigs[cid] = (sig, now)
                             await asyncio.to_thread(_upsert_control_panel, channel_id, island, candidate.id)
                             return candidate
@@ -2010,7 +1977,7 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
 
             # 3. Post a new one
             try:
-                msg = await channel.send(embed=embed, view=IslandControlPanelView(island, status))
+                msg = await channel.send(view=card)
                 self._sigs[cid] = (sig, now)
                 await asyncio.to_thread(_upsert_control_panel, channel_id, island, msg.id)
                 logger.info("[ControlPanelCog] Created control panel in channel %s for %s", channel_id, island)
@@ -2065,30 +2032,24 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
 
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send(embed=_err_embed("Panels can only be posted in regular text channels.", "❌ Error"), ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed("Panels can only be posted in regular text channels.", "❌ Error")), ephemeral=True)
             return
 
         if island:
             target = _canonical_island(island)
             if not target:
-                await interaction.followup.send(
-                    embed=_err_embed(f"**{island[:50]}** isn't a known island (or is ambiguous). Pick one from the list.", "❌ Unknown island"),
-                    ephemeral=True,
-                )
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed(f"**{island[:50]}** isn't a known island (or is ambiguous). Pick one from the list.", "❌ Unknown island")), ephemeral=True)
                 return
         else:
             target = await asyncio.to_thread(_infer_island_from_channel, channel)
             if not target:
-                await interaction.followup.send(
-                    embed=_err_embed("I couldn't tell which island this channel is for. Pass it explicitly: `/control-panel setup island:Hiraya`", "❌ Error"),
-                    ephemeral=True,
-                )
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed("I couldn't tell which island this channel is for. Pass it explicitly: `/control-panel setup island:Hiraya`", "❌ Error")), ephemeral=True)
                 return
 
         old = await asyncio.to_thread(_get_control_panel, channel.id)
         status = await fetch_island_status(target)
         embed = build_control_panel_embed(target, status)
-        msg = await channel.send(embed=embed, view=IslandControlPanelView(target, status))
+        msg = await channel.send(view=_panel_card(embed, IslandControlPanelView(target, status)))
 
         if old and old.get("message_id") and str(old["message_id"]) != str(msg.id):
             with contextlib.suppress(discord.HTTPException):
@@ -2098,7 +2059,7 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
         self._sigs[str(channel.id)] = (_embed_signature(embed), time.monotonic())
         self._dead_channels.discard(channel.id)
         logger.info("[ControlPanelCog] setup: island=%s channel=%s msg=%s by %s", target, channel.id, msg.id, interaction.user)
-        await interaction.followup.send(f"✅ Control panel for **{target}** posted in {channel.mention}.", ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=f"✅ Control panel for **{target}** posted in {channel.mention}."), ephemeral=True)
 
     @control_panel_group.command(name="echo", description="View or toggle SysBot echo broadcast settings for an island")
     @app_commands.describe(
@@ -2119,18 +2080,12 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
         if island:
             target = _canonical_island(island)
             if not target:
-                await interaction.followup.send(
-                    embed=_err_embed(f"**{island[:50]}** is not a recognized island.", "❌ Unknown Island"),
-                    ephemeral=True,
-                )
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed(f"**{island[:50]}** is not a recognized island.", "❌ Unknown Island")), ephemeral=True)
                 return
         else:
             target = await _resolve_target(interaction, None)
             if not target:
-                await interaction.followup.send(
-                    embed=_err_embed("Could not determine target island. Pass it explicitly: `/control-panel echo island:Kakanggata`", "❌ Unknown Island"),
-                    ephemeral=True,
-                )
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed("Could not determine target island. Pass it explicitly: `/control-panel echo island:Kakanggata`", "❌ Unknown Island")), ephemeral=True)
                 return
 
         ok, msg = False, ""
@@ -2161,7 +2116,7 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
         if not ok:
             embed.set_footer(text=f"⚠️ Action failed: {msg or 'Unknown error'}", icon_url=PANEL_FOOTER_ICON)
         view = EchoSettingsView(target, new_status, None, interaction=interaction)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=embed, view=view), ephemeral=True)
 
     @control_panel_group.command(name="switch", description="Switch the control panel in this channel to a different island")
     @app_commands.describe(island="Island to switch the panel to")
@@ -2171,12 +2126,12 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         target = _canonical_island(island)
         if not target:
-            await interaction.followup.send(embed=_err_embed(f"**{island[:50]}** is not a recognized island.", "❌ Unknown Island"), ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed(f"**{island[:50]}** is not a recognized island.", "❌ Unknown Island")), ephemeral=True)
             return
 
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send(embed=_err_embed("Panels can only be switched in regular text channels.", "❌ Error"), ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed("Panels can only be switched in regular text channels.", "❌ Error")), ephemeral=True)
             return
 
         panel = await asyncio.to_thread(_get_control_panel, channel.id)
@@ -2187,14 +2142,14 @@ class ControlPanelCog(commands.Cog, name="ControlPanelCog"):
             msg = await self.ensure_persistent_panel(channel.id)
 
         if not msg:
-            await interaction.followup.send(embed=_err_embed("Could not find or create a control panel in this channel.", "❌ Error"), ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed("Could not find or create a control panel in this channel.", "❌ Error")), ephemeral=True)
             return
 
         ok, err_msg = await switch_panel(self.bot, channel.id, msg, target, interaction.user, "slash command")
         if ok:
-            await interaction.followup.send(f"✅ Control panel switched to **{target}**.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"✅ Control panel switched to **{target}**."), ephemeral=True)
         else:
-            await interaction.followup.send(embed=_err_embed(err_msg or "Failed to switch panel.", "❌ Error"), ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed(err_msg or "Failed to switch panel.", "❌ Error")), ephemeral=True)
 
 
 

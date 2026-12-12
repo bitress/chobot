@@ -138,12 +138,16 @@ def _card_from_embed(embed: discord.Embed) -> MenuCard:
     if inline:
         flush()
     footer = embed.footer.text if embed.footer and embed.footer.text else None
+    if footer == PANEL_FOOTER_TEXT:
+        footer = None
+    if embed.timestamp:   # an embed shows its time beside the footer; a card puts it in the footer line
+        footer = f"{footer or PANEL_FOOTER_TEXT} · <t:{int(embed.timestamp.timestamp())}:f>"
     return MenuCard(
         tuple(b for b in [head or "\u200b", *notices, *blocks] if b and b.strip("\u200b").strip()) or ("\u200b",),
         embed.colour.value if embed.colour else PANEL_EMBED_COLOR,
         embed.thumbnail.url if embed.thumbnail and embed.thumbnail.url else None,
         embed.image.url if embed.image and embed.image.url and embed.image.url not in _decorative_images() else None,
-        footer if footer and footer != PANEL_FOOTER_TEXT else None,
+        footer,
     )
 
 
@@ -173,18 +177,24 @@ def _fit_blocks(blocks: list[str], limit: int = CARD_TEXT_MAX) -> list[str]:
 
 
 def _menu_rows(menu: discord.ui.View) -> list[list[discord.ui.Item]]:
-    """The menu's buttons and selects grouped into action rows by their `row`, in row order."""
-    fixed: dict[int, list[discord.ui.Item]] = {}
-    loose: list[discord.ui.Item] = []
+    """
+    The menu's buttons and selects grouped into action rows the way discord.py lays out a classic View:
+    an item with a `row` goes in that row, any other one in the first row with room (in the order the
+    items were added). Empty rows are dropped.
+    """
+    rows: list[list[discord.ui.Item]] = [[] for _ in range(5)]
+    weights = [0] * 5
     for item in menu.children:
-        (fixed.setdefault(item.row, []) if item.row is not None else loose).append(item)
-    rows = [fixed[r] for r in sorted(fixed)]
-    for item in loose:
-        if rows and len(rows[-1]) < 5 and sum(i.width for i in rows[-1]) + item.width <= 5:
-            rows[-1].append(item)
+        width = item.width
+        if item.row is not None:
+            index = item.row
         else:
-            rows.append([item])
-    return rows
+            index = next((r for r in range(5) if weights[r] + width <= 5), None)
+            if index is None:
+                continue   # no room (discord.py would refuse to add it)
+        rows[index].append(item)
+        weights[index] += width
+    return [row for row in rows if row]
 
 
 def _card_container(card: MenuCard, rows: list[list[discord.ui.Item]] = (), notice: str | None = None) -> discord.ui.Container:
@@ -203,6 +213,14 @@ def _card_container(card: MenuCard, rows: list[list[discord.ui.Item]] = (), noti
     parts += [discord.ui.ActionRow(*row) for row in rows]
     parts.append(discord.ui.TextDisplay(f"-# {card.footer or PANEL_FOOTER_TEXT}"))
     return discord.ui.Container(*parts, accent_colour=card.color)
+
+
+def _panel_card(embed: discord.Embed, view: discord.ui.View) -> discord.ui.LayoutView:
+    """A persistent panel as one card: the embed's content, then `view`'s (persistent / dynamic) menus and
+    buttons in rows inside it. Clicks are handled by the items themselves, so no host is needed."""
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(_card_container(_card_from_embed(embed), _menu_rows(view)))
+    return layout
 
 
 def _static_card(card: MenuCard) -> discord.ui.LayoutView:
@@ -298,6 +316,7 @@ def _v2(
       • On an older embed message the text and embed are cleared, which turns it into a card.
       • Only a view (e.g. its buttons disabled): the card keeps the text it shows.
       • view=None alone (remove the buttons): the card keeps its text without controls.
+      • New text without a view on a card that was just clicked: the card keeps its menu.
       • replace=True (edits): the card last clicked on that message is stopped, so its timeout
         can't overwrite what is shown now.
     """
@@ -315,6 +334,9 @@ def _v2(
         else:
             card = _menu_card(text, emb)
         layout = _MenuHost(view, card)
+    elif view is MISSING and shown is not None and (text is not None or emb is not None):
+        # New text, view not given: a classic edit keeps the buttons, so the card keeps its menu.
+        layout = _MenuHost(shown.menu, _menu_card(text, emb))
     elif text is None and emb is None:
         if view is MISSING or not is_card:
             return {} if view is MISSING else {"view": view}

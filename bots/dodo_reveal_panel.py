@@ -34,7 +34,7 @@ from discord.ext import commands
 
 from utils.config import Config
 
-from bots.cogs.dropbot.ui_base import _card_container, _card_from_embed, _component_custom_ids, _menu_rows, _v2
+from bots.cogs.dropbot.ui_base import _component_custom_ids, _panel_card, _v2
 
 logger = logging.getLogger("DodoRevealPanel")
 
@@ -557,9 +557,7 @@ def build_view(
 
 def panel_card(embed: discord.Embed, view: discord.ui.View) -> discord.ui.LayoutView:
     """The panel as one card: the embed's content, then `view`'s menus and buttons in rows inside it."""
-    layout = discord.ui.LayoutView(timeout=None)
-    layout.add_item(_card_container(_card_from_embed(embed), _menu_rows(view)))
-    return layout
+    return _panel_card(embed, view)
 
 
 async def build_state(
