@@ -115,8 +115,14 @@ def test_flagged_website_card_links_the_alert_without_a_flag_button(cog, monkeyp
     assert texts[0] == f"### {vfc.EMOJI_FLAG} Flagged Flight · via Dodo reveal"
     assert "**Auto-Flag:** No sub opens Diwa" in texts
     assert [b.label for b in _buttons(layout)] == ["View Flight Standing", "View Alert"]
-    alert = cog.bot.channels[Config.FLIGHT_LOG_CHANNEL_ID].sent[0]["embed"]
+    alert = _sent_alert(cog.bot.channels[Config.FLIGHT_LOG_CHANNEL_ID].sent[0])
     assert "Lou's Land" in alert.fields[1].value and "Lou'S" not in alert.fields[1].value
+
+
+def _sent_alert(kw):
+    """The alert embed a sent alert card carries (read back the way its buttons do)."""
+    assert "embed" not in kw
+    return fl._alert_embed(_Message(kw["view"]))
 
 
 class _Message:
@@ -167,7 +173,7 @@ def test_flag_on_a_website_card_keeps_the_account_and_redraws_the_card(cog, monk
         await view._execute_flag(NS(user=mod, guild_id=1), message)
     asyncio.run(flag())
 
-    alert = cog.bot.channels[Config.FLIGHT_LOG_CHANNEL_ID].sent[-1]["embed"]
+    alert = _sent_alert(cog.bot.channels[Config.FLIGHT_LOG_CHANNEL_ID].sent[-1])
     assert "Website account **lou** is not in the server" in alert.description
     assert alert.fields[0].value == "```yaml\nLou```" and alert.fields[1].value == "```yaml\nlou's land```"
     assert any(f.name == "Visit ID" and "#77" in f.value for f in alert.fields)

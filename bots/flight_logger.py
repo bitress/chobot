@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ui import View, UserSelect, Select, button
 from utils.config import Config
-from bots.cogs.dropbot.ui_base import _card_container, _component_texts, _menu_rows, _v2, MenuCard
+from bots.cogs.dropbot.ui_base import _card_container, _component_custom_ids, _component_texts, _menu_rows, _v2, MenuCard
 from sqlalchemy import and_, case, delete, func, insert, literal, or_, select, update
 
 from utils.database import connect_async_db
@@ -41,7 +41,7 @@ def _recent_reveals(island_clean: str, since: int, *columns):
     return (select(*columns).where(RV.c.island_clean == island_clean, RV.c.created_at >= since)
             .order_by(RV.c.created_at.desc()).limit(40))
 from utils.helpers import clean_text, pretty_name
-from utils import verified_flight_card as vfc
+from utils import alert_card, verified_flight_card as vfc
 from utils import island_access
 from utils.identity_events import (
     WEBSITE_DEFAULT_CHANGED, WEBSITE_IGN_ADDED, WEBSITE_IGN_CHANGED, WEBSITE_IGN_REMOVED, WEBSITE_IGN_SETUP,
@@ -1403,8 +1403,8 @@ class AdmitConfirmView(discord.ui.View):
             ign = self.ign
             visit_id = getattr(self.parent_view, 'visit_id', None)
             # Prefer embed-embedded ID (survives bot restarts), then IGN lookup
-            if not visit_id and self.original_alert_message and self.original_alert_message.embeds:
-                visit_id = self.parent_view._get_visit_id_from_embed(self.original_alert_message.embeds[0])
+            if not visit_id and self.original_alert_message:
+                visit_id = self.parent_view._get_visit_id_from_embed(_alert_embed(self.original_alert_message))
             if not visit_id and ign:
                 visit_id = await cog._get_recent_visit_id_by_ign(ign)
             if visit_id is not None:
@@ -1447,7 +1447,7 @@ class NoteModal(discord.ui.Modal, title="Add Note"):
     async def on_submit(self, interaction: discord.Interaction):
         try:
             message_to_edit = self.alert_message
-            embed = message_to_edit.embeds[0]
+            embed = _alert_embed(message_to_edit)
             timestamp = int(discord.utils.utcnow().timestamp())
             note_value = self.note_input.value
             if self.linked_user:
@@ -1458,14 +1458,14 @@ class NoteModal(discord.ui.Modal, title="Add Note"):
                 value=note_value,
                 inline=False
             )
-            await message_to_edit.edit(embed=embed)
+            await _edit_alert(message_to_edit, embed, bot=self.parent_view.bot)
             cog = self.parent_view.bot.get_cog("FlightLoggerCog") if self.parent_view.bot else None
             if cog:
                 ign = self.parent_view.ign
                 visit_id = self.parent_view.visit_id
                 # Prefer embed-embedded ID (survives bot restarts), then IGN lookup
-                if not visit_id and message_to_edit.embeds:
-                    visit_id = self.parent_view._get_visit_id_from_embed(message_to_edit.embeds[0])
+                if not visit_id:
+                    visit_id = self.parent_view._get_visit_id_from_embed(embed)
                 if not visit_id and ign:
                     visit_id = await cog._get_recent_visit_id_by_ign(ign)
                 target_id = self.linked_user.id if self.linked_user else None
@@ -1529,6 +1529,26 @@ async def _remember_alert(bot, visit_id, message) -> None:
         await cog.set_visit_alert(visit_id, message)
 
 
+def _alert_ign(embed: discord.Embed | None) -> str | None:
+    """The IGN in the alert's 'Traveler (IGN)' field ("```yaml\nIGN```")."""
+    for field in getattr(embed, "fields", None) or []:
+        if "Traveler (IGN)" in field.name:
+            match = re.search(r"```(?:yaml)?\n(.*?)\n?```", field.value)
+            if match:
+                return match.group(1).strip()
+    return None
+
+
+def _alert_visit_id(embed: discord.Embed | None) -> int | None:
+    """The visit ID in the alert's 'Visit ID' field."""
+    for field in getattr(embed, "fields", None) or []:
+        if field.name == "Visit ID":
+            match = re.search(r"#(\d+)", field.value)
+            if match:
+                return int(match.group(1))
+    return None
+
+
 class TravelerActionView(discord.ui.View):
     def __init__(self, bot=None, ign=None, visit_id=None):
         super().__init__(timeout=None)
@@ -1537,27 +1557,10 @@ class TravelerActionView(discord.ui.View):
         self.visit_id = visit_id
 
     def _get_ign_from_embed(self, embed: discord.Embed):
-        """Extracts IGN from the '👤 Traveler (IGN)' field in the alert embed."""
-        if not embed or not embed.fields:
-            return None
-        for field in embed.fields:
-            if "Traveler (IGN)" in field.name:
-                # Value is usually "```yaml\nIGN```"
-                match = re.search(r"```(?:yaml)?\n(.*?)\n?```", field.value)
-                if match:
-                    return match.group(1).strip()
-        return None
+        return _alert_ign(embed)
 
     def _get_visit_id_from_embed(self, embed: discord.Embed) -> int | None:
-        """Extracts the visit ID from the 'Visit ID' field in the alert embed."""
-        if not embed or not embed.fields:
-            return None
-        for field in embed.fields:
-            if field.name == "Visit ID":
-                match = re.search(r"#(\d+)", field.value)
-                if match:
-                    return int(match.group(1))
-        return None
+        return _alert_visit_id(embed)
 
     async def _resolve_alert(self, interaction, status_label, color, log_msg, target_user=None, log_message=None, reason=None, mod_log_url=None):
         """Internal helper to update the alert embed state. Does NOT send interaction responses."""
@@ -1570,8 +1573,7 @@ class TravelerActionView(discord.ui.View):
             return
 
         try:
-            # Refresh message state if possible to avoid 404
-            embed = message_to_edit.embeds[0]
+            embed = _alert_embed(message_to_edit)
             
             # Remove investigation fields and update Status field
             fields_to_keep = []
@@ -1652,7 +1654,7 @@ class TravelerActionView(discord.ui.View):
             )
             # Remove all existing items first
             self.clear_items()
-            await message_to_edit.edit(embed=embed, view=self)
+            await _edit_alert(message_to_edit, embed, view=None)
 
             # Remove from pending alerts so future joins create a fresh alert
             cog = self.bot.get_cog("FlightLoggerCog") if self.bot else None
@@ -1670,8 +1672,8 @@ class TravelerActionView(discord.ui.View):
             str(status_label).upper(), "actioned"
         )
         visit_id = self.visit_id
-        if not visit_id and message and message.embeds:
-            visit_id = self._get_visit_id_from_embed(message.embeds[0])
+        if not visit_id and message:
+            visit_id = self._get_visit_id_from_embed(_alert_embed(message))
         cog = self.bot.get_cog("FlightLoggerCog") if self.bot else None
         if visit_id and cog:
             try:
@@ -1689,7 +1691,7 @@ class TravelerActionView(discord.ui.View):
         if not (_can_moderate_on_web(interaction.user) and getattr(Config, "DASHBOARD_SECRET", "")):
             return
         visit_id = self.visit_id or self._get_visit_id_from_embed(
-            interaction.message.embeds[0] if interaction.message.embeds else None)
+            _alert_embed(interaction.message))
         if not visit_id:
             return
         try:
@@ -1726,7 +1728,7 @@ class TravelerActionView(discord.ui.View):
     async def _send_to_dashboard_if_website(self, interaction: discord.Interaction, action: str) -> bool:
         """Website accounts are not in the server, so Discord punishments cannot reach them.
         Point the mod to the dashboard instead. Returns True when the alert is for one."""
-        visit_id = self.visit_id or self._get_visit_id_from_embed(interaction.message.embeds[0] if interaction.message.embeds else None)
+        visit_id = self.visit_id or self._get_visit_id_from_embed(_alert_embed(interaction.message))
         if not visit_id:
             return False
         try:
@@ -1780,7 +1782,7 @@ class TravelerActionView(discord.ui.View):
 
         try:
             message_to_edit = interaction.message
-            embed = message_to_edit.embeds[0]
+            embed = _alert_embed(message_to_edit)
             visit_id = self.visit_id or self._get_visit_id_from_embed(embed)
 
             # Already claimed: anyone may still open the report, but the claim stays with the first mod
@@ -1814,7 +1816,7 @@ class TravelerActionView(discord.ui.View):
             )
 
             # The button stays enabled so other mods can open the report too
-            await message_to_edit.edit(embed=embed)
+            await _edit_alert(message_to_edit, embed, bot=self.bot)
             # Mirror the claim so the web radar shows who is looking into this
             cog = self.bot.get_cog("FlightLoggerCog") if self.bot else None
             if cog and visit_id:
@@ -1843,7 +1845,7 @@ class TravelerActionView(discord.ui.View):
             await interaction.response.defer(ephemeral=True)
         except (discord.NotFound, discord.HTTPException):
             return  # Stale or already-acknowledged interaction, silently ignore
-        ign = self.ign or self._get_ign_from_embed(interaction.message.embeds[0])
+        ign = self.ign or self._get_ign_from_embed(_alert_embed(interaction.message))
         # Show confirmation dialog
         confirm_view = AdmitConfirmView(self, ign, interaction.message)
         await self._offer_website_admit(interaction, confirm_view)
@@ -1889,7 +1891,7 @@ class TravelerActionView(discord.ui.View):
             await interaction.response.defer(ephemeral=True)
         except (discord.NotFound, discord.HTTPException):
             return
-        ign = self.ign or self._get_ign_from_embed(interaction.message.embeds[0])
+        ign = self.ign or self._get_ign_from_embed(_alert_embed(interaction.message))
         msg = f"**{ign or 'Visitor'}** dismissed."
         await self._resolve_alert(
             interaction, "DISMISSED", COLOR_DISMISS, msg, log_message=interaction.message
@@ -1897,8 +1899,8 @@ class TravelerActionView(discord.ui.View):
         cog = self.bot.get_cog("FlightLoggerCog") if self.bot else None
         if cog:
             visit_id = self.visit_id
-            if not visit_id and interaction.message and interaction.message.embeds:
-                visit_id = self._get_visit_id_from_embed(interaction.message.embeds[0])
+            if not visit_id and interaction.message:
+                visit_id = self._get_visit_id_from_embed(_alert_embed(interaction.message))
             if not visit_id and ign:
                 visit_id = await cog._get_recent_visit_id_by_ign(ign)
             await cog.add_warning(None, interaction.guild.id, None, interaction.user.id, visit_id, action_type='DISMISS')
@@ -2129,7 +2131,7 @@ class VerifiedFlightFlagView(discord.ui.View):
             alert_embed.set_image(url=Config.FOOTER_LINE)
             alert_embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
-            alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
+            alert_msg = await _send_alert(output_channel, alert_embed, action_view)
             await _remember_alert(self.bot, visit_id, alert_msg)
 
         # Log the flag action in the warnings table (None user_id = no linked Discord member)
@@ -2227,6 +2229,67 @@ def _component_link_url(components, label: str) -> str | None:
         if found:
             return found
     return None
+
+
+# ─── Review alerts as cards (utils/alert_card.py) ────────────────────────────
+# The alert code works on an embed: _alert_embed() reads it from a card (or an older embed alert),
+# and the card is drawn again from the edited embed. Buttons keep their persistent custom ids.
+
+def _alert_embed(message) -> discord.Embed | None:
+    """The alert's embed: an older embed alert's own, or the one written into a card's text."""
+    if message is None:
+        return None
+    if message.embeds:
+        return message.embeds[0]
+    if not _is_v2(message):
+        return None
+    texts = _component_texts(message.components)
+    if not texts:
+        return None
+    colour = next((c.accent_colour for c in message.components if getattr(c, "accent_colour", None)), None)
+    return discord.Embed.from_dict(alert_card.decode(texts, int(colour) if colour is not None else None))
+
+
+def _alert_layout(embed: discord.Embed, view: discord.ui.View | None = None) -> discord.ui.LayoutView:
+    """The alert as one card: the embed's content, then `view`'s buttons in rows inside it."""
+    header, blocks, footer = alert_card.encode(embed.to_dict())
+    colour = embed.colour.value if embed.colour else COLOR_INVESTIGATION
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(_card_container(MenuCard((header, *blocks), colour, footer=footer or None),
+                                    _menu_rows(view) if view is not None else []))
+    return layout
+
+
+async def _send_alert(channel, embed: discord.Embed, view: discord.ui.View | None):
+    """Post a review alert as a card. Mentions in it never ping (an embed's never did)."""
+    return await channel.send(view=_alert_layout(embed, view), allowed_mentions=discord.AllowedMentions.none())
+
+
+def _alert_buttons(message, embed: discord.Embed | None, bot) -> "TravelerActionView | None":
+    """A TravelerActionView with only the buttons `message` shows now (an R1 reminder has just Ban and
+    Dismiss; a closed alert none). A card edit replaces every component, so they are drawn again."""
+    shown = set(_component_custom_ids(getattr(message, "components", None)))
+    if not shown:
+        return None
+    view = TravelerActionView(bot, _alert_ign(embed), visit_id=_alert_visit_id(embed))
+    for item in list(view.children):
+        if getattr(item, "custom_id", None) not in shown:
+            view.remove_item(item)
+    return view if view.children else None
+
+
+_KEEP_BUTTONS = object()
+
+
+async def _edit_alert(message, embed: discord.Embed, view=_KEEP_BUTTONS, bot=None) -> None:
+    """Show the edited `embed` on the alert as a card. By default the buttons it shows stay; view=None
+    removes them. An older embed alert becomes a card."""
+    if view is _KEEP_BUTTONS:
+        view = _alert_buttons(message, embed, bot)
+    kwargs: dict = {"view": _alert_layout(embed, view), "allowed_mentions": discord.AllowedMentions.none()}
+    if not _is_v2(message):
+        kwargs.update(content=None, embed=None)
+    await message.edit(**kwargs)
 
 
 def _flight_card_layout(card: "vfc.FlightCard", bot=None) -> discord.ui.LayoutView:
@@ -3065,13 +3128,8 @@ class FlightLoggerCog(commands.Cog):
             if visit_id is None and original_view is not None:
                 # Fall back to IGN-based lookup (handles bot-restart case where visit_id wasn't in view)
                 ign = getattr(original_view, 'ign', None)
-                if not ign and log_message and log_message.embeds:
-                    for field in log_message.embeds[0].fields:
-                        if "Traveler (IGN)" in field.name:
-                            m = re.search(r"```(?:yaml)?\n(.*?)\n?```", field.value)
-                            if m:
-                                ign = m.group(1).strip()
-                            break
+                if not ign and log_message:
+                    ign = _alert_ign(_alert_embed(log_message))
                 if ign:
                     visit_id = await self._get_recent_visit_id_by_ign(ign)
             if visit_id is not None:
@@ -3211,7 +3269,7 @@ class FlightLoggerCog(commands.Cog):
                 await self.note_dodo_request(visit_id, dodo_req)
 
             await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
-            alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
+            alert_msg = await _send_alert(output_channel, alert_embed, action_view)
             await self.set_visit_alert(visit_id, alert_msg)
             
             # Record in DB
@@ -3333,7 +3391,7 @@ class FlightLoggerCog(commands.Cog):
             await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
-            alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
+            alert_msg = await _send_alert(output_channel, alert_embed, action_view)
             await self.set_visit_alert(visit_id, alert_msg)
 
             await self.add_warning(
@@ -3451,7 +3509,7 @@ class FlightLoggerCog(commands.Cog):
             await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
-            alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
+            alert_msg = await _send_alert(output_channel, alert_embed, action_view)
             await self.set_visit_alert(visit_id, alert_msg)
 
             await self.add_warning(
@@ -3558,7 +3616,7 @@ class FlightLoggerCog(commands.Cog):
         alert_embed.set_footer(text="Chopaeng Camp - Flight Logger", icon_url=guild_icon)
         await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id,
                                           status=detail.get("dodo_reveal"))
-        alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
+        alert_msg = await _send_alert(output_channel, alert_embed, TravelerActionView(self.bot, ign, visit_id=visit_id))
         await self.set_visit_alert(visit_id, alert_msg)
 
     async def _trigger_island_access_mismatch_flag(
@@ -3632,7 +3690,7 @@ class FlightLoggerCog(commands.Cog):
             await self._add_dodo_reveal_field(alert_embed, destination, timestamp, ign, member.id, visit_id)
 
             action_view = TravelerActionView(self.bot, ign, visit_id=visit_id)
-            alert_msg = await output_channel.send(embed=alert_embed, view=action_view)
+            alert_msg = await _send_alert(output_channel, alert_embed, action_view)
             await self.set_visit_alert(visit_id, alert_msg)
 
             await self.add_warning(
@@ -3751,7 +3809,7 @@ class FlightLoggerCog(commands.Cog):
         embed.set_footer(text="Chopaeng Camp™ • Flight Logger · pattern check, not proof")
         view = discord.ui.View()
         view.add_item(discord.ui.Button(label="Open in Dashboard", url=DASHBOARD_FLIGHTS_URL, style=discord.ButtonStyle.link))
-        await channel.send(embed=embed, view=view)
+        await _send_alert(channel, embed, view)
         logger.info(f"[FLIGHT] Code-sharing report for {rid}: {len(strangers)} strangers")
 
     @tasks.loop(hours=1)
@@ -3849,7 +3907,7 @@ class FlightLoggerCog(commands.Cog):
                             if getattr(item, 'custom_id', None) not in ['fl_ban', 'fl_dismiss']:
                                 view.remove_item(item)
 
-                        await x_channel.send(embed=embed, view=view)
+                        await _send_alert(x_channel, embed, view)
 
                     await db.run(update(W).where(W.c.id == warning_id).values(r1_reminder_sent=1))
         except Exception as exc:
@@ -4462,7 +4520,7 @@ class FlightLoggerCog(commands.Cog):
                 alert_embed.set_footer(text="Chopaeng Camp™ • Flight Logger", icon_url=guild_icon)
                 await self._add_dodo_reveal_field(alert_embed, destination, now, ign, account.get("user_id"), visit_id,
                                                   status=reveal)
-                alert_msg = await output_channel.send(embed=alert_embed, view=TravelerActionView(self.bot, ign, visit_id=visit_id))
+                alert_msg = await _send_alert(output_channel, alert_embed, TravelerActionView(self.bot, ign, visit_id=visit_id))
                 await self.set_visit_alert(visit_id, alert_msg)
 
         xlog_channel = self.bot.get_channel(Config.XLOG_VERBOSE_CHANNEL_ID)
@@ -4821,9 +4879,10 @@ class FlightLoggerCog(commands.Cog):
                     try:
                         existing_msg = await output_channel.fetch_message(existing_msg_id)
                         # Only reuse the message if the alert is still pending (not yet resolved)
-                        if existing_msg.embeds:
+                        existing_embed = _alert_embed(existing_msg)
+                        if existing_embed is not None:
                             status_field = next(
-                                (f for f in existing_msg.embeds[0].fields if f.name == "Status"),
+                                (f for f in existing_embed.fields if f.name == "Status"),
                                 None
                             )
                             if status_field is None or "PENDING REVIEW" not in status_field.value:
@@ -4842,7 +4901,7 @@ class FlightLoggerCog(commands.Cog):
 
                 if existing_msg:
                     # Update the existing alert with a re-join counter instead of spamming a new message
-                    embed = existing_msg.embeds[0]
+                    embed = _alert_embed(existing_msg)
                     rejoin_count = 1
                     updated_fields = []
                     has_rejoin_field = False
@@ -4868,7 +4927,7 @@ class FlightLoggerCog(commands.Cog):
                     embed.clear_fields()
                     for name, value, inline in updated_fields:
                         embed.add_field(name=name, value=value, inline=inline)
-                    await existing_msg.edit(embed=embed)
+                    await _edit_alert(existing_msg, embed, bot=self.bot)
                     await self.set_visit_alert(visit_id, existing_msg)
                     self._pending_alerts[alert_key] = (existing_msg.id, alert_ts)
                     logger.info(f"[FLIGHT] Updated existing alert for {ign} (re-join attempt #{rejoin_count})")
@@ -4958,7 +5017,7 @@ class FlightLoggerCog(commands.Cog):
                             )
 
                     view = TravelerActionView(self.bot, ign, visit_id=visit_id)
-                    sent_msg = await output_channel.send(embed=embed, view=view)
+                    sent_msg = await _send_alert(output_channel, embed, view)
                     await self.set_visit_alert(visit_id, sent_msg)
                     self._pending_alerts[alert_key] = (sent_msg.id, alert_ts)
 

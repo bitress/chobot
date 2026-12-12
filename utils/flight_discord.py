@@ -19,7 +19,7 @@ from typing import Any
 from utils.config import Config
 from utils.discord_http import json_request
 from utils.helpers import clean_text, pretty_name
-from utils import verified_flight_card as vfc
+from utils import alert_card, verified_flight_card as vfc
 
 logger = logging.getLogger("FlightDiscord")
 
@@ -402,7 +402,20 @@ def post_flight_alert(visit: dict, verdict: str, detail: dict) -> dict | None:
         "footer": _footer("Chopaeng Camp™ • Flight Logger (website check)"),
         "timestamp": datetime.fromtimestamp(visit["timestamp"], tz=timezone.utc).isoformat(),
     }
-    return _send(Config.FLIGHT_LOG_CHANNEL_ID, {"embeds": [embed], "components": TRAVELER_ACTION_COMPONENTS})
+    return _send(Config.FLIGHT_LOG_CHANNEL_ID, alert_card.card_payload(embed, TRAVELER_ACTION_COMPONENTS))
+
+
+def _read_alert(message: Any) -> tuple[dict | None, bool]:
+    """(the alert's embed, whether the message is an older embed alert). A card's embed is read back
+    from its text (utils/alert_card.py)."""
+    if not isinstance(message, dict):
+        return None, False
+    if message.get("embeds"):
+        return _clean_embed(message["embeds"][0]), True
+    texts, color = alert_card.texts_from_components(message.get("components") or [])
+    if not texts:
+        return None, False
+    return alert_card.decode(texts, color), False
 
 
 def _clean_embed(embed: dict[str, Any]) -> dict[str, Any]:
@@ -441,10 +454,9 @@ def close_flight_alert(
     url = f"{API}/channels/{channel_id}/messages/{message_id}"
     try:
         message = json_request(url, headers=headers, timeout=10)
-        embeds = message.get("embeds") if isinstance(message, dict) else None
-        if not embeds:
+        embed, legacy = _read_alert(message)
+        if embed is None:
             return False
-        embed = _clean_embed(embeds[0])
         fields = [f for f in embed.get("fields", []) if "Investigating" not in f["name"] and "Action Taken" not in f["name"]]
 
         if action == "undo":
@@ -476,7 +488,7 @@ def close_flight_alert(
             fields.append({"name": "Status", "value": status, "inline": True})
         embed["fields"] = fields
         embed["color"] = color
-        json_request(url, method="PATCH", headers=headers, payload={"embeds": [embed], "components": []}, timeout=10)
+        json_request(url, method="PATCH", headers=headers, payload=alert_card.card_payload(embed, upgrade=legacy), timeout=10)
         return True
     except Exception as exc:
         logger.warning("[FlightDiscord] Could not update alert %s/%s: %s", channel_id, message_id, exc)
@@ -494,10 +506,9 @@ def mark_flight_alert_investigating(channel_id: Any, message_id: Any, mod_name: 
     url = f"{API}/channels/{channel_id}/messages/{message_id}"
     try:
         message = json_request(url, headers=headers, timeout=10)
-        embeds = message.get("embeds") if isinstance(message, dict) else None
-        if not embeds:
+        embed, legacy = _read_alert(message)
+        if embed is None:
             return False
-        embed = _clean_embed(embeds[0])
         if "CASE CLOSED" in str((embed.get("author") or {}).get("name") or ""):
             return False  # already resolved: never reopen it by claiming
         fields = [f for f in embed.get("fields", []) if "Investigating" not in f["name"]]
@@ -517,7 +528,10 @@ def mark_flight_alert_investigating(channel_id: Any, message_id: Any, mod_name: 
             if status_field:
                 status_field["value"] = f"{EMOJI_INVESTIGATE} **PENDING REVIEW**"
         embed["fields"] = fields
-        json_request(url, method="PATCH", headers=headers, payload={"embeds": [embed]}, timeout=10)
+        # A card edit replaces every component: send the alert's buttons again
+        rows = alert_card.action_rows(message.get("components") or [])
+        json_request(url, method="PATCH", headers=headers,
+                     payload=alert_card.card_payload(embed, rows, upgrade=legacy), timeout=10)
         return True
     except Exception as exc:
         logger.warning("[FlightDiscord] Could not mark alert %s/%s investigating: %s", channel_id, message_id, exc)
