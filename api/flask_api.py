@@ -1724,6 +1724,23 @@ def process_island(entry, island_type):
     }
 
 
+_NO_DODO = {"", "00000", "-----", "GETTIN'", "NONE", "NULL"}
+
+
+def _dodo_fingerprint(island_name, dodo_code):
+    """A short keyed hash of an island's current Dodo code, or None when there is no live code.
+
+    It changes whenever the code does (an island restart), so the Drop Bot page can tell a
+    revealed code went stale. It can't be turned back into the code without the server secret,
+    so it's safe to send to people who may not see the code itself.
+    """
+    code = str(dodo_code or "").strip().upper()
+    if code in _NO_DODO:
+        return None
+    msg = f"{str(island_name or '').strip().lower()}:{code}".encode()
+    return hmac.new(Config.FLASK_SECRET_KEY.encode(), msg, hashlib.sha256).hexdigest()[:12]
+
+
 def _build_island_response(
     entry,
     island_type,
@@ -1779,6 +1796,7 @@ def _build_island_response(
         visitor_list = live_telemetry.get("visitor_list", [])
         raw_dodo = live_telemetry.get("raw_dodo")
         dodo_code = raw_dodo if is_valid else ("GETTIN'" if is_refreshing else None)
+        valid_dodo = raw_dodo if is_valid else None
         sysbot_online = True
     else:
         status = "OFFLINE"
@@ -1786,6 +1804,7 @@ def _build_island_response(
         visitors = 0
         visitor_list = []
         raw_dodo = None
+        valid_dodo = None
         sysbot_online = False
 
     # Access gating:
@@ -1829,6 +1848,8 @@ def _build_island_response(
         "cat":               island_cat,
         "description":       db_island.get("description", ""),
         "dodo_code":         dodo_code,
+        # Changes when the code does; lets a page that revealed a hidden code notice it went stale.
+        "dodo_rev":          _dodo_fingerprint(name, valid_dodo) if viewer_has_access and not is_order_island else None,
         "visitors":          visitors,
         "visitor_list":      visitor_list,
         "items":             db_island.get("items", []),
@@ -2970,7 +2991,7 @@ def reveal_dodo(name):
 
     # Patreon / Twitch accounts without Discord have no server nickname to fix
     warning = nickname_warning_for(user.get("nickname")) if discord_id.isdigit() else None
-    response_payload = {"island": target, "dodo_code": dodo_code}
+    response_payload = {"island": target, "dodo_code": dodo_code, "dodo_rev": _dodo_fingerprint(target, dodo_code)}
     if warning:
         response_payload["warning"] = warning
 
@@ -3405,7 +3426,7 @@ def get_islands():
 
 # Live fields only: what changes minute to minute, for clients that poll one island.
 ISLAND_STATUS_FIELDS = (
-    "id", "name", "status", "dodo_code", "bot_online", "console_stage", "visitors", "visitor_list",
+    "id", "name", "status", "dodo_code", "dodo_rev", "bot_online", "console_stage", "visitors", "visitor_list",
     "game_time", "gametime", "is_nooks_open", "nooks_status", "nooks_message", "mode", "notice",
 )
 
