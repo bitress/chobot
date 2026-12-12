@@ -17,7 +17,7 @@ Persistent panel (posted with /orderpanel, refreshed every 30s):
 The panel is sticky: when messages bury it, it is reposted at the bottom of the channel. Its status
 says how busy the line is (quiet / steady / busy).
 
-Pocket builder (ephemeral). The order screen shows only Find items · Bundles · Place order, the item
+Pocket builder (ephemeral Components V2 cards). The order screen shows only Find items · Bundles · Place order, the item
 list, and Type a list · Villager · More; saved loadouts, custom hex and Clear are under More:
   • Add items by typing (`Gold nugget 30, Royal crown, 09C9 x10`), or search the catalog
     and pick a color/pattern for items that have several
@@ -225,6 +225,166 @@ async def _edit_original_card(interaction: discord.Interaction, view: discord.ui
         if exc.status != 400:
             raise
         await interaction.edit_original_response(view=view)   # already a card
+
+
+# ─── Menu cards: the pocket builder's menus shown as Components V2 cards ──────────
+
+CARD_TEXT_MAX = 3900   # Discord allows 4000 characters of text per message; the footer needs a little
+
+
+@dataclass(frozen=True)
+class MenuCard:
+    """What a pocket menu shows above its controls: text blocks (the first is the header, shown beside
+    `thumbnail`), and the card's accent colour."""
+
+    blocks: tuple[str, ...]
+    color: int = PANEL_EMBED_COLOR
+    thumbnail: str | None = None
+
+
+def _notice_block(notice: str | None) -> str:
+    """A one-off message ("✅ Added …", "❌ …") as a quote, so it stands out under the header."""
+    return f">>> {notice.strip()[:1000]}" if notice and notice.strip() else ""
+
+
+def _card_from_embed(embed: discord.Embed) -> MenuCard:
+    """
+    A menu embed as card blocks: the title and the description's first paragraph are the header, the
+    rest of the description follows, an "ℹ️" notice field goes right under the header, inline fields
+    share one line, and every other field is its own block.
+    """
+    first, _, rest = (embed.description or "").partition("\n\n")
+    head = "\n".join(p for p in (f"## {embed.title}" if embed.title else "", first) if p)
+    notices: list[str] = []
+    blocks: list[str] = [rest]
+    inline: list[str] = []
+
+    def flush() -> None:
+        if inline:
+            blocks.append(" · ".join(inline))
+            inline.clear()
+
+    for f in embed.fields:
+        name, value = (f.name or "").strip(), (f.value or "").strip()
+        if name == "ℹ️":
+            notices.append(_notice_block(value))
+        elif f.inline:
+            inline.append(f"**{name}** {' '.join(value.splitlines())}")
+        else:
+            flush()
+            blocks.append(f"**{name}**\n{value}")
+    flush()
+    color = embed.colour.value if embed.colour else PANEL_EMBED_COLOR
+    thumbnail = embed.thumbnail.url if embed.thumbnail and embed.thumbnail.url else None
+    return MenuCard(tuple(b for b in [head or "\u200b", *notices, *blocks] if b), color, thumbnail)
+
+
+def _fit_blocks(blocks: list[str], limit: int = CARD_TEXT_MAX) -> list[str]:
+    """Drop empty blocks and shorten the longest one (at a line break) until all of them fit `limit`."""
+    blocks = [b for b in blocks if b]
+    over = sum(map(len, blocks)) - limit
+    if over > 0 and blocks:
+        i = max(range(len(blocks)), key=lambda k: len(blocks[k]))
+        cut = blocks[i][: max(0, len(blocks[i]) - over - 2)]
+        blocks[i] = (cut.rsplit("\n", 1)[0] if "\n" in cut else cut) + "\n…"
+    return blocks
+
+
+def _menu_rows(menu: discord.ui.View) -> list[list[discord.ui.Item]]:
+    """The menu's buttons and selects grouped into action rows by their `row`, in row order."""
+    fixed: dict[int, list[discord.ui.Item]] = {}
+    loose: list[discord.ui.Item] = []
+    for item in menu.children:
+        (fixed.setdefault(item.row, []) if item.row is not None else loose).append(item)
+    rows = [fixed[r] for r in sorted(fixed)]
+    for item in loose:
+        if rows and len(rows[-1]) < 5 and sum(i.width for i in rows[-1]) + item.width <= 5:
+            rows[-1].append(item)
+        else:
+            rows.append([item])
+    return rows
+
+
+class _MenuHost(discord.ui.LayoutView):
+    """
+    Shows a menu (a classic View holding the buttons, selects and state) as one Components V2 card:
+    the card's text, then the menu's controls in rows inside the card. Clicks go to the menu's own
+    callbacks and owner check; when the card times out it shows the menu's "expired" notice.
+    A menu that is shown again gets a new host, and the old one is stopped.
+    """
+
+    def __init__(self, menu: discord.ui.View, card: MenuCard):
+        super().__init__(timeout=menu.timeout)
+        previous = getattr(menu, "_host", None)
+        if previous is not None:
+            previous.stop()
+        menu._host = self   # type: ignore[attr-defined]
+        self.menu, self.card = menu, card
+        self._build()
+
+    def _build(self, notice: str | None = None) -> None:
+        self.clear_items()
+        card = self.card
+        blocks = _fit_blocks([*card.blocks, notice or ""])
+        head = discord.ui.TextDisplay(blocks[0])
+        parts: list[discord.ui.Item] = [
+            discord.ui.Section(head, accessory=discord.ui.Thumbnail(card.thumbnail)) if card.thumbnail else head
+        ]
+        if len(blocks) > 1:
+            parts.append(discord.ui.Separator())
+            parts += [discord.ui.TextDisplay(b) for b in blocks[1:]]
+        parts += [discord.ui.ActionRow(*row) for row in _menu_rows(self.menu)]
+        parts.append(discord.ui.TextDisplay(f"-# {PANEL_FOOTER_TEXT}"))
+        self.add_item(discord.ui.Container(*parts, accent_colour=card.color))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.menu.interaction_check(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        await self.menu.on_error(interaction, error, item)
+
+    async def on_timeout(self) -> None:
+        menu = self.menu
+        if not isinstance(menu, _OwnedView):
+            return
+        menu.disable_all()
+        self._build(f"-# {menu.expired_notice}")
+        target = menu._interaction or menu._orig_interaction
+        editor = target.edit_original_response if target else (menu.message.edit if menu.message else None)
+        if editor is not None:
+            with contextlib.suppress(Exception):
+                await editor(view=self)
+
+
+class _Hosted:
+    """Mixin for menus shown by a _MenuHost: stopping the menu also stops its card."""
+
+    _host: _MenuHost | None = None
+
+    def stop(self) -> None:
+        super().stop()   # type: ignore[misc]
+        if self._host is not None:
+            self._host.stop()
+
+
+class _Menu(_Hosted, _OwnedView):
+    """Base of the pocket builder's menus."""
+
+
+class _OrderFilterView(_Hosted, CatalogFilterView):
+    """The shared catalog filter menu, re-shown as a card after every change."""
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        self._build()
+        await _swap(interaction, None, self.embed(), self)
+
+
+async def _send_menu(interaction: discord.Interaction, menu: _OwnedView, card: MenuCard | discord.Embed) -> None:
+    """Open `menu` as a new private card (the interaction is already deferred)."""
+    if isinstance(card, discord.Embed):
+        card = _card_from_embed(card)
+    _adopt(menu, interaction)
+    menu.message = await interaction.followup.send(view=_MenuHost(menu, card), ephemeral=True, wait=True)
 
 
 def _embed(title: str, description: str = "", color: int = PANEL_EMBED_COLOR) -> discord.Embed:
@@ -1003,15 +1163,26 @@ def build_order_card(data: dict, order_id: str, summary: str = "", **kw) -> disc
     return _content_card(order_card_content(data, order_id, summary, **kw))
 
 
-def slots_field(cart: OrderCart) -> str:
-    """`**12** / 40` with a bar under it, and a warning once the pocket is nearly full."""
+def slots_line(cart: OrderCart) -> str:
+    """`🎒 **12** / 40 slots ▰▰▰▱▱▱▱▱▱▱`, with a warning once the pocket is nearly full."""
     left = ORDER_MAX_SLOTS - cart.slots
-    text = f"**{cart.slots}** / {ORDER_MAX_SLOTS}\n`{_bar(cart.slots, ORDER_MAX_SLOTS)}`"
+    text = f"🎒 **{cart.slots}** / {ORDER_MAX_SLOTS} slots  `{_bar(cart.slots, ORDER_MAX_SLOTS)}`"
     if cart.slots and left <= 0:
-        text += "\n⚠️ Pocket full"
+        text += " · ⚠️ Pocket full"
     elif cart.slots and left <= SLOTS_WARN_AT:
-        text += f"\n⚠️ {left} slot{'s' if left != 1 else ''} left"
+        text += f" · ⚠️ {left} slot{'s' if left != 1 else ''} left"
     return text
+
+
+def _who_line(label: str, username: str, cart: OrderCart) -> str:
+    who = discord.utils.escape_markdown(username)[:100]
+    villager = discord.utils.escape_markdown(cart.villager[0]) if cart.villager else "none"
+    return f"-# {label} **{who}** · 🏠 Villager: {villager}"
+
+
+def _pocket_text(cart: OrderCart, limit: int) -> str:
+    text = "\n".join(pocket_rows(cart))
+    return text[:limit].rsplit("\n", 1)[0] + "\n…" if len(text) > limit else text
 
 
 def pocket_rows(cart: OrderCart) -> list[str]:
@@ -1034,62 +1205,61 @@ def pocket_rows(cart: OrderCart) -> list[str]:
     return [f"`{i:02}` {line.label}" for i, line in numbered]
 
 
-def build_pocket_embed(cart: OrderCart, username: str, notice: str | None = None, status_line: str | None = None) -> discord.Embed:
+def build_pocket_card(cart: OrderCart, username: str, notice: str | None = None, status_line: str | None = None) -> MenuCard:
     """The order screen. Always tells the member what to do next."""
-    embed = _embed("🛒 Your order")
+    head = "## 🛒 Your order\n" + _who_line("Ordering as", username, cart)
+    if status_line:
+        head += f"\n-# Order Bot: {status_line}"
     if cart.is_empty:
-        embed.description = (
+        return MenuCard((
+            head,
+            _notice_block(notice),
             "**How to order**\n"
             "1️⃣ Press **Find items** and pick what you want (or grab a ready-made **Bundle**)\n"
             "2️⃣ Press **Place order**\n"
-            "3️⃣ I'll DM you a Dodo code when it's your turn — fly in and pick everything up"
-        )
-    else:
-        text = "\n".join(pocket_rows(cart))
-        if len(text) > 3400:
-            text = text[:3400].rsplit("\n", 1)[0] + "\n…"
-        embed.description = (text + "\n\n" if text else "") + "👉 Happy with it? Press **Place order**. Tap an item in the menu to change it."
-        # The newest item's picture, so the screen shows what was just added.
-        image = next((url for url in (_line_image(line) for line in reversed(cart.lines[-5:])) if url), "")
-        if image:
-            embed.set_thumbnail(url=image)
-    embed.add_field(name="Slots", value=slots_field(cart), inline=True)
-    embed.add_field(name="🏠 Villager", value=cart.villager[0] if cart.villager else "None", inline=True)
-    embed.add_field(name="Ordering as", value=discord.utils.escape_markdown(username)[:100], inline=True)
-    if status_line:
-        embed.add_field(name="Order Bot", value=status_line, inline=False)
-    if notice:
-        embed.add_field(name="ℹ️", value=notice[:1000], inline=False)
-    return embed
+            "3️⃣ I'll DM you a Dodo code when it's your turn — fly in and pick everything up",
+        ))
+    # The newest item's picture, so the screen shows what was just added.
+    image = next((url for url in (_line_image(line) for line in reversed(cart.lines[-5:])) if url), "")
+    return MenuCard(
+        (
+            head,
+            _notice_block(notice),
+            _pocket_text(cart, 3000),
+            slots_line(cart),
+            "-# 👉 Happy with it? Press **Place order**. Pick an item in the menu to change it.",
+        ),
+        thumbnail=image or None,
+    )
 
 
-def build_review_embed(cart: OrderCart, username: str, status: dict, queue_data: Any) -> discord.Embed:
+def build_review_card(cart: OrderCart, username: str, status: dict, queue_data: Any) -> MenuCard:
     """Last look before the order is sent: everything in it, where it goes, and how long the wait is."""
     island = _order_island()
-    embed = _embed("✈️ Check your order", f"This pocket goes to **{island}**. Press **Send order** to join the queue.")
-    text = "\n".join(pocket_rows(cart)) or "—"
-    if len(text) > 3000:
-        text = text[:3000].rsplit("\n", 1)[0] + "\n…"
-    embed.description += "\n\n" + text
-    embed.add_field(name="Slots", value=slots_field(cart), inline=True)
-    embed.add_field(name="🏠 Villager", value=cart.villager[0] if cart.villager else "None", inline=True)
-    embed.add_field(name="Flying in as", value=discord.utils.escape_markdown(username)[:100], inline=True)
-    if _bot_accepting(status):
+    head = (
+        f"## ✈️ Check your order\nThis pocket goes to **{island}**. Press **Send order** to join the queue.\n"
+        + _who_line("Flying in as", username, cart)
+    )
+    accepting = _bot_accepting(status)
+    if accepting:
         entries = _queue_entries(queue_data)
         waiting = len(entries) or int(status.get("queue_count") or 0)
         wait = _queue_wait(entries)
         line = f"🟢 Open · **{waiting}** in line" + (f" · about **{wait} min** wait" if wait else "") if waiting else "🟢 Open · no wait, you'd be first"
     else:
         line = "🔴 Not taking orders right now. Your pocket stays saved, so try again in a bit."
-    embed.add_field(name="Order Bot", value=line, inline=False)
-    embed.add_field(
-        name="Before you send",
-        value="• Keep your **DMs open**, that's where the Dodo code goes\n• Make room in your **in-game pockets**\n"
-              + ("• Have an **empty plot** for your villager\n" if cart.villager else "")
-              + "• Fly in quickly once the gate opens",
-        inline=False,
+    return MenuCard(
+        (
+            head,
+            _pocket_text(cart, 2800) or "—",
+            slots_line(cart) + f"\n**Order Bot** {line}",
+            "**Before you send**\n• Keep your **DMs open**, that's where the Dodo code goes\n"
+            "• Make room in your **in-game pockets**\n"
+            + ("• Have an **empty plot** for your villager\n" if cart.villager else "")
+            + "• Fly in quickly once the gate opens",
+        ),
+        color=PANEL_EMBED_COLOR if accepting else PANEL_EMBED_COLOR_WARN,
     )
-    return embed
 
 
 def build_guide_card() -> discord.ui.LayoutView:
@@ -1248,33 +1418,39 @@ def is_order_panel_message(message: discord.Message) -> bool:
 
 # ─── Views: pocket builder ────────────────────────────────────────────────────
 
-async def _swap(interaction: discord.Interaction, old: discord.ui.View | None, embed: discord.Embed, new: discord.ui.View | None) -> None:
-    """Replace the menu on the interaction's message. Stops `old` so its timeout can't clobber `new`."""
-    if old is not None:
+async def _swap(
+    interaction: discord.Interaction, old: discord.ui.View | None, card: MenuCard | discord.Embed, new: _OwnedView,
+) -> None:
+    """
+    Show menu `new` as a card on the interaction's message. Stops `old` so its timeout can't clobber
+    `new`. `new` may be the menu already shown, to show it again after a change.
+    """
+    if old is not None and old is not new:
         old.stop()
+    if isinstance(card, discord.Embed):
+        card = _card_from_embed(card)
+    _adopt(new, interaction)
+    host = _MenuHost(new, card)
     message = interaction.message
-    if message is not None and message.flags.components_v2:
-        # A card (e.g. a finished order's tracker) can't go back to an embed: open the menu as a new message.
-        kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True}
-        if new is not None:
-            kwargs["view"] = new
+    # Clearing the embed turns an older embed message into a card; a card is edited with the view only.
+    clear: dict[str, Any] = {} if message is not None and message.flags.components_v2 else {"content": None, "embed": None}
+    try:
         if interaction.response.is_done():
-            sent = await interaction.followup.send(wait=True, **kwargs)
+            await interaction.edit_original_response(view=host, **clear)
         else:
-            await interaction.response.send_message(**kwargs)
-            sent = await interaction.original_response()
-        if isinstance(new, _OwnedView):
-            new.message = sent
-        return
-    if new is not None:
-        _adopt(new, interaction)
-    if interaction.response.is_done():
-        await interaction.edit_original_response(embed=embed, view=new)
-    else:
-        await interaction.response.edit_message(embed=embed, view=new)
+            await interaction.response.edit_message(view=host, **clear)
+    except discord.HTTPException as exc:
+        if exc.status != 400 or not clear:
+            raise
+        # That message can't become a card: open the menu as a new message instead.
+        if interaction.response.is_done():
+            new.message = await interaction.followup.send(view=host, ephemeral=True, wait=True)
+        else:
+            await interaction.response.send_message(view=host, ephemeral=True)
+            new.message = await interaction.original_response()
 
 
-class PocketView(_OwnedView):
+class PocketView(_Menu):
     """
     The order builder ("pocket"). A fresh instance is created for every render.
 
@@ -1323,8 +1499,7 @@ class PocketView(_OwnedView):
 
     async def render(self, interaction: discord.Interaction, notice: str | None = None, *, undo: str | None = None) -> None:
         view = PocketView(self.cog, self.user_id, self.username, page=self.page, undo=undo)
-        embed = self.cog.pocket_embed(self.user_id, self.username, notice)
-        await _swap(interaction, self, embed, view)
+        await _swap(interaction, self, self.cog.pocket_card(self.user_id, self.username, notice), view)
 
     async def _edit(self, interaction: discord.Interaction) -> None:
         cart = self.cog.cart(self.user_id)
@@ -1537,7 +1712,7 @@ class VillagerModal(discord.ui.Modal, title="Move-in villager"):
         await self.parent.render(interaction, notice)
 
 
-class _SubView(_OwnedView):
+class _SubView(_Menu):
     """A menu opened from the pocket; "Back" returns to it."""
 
     expired_notice = PocketView.expired_notice
@@ -1549,7 +1724,7 @@ class _SubView(_OwnedView):
 
     async def back_to_pocket(self, interaction: discord.Interaction, notice: str | None = None, *, undo: str | None = None) -> None:
         view = PocketView(self.cog, self.user_id, self.username, undo=undo)
-        await _swap(interaction, self, self.cog.pocket_embed(self.user_id, self.username, notice), view)
+        await _swap(interaction, self, self.cog.pocket_card(self.user_id, self.username, notice), view)
 
     @discord.ui.button(label="Back to my order", emoji="↩️", style=discord.ButtonStyle.secondary, row=4)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -1832,7 +2007,7 @@ class SearchResultsView(_SubView):
     @discord.ui.button(label="Filters", emoji="🎛️", style=discord.ButtonStyle.secondary, row=3)
     async def open_filters(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Category, colour, season and language menu (shared with the DropBot catalog)."""
-        view = CatalogFilterView(self.user_id, self.all_hits, self.filters, self.language, self._filters_done)
+        view = _OrderFilterView(self.user_id, self.all_hits, self.filters, self.language, self._filters_done)
         await _swap(interaction, self, view.embed(), view)
 
     async def _filters_done(self, interaction: discord.Interaction, filters: CatalogFilters, language: str) -> None:
@@ -1874,7 +2049,7 @@ class MoreView(_SubView):
         if not self._confirming:
             self._confirming = True
             button.label = "Tap again to clear everything"
-            await interaction.response.edit_message(view=self)
+            await _swap(interaction, None, self.embed(), self)
             return
         cart = self.cog.cart(self.user_id)
         before = cart.to_json()
@@ -2169,7 +2344,7 @@ class BundleView(_SubView):
     async def _show_page(self, interaction: discord.Interaction, page: int) -> None:
         self.page = max(0, min(page, self.pages - 1))
         self._render()
-        await interaction.response.edit_message(embed=self.embed(), view=self)
+        await _swap(interaction, None, self.embed(), self)
 
     async def _picked(self, interaction: discord.Interaction) -> None:
         bundle = self.bundles[int((interaction.data or {}).get("values", ["0"])[0])]
@@ -2180,11 +2355,11 @@ class BundleView(_SubView):
 class _BundlePageButton(discord.ui.Button):
     def __init__(self, view: "BundleView", delta: int, label: str, *, disabled: bool):
         super().__init__(label=label, style=discord.ButtonStyle.secondary, row=1, disabled=disabled)
-        self._view = view
+        self._bundles = view   # not `_view`: discord.py sets that to whatever view shows the button
         self._delta = delta
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self._view._show_page(interaction, self._view.page + self._delta)
+        await self._bundles._show_page(interaction, self._bundles.page + self._delta)
 
 
 def _loadouts_embed(loadouts: list[tuple[str, OrderCart]]) -> discord.Embed:
@@ -2400,7 +2575,7 @@ class ReorderView(_OrderCardView):
             return
         self.stop()
         self.cog.replace_cart(self.user_id, cart)
-        # On failure submit_order shows the pocket (with the reason) in a new message: this one is a card.
+        # On failure submit_order shows the pocket (with the reason) in place of this card.
         await self.cog.submit_order(interaction, PocketView(self.cog, self.user_id, username))
 
 
@@ -2526,10 +2701,10 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
             await asyncio.to_thread(cf.get_user_language, user_id)   # cached for the catalog views
         return self._carts[user_id]
 
-    def pocket_embed(self, user_id: int, username: str, notice: str | None = None) -> discord.Embed:
+    def pocket_card(self, user_id: int, username: str, notice: str | None = None) -> MenuCard:
         """The order screen with the latest known Order Bot status (open? how long is the line?)."""
         fresh = self._status_line if time.monotonic() - self._status_at < STATUS_LINE_MAX_AGE * 3 else None
-        return build_pocket_embed(self.cart(user_id), username, notice, fresh)
+        return build_pocket_card(self.cart(user_id), username, notice, fresh)
 
     async def refresh_status_line(self) -> None:
         """Re-read the bot status and queue when the cached line is old. Never raises."""
@@ -2655,9 +2830,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
             notes.append(await self.set_villager(user.id, villager))
         notice = "\n".join(n for n in notes if n) or None
         await self.refresh_status_line()
-        view = PocketView(self, user.id, username)
-        embed = self.pocket_embed(user.id, username, notice)
-        await interaction.followup.send(embed=embed, view=_adopt(view, interaction), ephemeral=True)
+        await _send_menu(interaction, PocketView(self, user.id, username), self.pocket_card(user.id, username, notice))
 
     async def review_order(self, interaction: discord.Interaction, parent: "PocketView | _SubView") -> None:
         """Place order → the review screen with the full pocket, the line, and Send order."""
@@ -2669,7 +2842,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         client = _client()
         status, queue_data = await asyncio.gather(client.get_bot_status(), client.get_queue())
         view = ReviewView(parent, _bot_accepting(status))
-        await _swap(interaction, parent, build_review_embed(cart, parent.username, status, queue_data), view)
+        await _swap(interaction, parent, build_review_card(cart, parent.username, status, queue_data), view)
 
     async def show_my_order(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -2699,7 +2872,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         parent = PocketView(self, interaction.user.id, username)
         parent.stop()   # only used to carry the cog/user/username into the sub-menu
         view = HistoryView(parent, orders, labels)
-        await interaction.followup.send(embed=build_history_embed(orders, labels), view=_adopt(view, interaction), ephemeral=True)
+        await _send_menu(interaction, view, build_history_embed(orders, labels))
 
     # ── Submit / cancel ───────────────────────────────────────────────────────
 
@@ -3243,7 +3416,7 @@ class OrderBotCog(commands.Cog, name="OrderBot"):
         parent = PocketView(self, interaction.user.id, username)
         parent.stop()
         view = BundleView(parent, bundles)
-        await interaction.followup.send(embed=view.embed(), view=_adopt(view, interaction), ephemeral=True)
+        await _send_menu(interaction, view, view.embed())
 
     @app_commands.command(name="orderpanel", description="Post the Order Bot panel in this channel")
     @app_commands.describe(remove="Remove the panel from this channel instead of posting it")

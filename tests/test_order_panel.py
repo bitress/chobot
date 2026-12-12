@@ -248,27 +248,181 @@ def test_guide_and_error_cards():
     assert err.children[0].accent_colour == ob.PANEL_EMBED_COLOR_ERR and _btns(err)["Go"].url == "https://x/y"
 
 
-def test_swap_opens_a_new_message_over_a_card():
+# ─── Pocket builder cards ─────────────────────────────────────────────────────
+
+@pytest.fixture
+def pocket(monkeypatch):
+    """A fake cog with one member's pocket; catalog lookups are switched off."""
+    monkeypatch.setattr(ob, "_line_item", lambda line: None)
+    monkeypatch.setattr(ob, "_line_image", lambda line: "")
+    cart = ob.OrderCart()
+    return SimpleNamespace(cart=lambda uid: cart, save_cart=lambda uid: None, the_cart=cart)
+
+
+def _texts(view):
+    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
+
+
+def test_pocket_card_empty_explains_what_to_do(pocket):
+    card = ob.build_pocket_card(pocket.the_cart, "Ily | Celestia", status_line="🟢 Open · no wait")
+    assert card.blocks[0] == ("## 🛒 Your order\n-# Ordering as **Ily \\| Celestia** · 🏠 Villager: none"
+                              "\n-# Order Bot: 🟢 Open · no wait")
+    assert card.blocks[2].startswith("**How to order**") and card.thumbnail is None
+
+
+def test_pocket_card_lists_items_slots_and_notice(pocket):
+    cart = pocket.the_cart
+    cart.lines += [ob.OrderLine("gold nugget", 30), ob.OrderLine("Royal crown")]
+    cart.villager = ("Raymond", "cat23")
+    card = ob.build_pocket_card(cart, "Ily", "✅ Added **Royal crown**.")
+    assert "🏠 Villager: Raymond" in card.blocks[0]
+    assert card.blocks[1] == ">>> ✅ Added **Royal crown**."
+    assert card.blocks[2] == "`01` Gold nugget ×30\n`02` Royal crown"
+    assert card.blocks[3].startswith("🎒 **31** / 40 slots") and "⚠️ 9 slots left" not in card.blocks[3]
+
+
+def test_slots_line_warns_when_nearly_full():
+    cart = ob.OrderCart([ob.OrderLine("Fence", 37)])
+    assert ob.slots_line(cart).endswith(" · ⚠️ 3 slots left")
+    cart.lines[0].qty = 40
+    assert ob.slots_line(cart).endswith(" · ⚠️ Pocket full")
+
+
+def test_review_card_closed_is_amber(pocket):
+    pocket.the_cart.lines.append(ob.OrderLine("Royal crown"))
+    card = ob.build_review_card(pocket.the_cart, "Ily", PAUSED, {})
+    assert card.blocks[0].startswith("## ✈️ Check your order\nThis pocket goes to **Sinta**.")
+    assert "🔴 Not taking orders" in card.blocks[2] and card.color == ob.PANEL_EMBED_COLOR_WARN
+    assert ob.build_review_card(pocket.the_cart, "Ily", OPEN, QUEUE).color == ob.PANEL_EMBED_COLOR
+
+
+def test_card_from_embed():
+    embed = discord.Embed(title="🔍 Results", description="**3** items\nPick one.\n\n`01` A\n`02` B")
+    embed.set_thumbnail(url="https://x/a.png")
+    embed.add_field(name="🎒 Pocket", value="**2** / 40 slots", inline=True)
+    embed.add_field(name="🌐 Names", value="Japanese", inline=True)
+    embed.add_field(name="Hex", value="`0B64`", inline=False)
+    embed.add_field(name="ℹ️", value="✅ Added A.", inline=False)
+    card = ob._card_from_embed(embed)
+    assert card.blocks == (
+        "## 🔍 Results\n**3** items\nPick one.",
+        ">>> ✅ Added A.",
+        "`01` A\n`02` B",
+        "**🎒 Pocket** **2** / 40 slots · **🌐 Names** Japanese",
+        "**Hex**\n`0B64`",
+    )
+    assert card.thumbnail == "https://x/a.png"
+
+
+def test_fit_blocks_shortens_the_longest_block():
+    blocks = ob._fit_blocks(["head", "", "\n".join(f"row {i}" for i in range(2000))], limit=500)
+    assert len(blocks) == 2 and sum(map(len, blocks)) <= 500 and blocks[1].endswith("\n…")
+
+
+def test_pocket_menu_is_a_card_with_its_controls(pocket):
+    pocket.the_cart.lines.append(ob.OrderLine("Royal crown"))
+
+    def build():
+        menu = ob.PocketView(pocket, 42, "Ily")
+        return menu, ob._MenuHost(menu, ob.build_pocket_card(pocket.the_cart, "Ily"))
+
+    menu, host = _built(build)
+    rows = [c for c in host.walk_children() if isinstance(c, discord.ui.ActionRow)]
+    labels = [[getattr(i, "label", None) or i.placeholder for i in row.children] for row in rows]
+    assert labels == [
+        ["Find items", "Bundles", "Place order"],
+        ["Tap an item to change color, quantity, or remove…"],
+        ["Type a list", "Villager", "Edit quantities", "More"],
+    ]
+    assert host.children[0].accent_colour == ob.PANEL_EMBED_COLOR and menu._host is host
+    assert all(i.view is host for row in rows for i in row.children)
+
+
+def test_menu_host_checks_owner_and_stops_with_the_menu(pocket):
+    def build():
+        menu = ob.PocketView(pocket, 42, "Ily")
+        return menu, ob._MenuHost(menu, ob.build_pocket_card(pocket.the_cart, "Ily"))
+
+    menu, host = _built(build)
     sent = []
 
-    async def followup_send(wait, **kwargs):
-        sent.append(kwargs)
-        return "new-message"
+    async def send_message(text, ephemeral):
+        sent.append(text)
 
-    interaction = SimpleNamespace(
-        message=SimpleNamespace(flags=discord.MessageFlags(components_v2=True)),
-        response=SimpleNamespace(is_done=lambda: True),
-        followup=SimpleNamespace(send=followup_send),
-    )
+    stranger = SimpleNamespace(user=SimpleNamespace(id=7), response=SimpleNamespace(send_message=send_message))
+    assert asyncio.run(host.interaction_check(stranger)) is False and sent == ["This menu isn't yours."]
+    menu.stop()
+    assert host.is_finished()
+
+
+def test_menu_host_timeout_disables_and_says_expired(pocket):
+    edits = []
+
+    async def edit_original_response(view):
+        edits.append(view)
 
     async def run():
-        menu = ob._OwnedView(42)
-        await ob._swap(interaction, None, discord.Embed(title="pocket"), menu)
-        return menu
+        menu = ob.PocketView(pocket, 42, "Ily")
+        menu._orig_interaction = SimpleNamespace(edit_original_response=edit_original_response)
+        host = ob._MenuHost(menu, ob.build_pocket_card(pocket.the_cart, "Ily"))
+        await host.on_timeout()
+        return host
 
-    menu = asyncio.run(run())
-    assert sent[0]["ephemeral"] is True and sent[0]["embed"].title == "pocket" and sent[0]["view"] is menu
-    assert menu.message == "new-message"
+    host = asyncio.run(run())
+    assert edits == [host] and all(b.disabled for b in _btns(host).values())
+    assert f"-# {ob.PocketView.expired_notice}" in _texts(host)
+
+
+def _swap_interaction(v2: bool, edits: list):
+    async def edit_message(**kwargs):
+        edits.append(kwargs)
+
+    return SimpleNamespace(
+        message=SimpleNamespace(flags=discord.MessageFlags(components_v2=v2)),
+        response=SimpleNamespace(is_done=lambda: False, edit_message=edit_message),
+    )
+
+
+def test_swap_edits_the_card_in_place(pocket):
+    edits = []
+
+    async def run():
+        old = ob.PocketView(pocket, 42, "Ily")
+        old_host = ob._MenuHost(old, ob.MenuCard(("old",)))
+        new = ob.MoreView(old)
+        await ob._swap(_swap_interaction(True, edits), old, new.embed(), new)
+        return old_host, new
+
+    old_host, new = asyncio.run(run())
+    assert old_host.is_finished() and set(edits[0]) == {"view"} and edits[0]["view"] is new._host
+    assert _texts(new._host)[0] == "## ⚙️ More options"
+
+
+def test_swap_turns_an_embed_message_into_a_card(pocket):
+    edits = []
+
+    async def run():
+        menu = ob.PocketView(pocket, 42, "Ily")
+        await ob._swap(_swap_interaction(False, edits), None, ob.MenuCard(("hi",)), menu)
+
+    asyncio.run(run())
+    assert edits[0]["content"] is None and edits[0]["embed"] is None
+
+
+def test_clear_needs_two_taps_and_reshows_the_card(pocket):
+    pocket.the_cart.lines.append(ob.OrderLine("Royal crown"))
+    edits = []
+
+    async def run():
+        parent = ob.PocketView(pocket, 42, "Ily")
+        more = ob.MoreView(parent)
+        first = ob._MenuHost(more, ob._card_from_embed(more.embed()))
+        await more.clear.callback(_swap_interaction(True, edits))
+        return more, first
+
+    more, first = asyncio.run(run())
+    assert more.clear.label == "Tap again to clear everything" and pocket.the_cart.lines
+    assert first.is_finished() and edits[0]["view"] is more._host is not first
 
 
 def test_edit_original_card_retries_without_embed():
