@@ -142,9 +142,14 @@ def _card_from_embed(embed: discord.Embed) -> MenuCard:
         tuple(b for b in [head or "\u200b", *notices, *blocks] if b and b.strip("\u200b").strip()) or ("\u200b",),
         embed.colour.value if embed.colour else PANEL_EMBED_COLOR,
         embed.thumbnail.url if embed.thumbnail and embed.thumbnail.url else None,
-        embed.image.url if embed.image and embed.image.url else None,
+        embed.image.url if embed.image and embed.image.url and embed.image.url not in _decorative_images() else None,
         footer if footer and footer != PANEL_FOOTER_TEXT else None,
     )
+
+
+def _decorative_images() -> set[str]:
+    """Images embeds use as a divider (the footer line); a card has its own divider."""
+    return {url for url in (getattr(Config, "FOOTER_LINE", None),) if url}
 
 
 def _menu_card(content: str | None = None, embed: discord.Embed | None = None) -> MenuCard:
@@ -226,6 +231,8 @@ class _MenuHost(discord.ui.LayoutView):
             previous.stop()
         menu._host = self   # type: ignore[attr-defined]
         self.menu, self.card = menu, card
+        self._message: discord.Message | None = None            # set when shown by editing a known message
+        self._last_interaction: discord.Interaction | None = None
         self._build()
 
     def _build(self, notice: str | None = None) -> None:
@@ -235,8 +242,10 @@ class _MenuHost(discord.ui.LayoutView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         allowed = await self.menu.interaction_check(interaction)
         message = getattr(interaction, "message", None)
-        if allowed and message is not None:
-            _SHOWN[message.id] = self
+        if allowed:
+            self._last_interaction = interaction
+            if message is not None:
+                _SHOWN[message.id] = self
         return allowed
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
@@ -245,6 +254,23 @@ class _MenuHost(discord.ui.LayoutView):
     async def on_timeout(self) -> None:
         menu = self.menu
         if not isinstance(menu, _OwnedView):
+            # Any other View: let it time out as it would on its own (its on_timeout, and wait()
+            # returning True), then show its controls disabled. A finished menu has moved on.
+            if menu.is_finished():
+                return
+            menu._dispatch_timeout()
+            for item in menu.children:
+                if hasattr(item, "disabled") and not getattr(item, "url", None):
+                    item.disabled = True
+            self._build()
+            if self._last_interaction is not None:
+                editor = self._last_interaction.edit_original_response
+            elif self._message is not None:
+                editor = self._message.edit
+            else:
+                return
+            with contextlib.suppress(Exception):
+                await editor(view=self)
             return
         menu.disable_all()
         self._build(f"-# {menu.expired_notice}")
@@ -256,7 +282,7 @@ class _MenuHost(discord.ui.LayoutView):
 
 
 def _v2(
-    interaction: discord.Interaction | None,
+    target: discord.Interaction | discord.Message | None,
     content: Any = MISSING,
     *,
     embed: Any = MISSING,
@@ -265,29 +291,46 @@ def _v2(
 ) -> dict[str, Any]:
     """
     Keyword arguments that show `content` / `embed` / a classic menu `view` as one Components V2 card,
-    for send_message, followup.send, edit_message and edit_original_response. A LayoutView is used as
-    it is. On an older embed message the text and embed are cleared, which turns it into a card.
-    `replace=True` (edits): the card last clicked on that message is stopped, so its timeout can't
-    overwrite what is shown now.
+    for send_message, followup.send, reply, send, edit_message, edit_original_response and
+    Message.edit. `target` is the interaction (its message is the one edited), the message being
+    edited, or None for a new message. A LayoutView is used as it is.
+
+      • On an older embed message the text and embed are cleared, which turns it into a card.
+      • Only a view (e.g. its buttons disabled): the card keeps the text it shows.
+      • view=None alone (remove the buttons): the card keeps its text without controls.
+      • replace=True (edits): the card last clicked on that message is stopped, so its timeout
+        can't overwrite what is shown now.
     """
+    message = target if isinstance(target, discord.Message) else getattr(target, "message", None)
+    shown = _SHOWN.get(message.id) if message is not None else None
     text = content if isinstance(content, str) and content else None
     emb = embed if isinstance(embed, discord.Embed) else None
+    is_card = message is None or message.flags.components_v2
     if isinstance(view, discord.ui.LayoutView):
         layout = view
     elif isinstance(view, discord.ui.View):
-        layout = _MenuHost(view, _menu_card(text, emb))
+        if text is None and emb is None and content is MISSING and embed is MISSING:
+            previous = getattr(view, "_host", None) or shown
+            card = previous.card if previous is not None else MenuCard(("\u200b",))
+        else:
+            card = _menu_card(text, emb)
+        layout = _MenuHost(view, card)
     elif text is None and emb is None:
-        return {} if view is MISSING else {"view": view}
+        if view is MISSING or not is_card:
+            return {} if view is MISSING else {"view": view}
+        if shown is None:
+            return {}   # nothing known to keep: leave the card as it is
+        layout = _static_card(shown.card)
     else:
         layout = _static_card(_menu_card(text, emb))
-    message = getattr(interaction, "message", None)
     kwargs: dict[str, Any] = {"view": layout}
     if message is not None and not message.flags.components_v2:
         kwargs.update(content=None, embed=None)
-    if replace and message is not None:
-        shown = _SHOWN.get(message.id)
-        if shown is not None and shown is not layout:
-            shown.stop()
+    if replace and shown is not None and shown is not layout:
+        shown.stop()
+    if isinstance(layout, _MenuHost) and isinstance(target, discord.Message):
+        layout._message = target
+        _SHOWN[target.id] = layout
     return kwargs
 
 

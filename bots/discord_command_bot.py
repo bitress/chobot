@@ -47,7 +47,7 @@ from utils.sysbot_api import get_island_sysbot_client, _INVALID_DODO_CODES
 from utils.sysbot_telemetry import get_cached_island_telemetry
 from bots.cogs.drop_bot_cog import DropBotCog
 from bots.cogs.dropbot.status import _panel_signature
-from bots.cogs.dropbot.ui_base import _component_texts, _edit_panel
+from bots.cogs.dropbot.ui_base import _component_texts, _edit_panel, _v2
 from bots.cogs.order_bot_cog import OrderBotCog
 from bots.nickname_panel import (
     NicknamePanelView,
@@ -698,22 +698,11 @@ class SuggestionSelect(discord.ui.Select):
             )
 
             if embed:
-                await interaction.response.edit_message(
-                    content=hey_line(interaction.user.id, self.private, ", look what I found!"),
-                    embed=embed,
-                    view=result_view,
-                )
+                await interaction.response.edit_message(**_v2(interaction, content=hey_line(interaction.user.id, self.private, ", look what I found!"), embed=embed, view=result_view, replace=True))
             else:
-                await interaction.response.edit_message(
-                    content=f"**{display_name}** is not currently available on any Sub Island.",
-                    embed=None,
-                    view=result_view,
-                )
+                await interaction.response.edit_message(**_v2(interaction, content=f"**{display_name}** is not currently available on any Sub Island.", embed=None, view=result_view, replace=True))
         else:
-            await interaction.response.send_message(
-                "Error: Item data lost. Please try searching again.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="Error: Item data lost. Please try searching again."), ephemeral=True)
 
 
 class SuggestionView(discord.ui.View):
@@ -727,10 +716,7 @@ class SuggestionView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Ensure only requester can use the menu"""
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "This menu is for the requester only.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="This menu is for the requester only."), ephemeral=True)
             return False
         return True
 
@@ -777,15 +763,9 @@ class FindQueryModal(discord.ui.Modal, title="🔍 Search Items & Villagers"):
                     search_type="villager", author_id=self.author_id, private=self.private,
                 )
                 if embed:
-                    await interaction.edit_original_response(
-                        content=hey_line(self.author_id, self.private, ", look who I found!"),
-                        embed=embed, view=result_view
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=hey_line(self.author_id, self.private, ", look who I found!"), embed=embed, view=result_view, replace=True))
                 else:
-                    await interaction.edit_original_response(
-                        content=f"**{pretty_name(raw)}** is not currently on any Sub Island.",
-                        embed=None, view=result_view
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=f"**{pretty_name(raw)}** is not currently on any Sub Island.", embed=None, view=result_view, replace=True))
                 return
 
             # No hit — show suggestions
@@ -796,9 +776,9 @@ class FindQueryModal(discord.ui.Modal, title="🔍 Search Items & Villagers"):
             )
             if suggestions:
                 view = SuggestionView(self.cog, suggestions, "villager", self.author_id, private=self.private)
-                await interaction.edit_original_response(content=hey, embed=embed_fail, view=view)
+                await interaction.edit_original_response(**_v2(interaction, content=hey, embed=embed_fail, view=view, replace=True))
             else:
-                await interaction.edit_original_response(content=hey, embed=embed_fail, view=None)
+                await interaction.edit_original_response(**_v2(interaction, content=hey, embed=embed_fail, view=None, replace=True))
 
         else:  # item (default)
             with self.cog.data_manager.lock:
@@ -822,15 +802,9 @@ class FindQueryModal(discord.ui.Modal, title="🔍 Search Items & Villagers"):
                     search_type="item", author_id=self.author_id, private=self.private,
                 )
                 if embed:
-                    await interaction.edit_original_response(
-                        content=hey_line(self.author_id, self.private, ", look what I found!"),
-                        embed=embed, view=result_view
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=hey_line(self.author_id, self.private, ", look what I found!"), embed=embed, view=result_view, replace=True))
                 else:
-                    await interaction.edit_original_response(
-                        content=f"**{display_name}** is not currently available on any Sub Island.",
-                        embed=None, view=result_view
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=f"**{display_name}** is not currently available on any Sub Island.", embed=None, view=result_view, replace=True))
                 return
 
             suggestion_keys = await self.cog.suggest_item_keys(search_term, limit=25)
@@ -842,14 +816,14 @@ class FindQueryModal(discord.ui.Modal, title="🔍 Search Items & Villagers"):
             )
             if suggestions:
                 view = SuggestionView(self.cog, suggestions, "item", self.author_id, private=self.private)
-                await interaction.edit_original_response(content=hey, embed=embed_fail, view=view)
+                await interaction.edit_original_response(**_v2(interaction, content=hey, embed=embed_fail, view=view, replace=True))
             else:
-                await interaction.edit_original_response(content=hey, embed=embed_fail, view=None)
+                await interaction.edit_original_response(**_v2(interaction, content=hey, embed=embed_fail, view=None, replace=True))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         logger.exception(f"[FindQueryModal] Error: {error}")
         if not interaction.response.is_done():
-            await interaction.response.send_message("❌ Something went wrong. Please try again.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong. Please try again."), ephemeral=True)
 
 
 class FindResultView(discord.ui.View):
@@ -881,9 +855,7 @@ class FindResultView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "These buttons belong to the original requester.", ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="These buttons belong to the original requester."), ephemeral=True)
             return False
         return True
 
@@ -923,19 +895,11 @@ class FindResultView(discord.ui.View):
                     nooki_data=nooki_data, island_map=island_map or {}, private=self.private,
                 )
                 if embed:
-                    await interaction.edit_original_response(
-                        content=refreshed(", look who I found!"), embed=embed, view=self
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=refreshed(", look who I found!"), embed=embed, view=self, replace=True))
                 else:
-                    await interaction.edit_original_response(
-                        content=f"🔄 Refreshed — **{pretty_name(self.last_display)}** is not on any Sub Island right now.",
-                        embed=None, view=self
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=f"🔄 Refreshed — **{pretty_name(self.last_display)}** is not on any Sub Island right now.", embed=None, view=self, replace=True))
             else:
-                await interaction.edit_original_response(
-                    content=f"🔄 Refreshed — **{pretty_name(self.last_display)}** could not be found.",
-                    embed=None, view=self
-                )
+                await interaction.edit_original_response(**_v2(interaction, content=f"🔄 Refreshed — **{pretty_name(self.last_display)}** could not be found.", embed=None, view=self, replace=True))
         else:  # item
             with self.cog.data_manager.lock:
                 found_locations = self.cog.data_manager.cache.get(self.last_query)
@@ -949,19 +913,11 @@ class FindResultView(discord.ui.View):
                     island_map=island_map or {}, private=self.private,
                 )
                 if embed:
-                    await interaction.edit_original_response(
-                        content=refreshed(", look what I found!"), embed=embed, view=self
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=refreshed(", look what I found!"), embed=embed, view=self, replace=True))
                 else:
-                    await interaction.edit_original_response(
-                        content=f"🔄 Refreshed — **{display_name}** is not available on any Sub Island right now.",
-                        embed=None, view=self
-                    )
+                    await interaction.edit_original_response(**_v2(interaction, content=f"🔄 Refreshed — **{display_name}** is not available on any Sub Island right now.", embed=None, view=self, replace=True))
             else:
-                await interaction.edit_original_response(
-                    content=f"🔄 Refreshed — **{self.last_display}** could not be found.",
-                    embed=None, view=self
-                )
+                await interaction.edit_original_response(**_v2(interaction, content=f"🔄 Refreshed — **{self.last_display}** could not be found.", embed=None, view=self, replace=True))
 
     # ── Random ────────────────────────────────────────────────────────────────
 
@@ -976,9 +932,7 @@ class FindResultView(discord.ui.View):
             display_map = cache.get("_display", {})
 
         if not all_items:
-            await interaction.edit_original_response(
-                content="No items in cache yet. Try again later!", embed=None, view=self
-            )
+            await interaction.edit_original_response(**_v2(interaction, content="No items in cache yet. Try again later!", embed=None, view=self, replace=True))
             return
 
         random_key = random.choice(all_items)
@@ -1000,17 +954,11 @@ class FindResultView(discord.ui.View):
             )
             if embed:
                 embed.title = f"🎲 Random: {display_name}"
-                await interaction.edit_original_response(
-                    content="🎲 Here's a random item!" if self.private
-                    else f"🎲 Hey <@{self.author_id}>, here's a random item!",
-                    embed=embed, view=random_view
-                )
+                await interaction.edit_original_response(**_v2(interaction, content="🎲 Here's a random item!" if self.private
+                    else f"🎲 Hey <@{self.author_id}>, here's a random item!", embed=embed, view=random_view, replace=True))
                 return
 
-        await interaction.edit_original_response(
-            content=f"🎲 Random suggestion: **{display_name}** — try `!find {display_name}` to check availability!",
-            embed=None, view=random_view
-        )
+        await interaction.edit_original_response(**_v2(interaction, content=f"🎲 Random suggestion: **{display_name}** — try `!find {display_name}` to check availability!", embed=None, view=random_view, replace=True))
 
     # ── House (villagers only) ────────────────────────────────────────────────
 
@@ -1024,11 +972,9 @@ class FindResultView(discord.ui.View):
             if nooki_data else None
         )
         if house_embed:
-            await interaction.followup.send(embed=house_embed, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=house_embed), ephemeral=True)
         else:
-            await interaction.followup.send(
-                f"🏠 No house info available for **{pretty_name(self.last_display)}**.", ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"🏠 No house info available for **{pretty_name(self.last_display)}**."), ephemeral=True)
 
     async def on_timeout(self):
         """Disable all buttons when the view times out."""
@@ -1112,7 +1058,7 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
             interaction.client.cogs.get("DiscordCommandCog") if interaction.client else None
         )
         if not cog:
-            await interaction.followup.send("❌ Bot not ready. Try again in a moment.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Bot not ready. Try again in a moment."), ephemeral=True)
             return
 
         raw = self.query.value.strip()
@@ -1150,14 +1096,9 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
                 nooki_data=nooki_data, island_map=island_map or {}, private=True
             )
             if embed:
-                await interaction.followup.send(
-                    embed=embed, view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, embed=embed, view=result_view), ephemeral=True)
             else:
-                await interaction.followup.send(
-                    content=f"**{pretty_name(raw)}** is not currently on any Sub Island.",
-                    view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"**{pretty_name(raw)}** is not currently on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         # 4. Direct hit: Item on island
@@ -1171,14 +1112,9 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
                 interaction, item_display, found_item_locs, is_villager=False, island_map=island_map or {}, private=True
             )
             if embed:
-                await interaction.followup.send(
-                    embed=embed, view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, embed=embed, view=result_view), ephemeral=True)
             else:
-                await interaction.followup.send(
-                    content=f"**{item_display}** is not currently available on any Sub Island.",
-                    view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"**{item_display}** is not currently available on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         # 5. Check if it's a known villager (in DB or Nookipedia) but not currently on an island
@@ -1193,10 +1129,7 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
                 cog=cog, last_query=search_term, last_display=raw,
                 search_type="villager", author_id=interaction.user.id, private=True,
             )
-            await interaction.followup.send(
-                content=f"**{pretty_name(raw)}** is not currently on any Sub Island.",
-                view=result_view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"**{pretty_name(raw)}** is not currently on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         # 6. Check if exact item key in cache (catalog item not placed on islands)
@@ -1205,10 +1138,7 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
                 cog=cog, last_query=search_term, last_display=item_display,
                 search_type="item", author_id=interaction.user.id, private=True,
             )
-            await interaction.followup.send(
-                content=f"**{item_display}** is not currently available on any Sub Island.",
-                view=result_view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"**{item_display}** is not currently available on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         # 7. Fuzzy suggestions: Check both villagers and items
@@ -1222,25 +1152,19 @@ class FindStationModal(discord.ui.Modal, title="🔍 Find Station"):
         if v_suggestions and (v_top_score >= 85 or not i_suggestions):
             embed_fail = cog.create_fail_embed(interaction, raw, [s[1] for s in v_suggestions], is_villager=True, private=True)
             view = SuggestionView(cog, v_suggestions, "villager", interaction.user.id, private=True)
-            await interaction.followup.send(
-                embed=embed_fail, view=view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail, view=view), ephemeral=True)
         elif i_suggestions:
             embed_fail = cog.create_fail_embed(interaction, raw, [disp for _, disp in i_suggestions], private=True)
             view = SuggestionView(cog, i_suggestions, "item", interaction.user.id, private=True)
-            await interaction.followup.send(
-                embed=embed_fail, view=view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail, view=view), ephemeral=True)
         else:
             embed_fail = cog.create_fail_embed(interaction, raw, [], private=True)
-            await interaction.followup.send(
-                embed=embed_fail, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         logger.exception(f"[FindStationModal] Error: {error}")
         if not interaction.response.is_done():
-            await interaction.response.send_message("❌ Something went wrong. Try again.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong. Try again."), ephemeral=True)
 
 
 class FindPanelView(discord.ui.LayoutView):
@@ -1311,7 +1235,7 @@ class FindPanelView(discord.ui.LayoutView):
             cog = interaction.client.cogs.get("DiscordCommandCog")
 
         if not cog:
-            await interaction.followup.send("Bot not ready yet. Try again in a moment.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="Bot not ready yet. Try again in a moment."), ephemeral=True)
             return
 
         with cog.data_manager.lock:
@@ -1320,7 +1244,7 @@ class FindPanelView(discord.ui.LayoutView):
             display_map = cache.get("_display", {})
 
         if not all_items:
-            await interaction.followup.send("No items cached yet. Try again shortly!", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="No items cached yet. Try again shortly!"), ephemeral=True)
             return
 
         random_key = random.choice(all_items)
@@ -1344,16 +1268,10 @@ class FindPanelView(discord.ui.LayoutView):
             )
             if embed:
                 embed.title = f"🎲 Random: {display_name}"
-                await interaction.followup.send(
-                    content="🎲 Here's a random item!",
-                    embed=embed, view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content="🎲 Here's a random item!", embed=embed, view=result_view), ephemeral=True)
                 return
 
-        await interaction.followup.send(
-            content=f"🎲 Random suggestion: **{display_name}** — click Search Again to check availability!",
-            view=result_view, ephemeral=True
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"🎲 Random suggestion: **{display_name}** — click Search Again to check availability!", view=result_view), ephemeral=True)
 
 
 class _FindPanelItemModal(discord.ui.Modal, title="🔍 Search Items"):
@@ -1373,7 +1291,7 @@ class _FindPanelItemModal(discord.ui.Modal, title="🔍 Search Items"):
             interaction.client.cogs.get("DiscordCommandCog") if interaction.client else None
         )
         if not cog:
-            await interaction.followup.send("❌ Bot not ready. Try again in a moment.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Bot not ready. Try again in a moment."), ephemeral=True)
             return
 
         raw = self.query.value.strip()
@@ -1400,14 +1318,9 @@ class _FindPanelItemModal(discord.ui.Modal, title="🔍 Search Items"):
                 interaction, display_name, found_locations, is_villager=False, island_map=island_map or {}, private=True
             )
             if embed:
-                await interaction.followup.send(
-                    embed=embed, view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, embed=embed, view=result_view), ephemeral=True)
             else:
-                await interaction.followup.send(
-                    content=f"**{display_name}** is not currently available on any Sub Island.",
-                    view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"**{display_name}** is not currently available on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         suggestion_keys = await cog.suggest_item_keys(search_term, limit=25)
@@ -1417,18 +1330,14 @@ class _FindPanelItemModal(discord.ui.Modal, title="🔍 Search Items"):
         embed_fail = cog.create_fail_embed(interaction, raw, [disp for _, disp in suggestions], private=True)
         if suggestions:
             view = SuggestionView(cog, suggestions, "item", interaction.user.id, private=True)
-            await interaction.followup.send(
-                embed=embed_fail, view=view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail, view=view), ephemeral=True)
         else:
-            await interaction.followup.send(
-                embed=embed_fail, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         logger.exception(f"[_FindPanelItemModal] Error: {error}")
         if not interaction.response.is_done():
-            await interaction.response.send_message("❌ Something went wrong. Try again.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong. Try again."), ephemeral=True)
 
 
 class _FindPanelVillagerModal(discord.ui.Modal, title="🐾 Search Villagers"):
@@ -1448,7 +1357,7 @@ class _FindPanelVillagerModal(discord.ui.Modal, title="🐾 Search Villagers"):
             interaction.client.cogs.get("DiscordCommandCog") if interaction.client else None
         )
         if not cog:
-            await interaction.followup.send("❌ Bot not ready. Try again in a moment.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Bot not ready. Try again in a moment."), ephemeral=True)
             return
 
         raw = self.query.value.strip()
@@ -1470,14 +1379,9 @@ class _FindPanelVillagerModal(discord.ui.Modal, title="🐾 Search Villagers"):
                 nooki_data=nooki_data, island_map=island_map or {}, private=True
             )
             if embed:
-                await interaction.followup.send(
-                    embed=embed, view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, embed=embed, view=result_view), ephemeral=True)
             else:
-                await interaction.followup.send(
-                    content=f"**{pretty_name(raw)}** is not currently on any Sub Island.",
-                    view=result_view, ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"**{pretty_name(raw)}** is not currently on any Sub Island.", view=result_view), ephemeral=True)
             return
 
         matches = process.extract(search_term, list(villager_map.keys()), limit=3, scorer=fuzz.WRatio)
@@ -1485,18 +1389,14 @@ class _FindPanelVillagerModal(discord.ui.Modal, title="🐾 Search Villagers"):
         embed_fail = cog.create_fail_embed(interaction, raw, [s[1] for s in suggestions], is_villager=True, private=True)
         if suggestions:
             view = SuggestionView(cog, suggestions, "villager", interaction.user.id, private=True)
-            await interaction.followup.send(
-                embed=embed_fail, view=view, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail, view=view), ephemeral=True)
         else:
-            await interaction.followup.send(
-                embed=embed_fail, ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, embed=embed_fail), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         logger.exception(f"[_FindPanelVillagerModal] Error: {error}")
         if not interaction.response.is_done():
-            await interaction.response.send_message("❌ Something went wrong. Try again.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ Something went wrong. Try again."), ephemeral=True)
 
 class RebootConfirmView(discord.ui.View):
     """Confirm/cancel buttons shown before actually rebooting an island."""
@@ -1509,10 +1409,7 @@ class RebootConfirmView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Only the person who ran this command can confirm it.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, content="Only the person who ran this command can confirm it."), ephemeral=True)
             return False
         return True
 
@@ -1660,11 +1557,8 @@ class SubRulesView(discord.ui.View):
         if timed_out_until or restriction:
             kind = "timeout" if timed_out_until else str(restriction.get("action_type") or "restriction").lower()
             ends = timed_out_until or (restriction or {}).get("expires_at")
-            await interaction.followup.send(
-                f"⛔ Your island access is suspended ({kind})."
-                + (f" You can accept the Sub Rules again <t:{int(ends)}:R>." if ends else " Please contact a moderator."),
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"⛔ Your island access is suspended ({kind})."
+                + (f" You can accept the Sub Rules again <t:{int(ends)}:R>." if ends else " Please contact a moderator.")), ephemeral=True)
             return
 
         already_has_role = False
@@ -1694,17 +1588,11 @@ class SubRulesView(discord.ui.View):
             logger.warning("[SUB_RULES] Failed to record acceptance in DB for %s: %s", interaction.user.id, exc)
 
         if already_has_role:
-            await interaction.followup.send(
-                f"✅ You have already accepted the Sub Rules and already have the <@&{role_id}> role! Welcome to our subscriber islands!",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"✅ You have already accepted the Sub Rules and already have the <@&{role_id}> role! Welcome to our subscriber islands!"), ephemeral=True)
         else:
-            await interaction.followup.send(
-                f"🎉 **Sub Rules Accepted!**\n\n"
+            await interaction.followup.send(**_v2(interaction, content=f"🎉 **Sub Rules Accepted!**\n\n"
                 f"Thank you for reading and agreeing to our Sub Rules. You have been granted the <@&{role_id}> role!\n\n"
-                f"You now have access to our subscriber treasure islands. Please remember to always leave via the airport and have fun!",
-                ephemeral=True,
-            )
+                f"You now have access to our subscriber treasure islands. Please remember to always leave via the airport and have fun!"), ephemeral=True)
 
 
 def build_order_rules_embed(guild: Optional[discord.Guild] = None) -> discord.Embed:
@@ -1761,11 +1649,13 @@ class OrderRulesView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         embed = build_order_rules_embed(interaction.guild)
-        await interaction.response.send_message(
-            embed=embed,
-            content="Please read all the rules above carefully. Once you understand them, click **`Done!`** on the main message to get access!",
-            ephemeral=True,
+        # In the card this note comes after the rules, so it closes the card.
+        embed.add_field(
+            name="​",
+            value="👉 Please read all the rules above carefully. Once you understand them, click **`Done!`** on the main message to get access!",
+            inline=False,
         )
+        await interaction.response.send_message(**_v2(interaction, embed=embed), ephemeral=True)
 
     @discord.ui.button(
         label="Done!",
@@ -1812,17 +1702,11 @@ class OrderRulesView(discord.ui.View):
             logger.warning("[ORDER_RULES] Failed to record acceptance in DB for %s: %s", interaction.user.id, exc)
 
         if already_has_role:
-            await interaction.followup.send(
-                f"✅ You have already accepted the Order Bot Rules and have the <@&{role_id}> role! Happy ordering!",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"✅ You have already accepted the Order Bot Rules and have the <@&{role_id}> role! Happy ordering!"), ephemeral=True)
         else:
-            await interaction.followup.send(
-                f"🎉 **Order Bot Access Granted!**\n\n"
+            await interaction.followup.send(**_v2(interaction, content=f"🎉 **Order Bot Access Granted!**\n\n"
                 f"Thank you for reading and agreeing to our Order Bot rules. You have been granted the <@&{role_id}> role!\n\n"
-                f"You now have access to our order bot channels. Please remember to follow all rules and happy ordering!",
-                ephemeral=True,
-            )
+                f"You now have access to our order bot channels. Please remember to follow all rules and happy ordering!"), ephemeral=True)
 
 
 class DiscordCommandCog(commands.Cog):
@@ -2040,38 +1924,26 @@ class DiscordCommandCog(commands.Cog):
         
         # Validate format
         if not is_valid_acnh_nickname(nickname.strip()):
-            await interaction.response.send_message(
-                "**Invalid Format!**\n"
+            await interaction.response.send_message(**_v2(interaction, content="**Invalid Format!**\n"
                 f"Please use: `{NICKNAME_FORMAT_EXAMPLE}`\n"
-                "Example: `ChoPaeng | ChoPaeng Camp` (ensure you include the pipe `|` symbol)",
-                ephemeral=True
-            )
+                "Example: `ChoPaeng | ChoPaeng Camp` (ensure you include the pipe `|` symbol)"), ephemeral=True)
             return
 
         try:
             # Change the user's nickname in the guild
             await interaction.user.edit(nick=nickname.strip())
-            await interaction.response.send_message(
-                f"Your nickname has been set to: `{nickname.strip()}`",
-                ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content=f"Your nickname has been set to: `{nickname.strip()}`"), ephemeral=True)
             
             # Log usage if in the submission channel
             if interaction.channel_id == NICKNAME_SUBMISSION_CHANNEL_ID:
                 logger.info(f"[DISCORD] {interaction.user} updated their nickname via /nick: {nickname.strip()}")
 
         except discord.Forbidden:
-            await interaction.response.send_message(
-                "❌ **Error:** I don't have permission to change your nickname.\n"
-                "This usually happens if you are the Server Owner or have a higher role than the bot.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="❌ **Error:** I don't have permission to change your nickname.\n"
+                "This usually happens if you are the Server Owner or have a higher role than the bot."), ephemeral=True)
         except Exception as e:
             logger.error(f"[DISCORD] Failed to set nickname for {interaction.user}: {e}")
-            await interaction.response.send_message(
-                "❌ **Error:** Something went wrong while updating your nickname. Please contact staff.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="❌ **Error:** Something went wrong while updating your nickname. Please contact staff."), ephemeral=True)
 
     def _item_autocomplete_index(self) -> list[tuple[str, tuple[str, ...]]]:
         """(key, words) for every cached item; rebuilt whenever the cache dict is swapped."""
@@ -2565,7 +2437,7 @@ class DiscordCommandCog(commands.Cog):
             
             try:
                 # Try to DM first to keep the channel clean
-                await message.author.send(notice)
+                await message.author.send(**_v2(None, content=notice))
             except discord.Forbidden:
                 # Fallback: Send to channel, delete after 10 seconds
                 await message.channel.send(
@@ -3240,7 +3112,7 @@ class DiscordCommandCog(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         channel = interaction.channel
         if not remove and not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send("❌ The panel can only be posted in a regular text channel.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ The panel can only be posted in a regular text channel."), ephemeral=True)
             return
 
         async with self._island_sticky_lock:
@@ -3269,18 +3141,12 @@ class DiscordCommandCog(commands.Cog):
 
         if remove:
             logger.info(f"[DISCORD] Island status panel removed by {interaction.user}")
-            await interaction.followup.send(
-                "✅ Island Status panel removed. Run `/islandstatuspanel` in a channel to post it again.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="✅ Island Status panel removed. Run `/islandstatuspanel` in a channel to post it again."), ephemeral=True)
             return
 
         await self._refresh_island_status_sticky_message(channel, force_repost=True)
         logger.info(f"[DISCORD] Island status panel moved to #{channel.name} ({channel.id}) by {interaction.user}")
-        await interaction.followup.send(
-            f"✅ Island Status panel posted in <#{channel.id}>. It stays at the bottom of this channel.",
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"✅ Island Status panel posted in <#{channel.id}>. It stays at the bottom of this channel."), ephemeral=True)
 
     @tasks.loop(seconds=60)
     async def island_status_sticky_loop(self):
@@ -3603,7 +3469,7 @@ class DiscordCommandCog(commands.Cog):
             return
 
         if not item:
-            await ctx.reply("Usage: `!find <item name>`")
+            await ctx.reply(**_v2(None, content="Usage: `!find <item name>`"))
             return
 
         if self.check_cooldown(str(ctx.author.id)):
@@ -3638,13 +3504,10 @@ class DiscordCommandCog(commands.Cog):
                 search_type="item", author_id=ctx.author.id
             )
             if embed:
-                await ctx.reply(content=f"Hey <@{ctx.author.id}>, look what I found!", embed=embed, view=result_view)
+                await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>, look what I found!", embed=embed, view=result_view))
                 logger.info(f"[DISCORD] Item Hit: {search_term} -> Found")
             else:
-                await ctx.reply(
-                    f"**{display_name}** is not currently available on any Sub Island.",
-                    view=result_view
-                )
+                await ctx.reply(**_v2(None, content=f"**{display_name}** is not currently available on any Sub Island.", view=result_view))
                 logger.info(f"[DISCORD] Item Hit: {search_term} -> Not on Sub Islands")
             return
 
@@ -3658,9 +3521,9 @@ class DiscordCommandCog(commands.Cog):
 
         if suggestions:
             view = SuggestionView(self, suggestions, "item", ctx.author.id)
-            await ctx.reply(content=f"Hey <@{ctx.author.id}>...", embed=embed_fail, view=view)
+            await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>...", embed=embed_fail, view=view))
         else:
-            await ctx.reply(content=f"Hey <@{ctx.author.id}>...", embed=embed_fail)
+            await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>...", embed=embed_fail))
 
     @commands.hybrid_command(name="villager")
     @app_commands.describe(name="The name of the villager")
@@ -3673,7 +3536,7 @@ class DiscordCommandCog(commands.Cog):
             return
 
         if not name:
-            await ctx.reply("Usage: `!villager <n>`")
+            await ctx.reply(**_v2(None, content="Usage: `!villager <n>`"))
             return
 
         if self.check_cooldown(str(ctx.author.id)):
@@ -3701,13 +3564,10 @@ class DiscordCommandCog(commands.Cog):
                 search_type="villager", author_id=ctx.author.id
             )
             if embed:
-                await ctx.reply(content=f"Hey <@{ctx.author.id}>, look who I found!", embed=embed, view=result_view)
+                await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>, look who I found!", embed=embed, view=result_view))
                 logger.info(f"[DISCORD] Villager Hit: {search_term} -> Found")
             else:
-                await ctx.reply(
-                    f"**{pretty_name(search_term)}** is not currently on any Sub Island.",
-                    view=result_view
-                )
+                await ctx.reply(**_v2(None, content=f"**{pretty_name(search_term)}** is not currently on any Sub Island.", view=result_view))
                 logger.info(f"[DISCORD] Villager Hit: {search_term} -> Not on Sub Islands")
             return
 
@@ -3719,9 +3579,9 @@ class DiscordCommandCog(commands.Cog):
 
         if suggestions:
             view = SuggestionView(self, suggestions, "villager", ctx.author.id)
-            await ctx.reply(content=f"Hey <@{ctx.author.id}>...", embed=embed_fail, view=view)
+            await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>...", embed=embed_fail, view=view))
         else:
-            await ctx.reply(content=f"Hey <@{ctx.author.id}>...", embed=embed_fail)
+            await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>...", embed=embed_fail))
 
         logger.info(f"[DISCORD] Villager Miss: {search_term}")
 
@@ -3732,22 +3592,22 @@ class DiscordCommandCog(commands.Cog):
         is_owner = bool(self.bot.owner_id and ctx.author.id == self.bot.owner_id)
         is_admin = bool(perms and (perms.administrator or perms.manage_guild))
         if not (is_owner or is_admin):
-            await ctx.reply("❌ Permission denied. You need Administrator or Manage Server permission.")
+            await ctx.reply(**_v2(None, content="❌ Permission denied. You need Administrator or Manage Server permission."))
             return
 
         async with ctx.typing():
             if spec == "global":
                 synced = await self.bot.tree.sync()
-                await ctx.reply(f"✅ Synced {len(synced)} commands globally.")
+                await ctx.reply(**_v2(None, content=f"✅ Synced {len(synced)} commands globally."))
             else:
                 target_guild = ctx.guild
                 if not target_guild:
-                    await ctx.reply("❌ Must be used in a server.")
+                    await ctx.reply(**_v2(None, content="❌ Must be used in a server."))
                     return
                 self.bot.tree.copy_global_to(guild=target_guild)
                 synced = await self.bot.tree.sync(guild=target_guild)
                 names = ", ".join(f"`/{c.name}`" for c in synced)
-                await ctx.reply(f"✅ Synced {len(synced)} slash commands to **{target_guild.name}**:\n{names}")
+                await ctx.reply(**_v2(None, content=f"✅ Synced {len(synced)} slash commands to **{target_guild.name}**:\n{names}"))
 
     @app_commands.command(
         name="nickpanel",
@@ -3762,22 +3622,17 @@ class DiscordCommandCog(commands.Cog):
         """Deploy a persistent panel where members set a Camp-format nickname."""
         perms = getattr(interaction.user, "guild_permissions", None)
         if not perms or not (perms.manage_channels or perms.administrator):
-            await interaction.response.send_message(
-                "❌ You need **Manage Channels** or **Administrator** permission to deploy the nickname panel.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(**_v2(interaction, content="❌ You need **Manage Channels** or **Administrator** permission to deploy the nickname panel."), ephemeral=True)
             return
         target = channel or interaction.channel
         try:
             panel_msg = await target.send(view=NicknamePanelView())
         except discord.HTTPException as exc:
             logger.error(f"[DISCORD] Failed to deploy nickname panel to {target}: {exc}")
-            await interaction.response.send_message(
-                "❌ Failed to deploy the nickname panel. Check my permissions in that channel.", ephemeral=True
-            )
+            await interaction.response.send_message(**_v2(interaction, content="❌ Failed to deploy the nickname panel. Check my permissions in that channel."), ephemeral=True)
             return
         await asyncio.to_thread(remember_nickname_panel, panel_msg.channel.id, panel_msg.id)
-        await interaction.response.send_message(f"✅ Nickname panel deployed to {target.mention}.", ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, content=f"✅ Nickname panel deployed to {target.mention}."), ephemeral=True)
         logger.info(f"[DISCORD] Nickname panel deployed to #{target} by {interaction.user}")
 
     @app_commands.command(
@@ -3792,7 +3647,7 @@ class DiscordCommandCog(commands.Cog):
     ):
         """Deploy a persistent, staff-only panel listing Dodo reveals per sub island."""
         if not can_use_reveal_panel(interaction.user):
-            await interaction.response.send_message("❌ Only staff can deploy the Dodo reveal log.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ Only staff can deploy the Dodo reveal log."), ephemeral=True)
             return
         target = channel
         if target is None and interaction.guild and Config.DODO_REVEAL_PANEL_CHANNEL_ID:
@@ -3800,7 +3655,7 @@ class DiscordCommandCog(commands.Cog):
         target = target or interaction.channel
         cog = self.bot.get_cog("DodoRevealPanelCog")
         if cog is None:
-            await interaction.response.send_message("❌ The reveal log isn't loaded. Restart the bot.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="❌ The reveal log isn't loaded. Restart the bot."), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
         try:
@@ -3808,11 +3663,9 @@ class DiscordCommandCog(commands.Cog):
             await cog.deploy(target)
         except discord.HTTPException as exc:
             logger.error(f"[DISCORD] Failed to deploy reveal log panel to {target}: {exc}")
-            await interaction.followup.send(
-                "❌ Failed to deploy the reveal log panel. Check my permissions in that channel.", ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ Failed to deploy the reveal log panel. Check my permissions in that channel."), ephemeral=True)
             return
-        await interaction.followup.send(f"✅ Dodo reveal log deployed to {target.mention}. It stays at the bottom of the channel.", ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=f"✅ Dodo reveal log deployed to {target.mention}. It stays at the bottom of the channel."), ephemeral=True)
         logger.info(f"[DISCORD] Dodo reveal log panel deployed to #{target} by {interaction.user}")
 
     @app_commands.command(
@@ -3830,30 +3683,22 @@ class DiscordCommandCog(commands.Cog):
 
         perms = getattr(interaction.user, "guild_permissions", None)
         if perms and not (perms.manage_channels or perms.administrator):
-            await interaction.followup.send(
-                "❌ You need **Manage Channels** or **Administrator** permission to deploy the Find Station.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ You need **Manage Channels** or **Administrator** permission to deploy the Find Station."), ephemeral=True)
             return
 
         target = channel or interaction.channel
         if not target:
-            await interaction.followup.send("❌ Target channel not found.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Target channel not found."), ephemeral=True)
             return
 
         try:
             panel_msg = await target.send(view=await self._build_find_panel(target or interaction))
             self._register_find_panel(panel_msg)
-            await interaction.followup.send(
-                f"✅ Find Station deployed to {target.mention}!", ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"✅ Find Station deployed to {target.mention}!"), ephemeral=True)
             logger.info(f"[DISCORD] Find Station deployed to #{target.name} by {interaction.user}")
         except Exception as exc:
             logger.exception(f"[slash_findpanel] Error: {exc}")
-            await interaction.followup.send(
-                "❌ Failed to deploy Find Station. Check bot permissions in that channel.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ Failed to deploy Find Station. Check bot permissions in that channel."), ephemeral=True)
 
     @app_commands.command(
         name="place",
@@ -3872,29 +3717,22 @@ class DiscordCommandCog(commands.Cog):
 
         perms = getattr(interaction.user, "guild_permissions", None)
         if perms and not (perms.manage_channels or perms.administrator):
-            await interaction.followup.send(
-                "❌ You need **Manage Channels** or **Administrator** permission to deploy station panels.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ You need **Manage Channels** or **Administrator** permission to deploy station panels."), ephemeral=True)
             return
 
         target = channel or interaction.channel
         if not target:
-            await interaction.followup.send("❌ Target channel not found.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Target channel not found."), ephemeral=True)
             return
 
         try:
             panel_msg = await target.send(view=await self._build_find_panel(target or interaction))
             self._register_find_panel(panel_msg)
-            await interaction.followup.send(
-                f"✅ **Find Station** deployed to {target.mention}!", ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"✅ **Find Station** deployed to {target.mention}!"), ephemeral=True)
             logger.info(f"[DISCORD] Find Station placed in #{target.name} by {interaction.user}")
         except Exception as exc:
             logger.exception(f"[DISCORD] Failed to place Find Station: {exc}")
-            await interaction.followup.send(
-                f"❌ Failed to place station: {exc}", ephemeral=True
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"❌ Failed to place station: {exc}"), ephemeral=True)
 
     @commands.hybrid_command(name="help")
     async def help_command(self, ctx):
@@ -3970,7 +3808,7 @@ class DiscordCommandCog(commands.Cog):
                         icon_url=ctx.author.avatar.url if ctx.author.avatar else Config.DEFAULT_PFP)
         embed.set_image(url=Config.FOOTER_LINE)
         
-        await ctx.reply(embed=embed)
+        await ctx.reply(**_v2(None, embed=embed))
         logger.info(f"[DISCORD] Help command used by {ctx.author.name}")
 
     async def _enforce_find_channel(self, ctx) -> bool:
@@ -4003,9 +3841,9 @@ class DiscordCommandCog(commands.Cog):
             try:
                 msg = f"Keep it clean. Use this command in <#{Config.FIND_BOT_CHANNEL_ID}>."
                 if ctx.interaction.response.is_done():
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
             except discord.HTTPException:
                 pass
 
@@ -4023,7 +3861,7 @@ class DiscordCommandCog(commands.Cog):
             timestamp=datetime.now()
         )
         
-        await ctx.reply(embed=embed)
+        await ctx.reply(**_v2(None, embed=embed))
         logger.info(f"[DISCORD] Ping: {latency_ms}ms")
 
     @commands.hybrid_command(name="random")
@@ -4036,7 +3874,7 @@ class DiscordCommandCog(commands.Cog):
             display_map = cache.get("_display", {})
         
         if not all_items:
-            await ctx.reply("No items in cache yet. Try again later!")
+            await ctx.reply(**_v2(None, content="No items in cache yet. Try again later!"))
             return
         
         # Pick a random item
@@ -4049,13 +3887,13 @@ class DiscordCommandCog(commands.Cog):
             
             if embed:
                 embed.title = f"🎲 Random Item: {display_name}"
-                await ctx.reply(content=f"Hey <@{ctx.author.id}>, here's a random item for you!", embed=embed)
+                await ctx.reply(**_v2(None, content=f"Hey <@{ctx.author.id}>, here's a random item for you!", embed=embed))
                 logger.info(f"[DISCORD] Random item: {random_key}")
             else:
                 # Item exists but not on sub islands
-                await ctx.reply(f"🎲 Random suggestion: **{display_name}** - use `!find {display_name}` to see where it's available!")
+                await ctx.reply(**_v2(None, content=f"🎲 Random suggestion: **{display_name}** - use `!find {display_name}` to see where it's available!"))
         else:
-            await ctx.reply(f"🎲 Random suggestion: **{display_name}** - use `!find {display_name}` to check availability!")
+            await ctx.reply(**_v2(None, content=f"🎲 Random suggestion: **{display_name}** - use `!find {display_name}` to check availability!"))
 
 
     @commands.hybrid_command(name="status")
@@ -4073,22 +3911,20 @@ class DiscordCommandCog(commands.Cog):
                 minutes = int((uptime_seconds % 3600) // 60)
                 uptime_str = f"{hours}h {minutes}m"
                 
-                await ctx.reply(
-                    f"**System Status**\n"
+                await ctx.reply(**_v2(None, content=f"**System Status**\n"
                     f"Items Cached: `{len(self.data_manager.cache)}`\n"
                     f"Islands Linked: `{island_count}`\n"
                     f"Last Update: `{t_str}`\n"
-                    f"Uptime: `{uptime_str}`"
-                )
+                    f"Uptime: `{uptime_str}`"))
             else:
-                await ctx.reply("Database loading...")
+                await ctx.reply(**_v2(None, content="Database loading..."))
 
     @commands.hybrid_command(name="ask")
     @app_commands.describe(question="Your question about the Chopaeng community")
     async def ask_ai(self, ctx, *, question: str = ""):
         """Ask the Chopaeng AI anything about the community"""
         if not question:
-            await ctx.reply("Usage: `!ask <question>` — e.g. `!ask how do I get a Dodo code?`")
+            await ctx.reply(**_v2(None, content="Usage: `!ask <question>` — e.g. `!ask how do I get a Dodo code?`"))
             return
 
         await ctx.defer()
@@ -4136,18 +3972,18 @@ class DiscordCommandCog(commands.Cog):
 
         guild = self.bot.get_guild(Config.GUILD_ID)
         if not guild:
-            await ctx.reply("Guild not found.")
+            await ctx.reply(**_v2(None, content="Guild not found."))
             return
 
         kind = island.strip().lower()
         view = view.strip().lower() if view else "summary"
 
         if kind and kind not in ("sub", "free", "order"):
-            await ctx.reply("Usage: `/islands [sub|free|order]`", ephemeral=True)
+            await ctx.reply(**_v2(None, content="Usage: `/islands [sub|free|order]`"), ephemeral=True)
             return
 
         if view not in ("summary", "all"):
-            await ctx.reply("Usage: view must be 'summary' or 'all'", ephemeral=True)
+            await ctx.reply(**_v2(None, content="Usage: view must be 'summary' or 'all'"), ephemeral=True)
             return
 
         show_sub   = kind in ("", "sub")
@@ -4184,7 +4020,7 @@ class DiscordCommandCog(commands.Cog):
         card = build_islands_reply_card(
             title, sections, view, format_channel, ctx.author.display_name, int(time.time()),
         )
-        await ctx.reply(view=card)
+        await ctx.reply(**_v2(None, view=card))
         logger.info(
             "[DISCORD] Island status check (%s): %s",
             kind or "all", ", ".join(f"{name.lower()} {on}/{tot}" for name, _, _, on, tot in sections),
@@ -4195,7 +4031,7 @@ class DiscordCommandCog(commands.Cog):
     async def inject_villager(self, ctx, villager_name: str):
         """Inject a villager onto the sub island"""
         if not self._is_sub_island_channel(ctx.channel):
-            await ctx.reply("This command can only be used in a sub island channel.", ephemeral=True)
+            await ctx.reply(**_v2(None, content="This command can only be used in a sub island channel."), ephemeral=True)
             return
 
         if self.check_cooldown(str(ctx.author.id)):
@@ -4203,7 +4039,7 @@ class DiscordCommandCog(commands.Cog):
 
         guild = self.bot.get_guild(Config.GUILD_ID)
         if not guild or not await self._is_channel_online(guild, ctx.channel):
-            await ctx.reply(embed=self._create_island_down_embed(ctx))
+            await ctx.reply(**_v2(None, embed=self._create_island_down_embed(ctx)))
             return
 
         island_bot = self._get_island_bot_for_channel(guild, ctx.channel) if guild else None
@@ -4242,7 +4078,7 @@ class DiscordCommandCog(commands.Cog):
             injected_index = match.group(2) if match else "0"
             
             await complete_msg.delete()
-            await ctx.reply(embed=self._build_inject_villager_embed(ctx, injected_villager, injected_index))
+            await ctx.reply(**_v2(None, embed=self._build_inject_villager_embed(ctx, injected_villager, injected_index)))
             logger.info(f"[DISCORD] Intercepted and redesigned !injectvillager response for {ctx.channel.name}")
         except asyncio.TimeoutError:
             logger.warning(f"[DISCORD] Timeout waiting for island bot !injectvillager response in {ctx.channel.name}")
@@ -4254,11 +4090,11 @@ class DiscordCommandCog(commands.Cog):
         villager_names = [name.strip() for name in villagers.split(",") if name.strip()]
 
         if not villager_names:
-            await ctx.reply("Please provide at least one villager name.", ephemeral=True)
+            await ctx.reply(**_v2(None, content="Please provide at least one villager name."), ephemeral=True)
             return
 
         if not self._is_sub_island_channel(ctx.channel):
-            await ctx.reply("This command can only be used in a sub island channel.", ephemeral=True)
+            await ctx.reply(**_v2(None, content="This command can only be used in a sub island channel."), ephemeral=True)
             return
 
         if self.check_cooldown(str(ctx.author.id)):
@@ -4266,7 +4102,7 @@ class DiscordCommandCog(commands.Cog):
 
         guild = self.bot.get_guild(Config.GUILD_ID)
         if not guild or not await self._is_channel_online(guild, ctx.channel):
-            await ctx.reply(embed=self._create_island_down_embed(ctx))
+            await ctx.reply(**_v2(None, embed=self._create_island_down_embed(ctx)))
             return
 
         island_bot = self._get_island_bot_for_channel(guild, ctx.channel) if guild else None
@@ -4324,7 +4160,7 @@ class DiscordCommandCog(commands.Cog):
             if not injected_villagers:
                 raise asyncio.TimeoutError
 
-            await ctx.reply(embed=self._build_multi_inject_villager_embed(ctx, injected_villagers))
+            await ctx.reply(**_v2(None, embed=self._build_multi_inject_villager_embed(ctx, injected_villagers)))
             logger.info(f"[DISCORD] Intercepted and redesigned !mvi response for {ctx.channel.name}")
 
         except asyncio.TimeoutError:
@@ -4728,11 +4564,9 @@ class DiscordCommandCog(commands.Cog):
                 waiters = self.pending_dodo_waiters.pop(island_clean, [])
                 for member in waiters:
                     try:
-                        await member.send(
-                            f"🏝️ **{island}** just went offline while you were waiting for a Dodo code.\n"
+                        await member.send(**_v2(None, content=f"🏝️ **{island}** just went offline while you were waiting for a Dodo code.\n"
                             f"Sorry about that! You can try another sub island in the meantime, "
-                            f"or check back once it comes back up."
-                        )
+                            f"or check back once it comes back up."))
                         logger.info(f"[DISCORD] Sent island-down DM to {member} for {island}")
                     except discord.Forbidden:
                         logger.debug(f"[DISCORD] Could not DM {member} (DMs disabled) for {island} down notice")
@@ -4850,11 +4684,8 @@ class DiscordCommandCog(commands.Cog):
         if not island_clean:
             auto_name = self._resolve_island_by_channel(ctx.channel.id)
             if not auto_name:
-                await ctx.reply(
-                    "Usage: `!island <name>` \u2014 e.g. `!island alapaap`\n"
-                    "Or just run `!island` with no name inside an island's own channel to look it up automatically.",
-                    ephemeral=True,
-                )
+                await ctx.reply(**_v2(None, content="Usage: `!island <name>` \u2014 e.g. `!island alapaap`\n"
+                    "Or just run `!island` with no name inside an island's own channel to look it up automatically."), ephemeral=True)
                 return
             island_clean = clean_text(auto_name)
             auto_detected = True
@@ -4869,10 +4700,8 @@ class DiscordCommandCog(commands.Cog):
                 # This channel is linked to an island in the DB, but the live API
                 # snapshot doesn't have it (e.g. API lag or a renamed island) —
                 # say so plainly instead of pretending it's a typo to fuzzy-match.
-                await ctx.reply(
-                    f"This channel is linked to **{island_clean.title()}**, but I couldn't "
-                    "find live data for it right now. Please try again shortly."
-                )
+                await ctx.reply(**_v2(None, content=f"This channel is linked to **{island_clean.title()}**, but I couldn't "
+                    "find live data for it right now. Please try again shortly."))
                 logger.warning(f"[DISCORD] /island auto-detected {island_clean} for channel {ctx.channel.id} but API had no record")
                 return
 
@@ -4882,11 +4711,11 @@ class DiscordCommandCog(commands.Cog):
                 best = process.extractOne(island_clean, all_islands, scorer=fuzz.ratio)
                 if best and best[1] >= 60:
                     suggestion = f" Did you mean **{best[0].title()}**?"
-            await ctx.reply(f"Island **{island_clean.title()}** not found.{suggestion}")
+            await ctx.reply(**_v2(None, content=f"Island **{island_clean.title()}** not found.{suggestion}"))
             logger.info(f"[DISCORD] /island miss: {island_clean}")
             return
 
-        await ctx.reply(view=await self._build_island_info_card(ctx, record, island_clean))
+        await ctx.reply(**_v2(None, view=await self._build_island_info_card(ctx, record, island_clean)))
         logger.info(
             f"[DISCORD] /island lookup by {ctx.author.name}: {island_clean}"
             + (" (auto-detected)" if auto_detected else "")
@@ -4979,9 +4808,9 @@ class DiscordCommandCog(commands.Cog):
         Always returns the resulting message so callers can keep editing it on later steps.
         """
         if existing_msg is not None:
-            await existing_msg.edit(embed=embed)
+            await existing_msg.edit(**_v2(existing_msg, embed=embed, replace=True))
             return existing_msg
-        return await responder(embed=embed)
+        return await responder(**_v2(None, embed=embed))
 
 
     async def _get_island_online_status(
@@ -5069,27 +4898,20 @@ class DiscordCommandCog(commands.Cog):
                     candidates = list(getattr(Config, "FREE_ISLANDS", [])) + ["sinta"]
 
             if not candidates:
-                await responder(
-                    embed=discord.Embed(
+                await responder(**_v2(None, embed=discord.Embed(
                         title="No Islands Found",
                         description=f"No {fleet_label}s are registered in the cache. Try `/refresh` first.",
                         color=discord.Color.red(),
-                    ),
-                    ephemeral=True,
-                    **send_kwargs,
-                )
+                    )), ephemeral=True, **send_kwargs)
                 return
 
             guild = self.bot.get_guild(Config.GUILD_ID)
 
-            status_msg = await responder(
-                embed=discord.Embed(
+            status_msg = await responder(**_v2(None, embed=discord.Embed(
                     title=f"{Config.EMOJI_SEARCH} Checking Islands…",
                     description=f"Scanning {len(candidates)} {fleet_label}(s) for offline status…",
                     color=discord.Color.blurple(),
-                ),
-                **send_kwargs,
-            )
+                )), **send_kwargs)
 
             offline_islands = []
             for i, cand in enumerate(candidates, 1):
@@ -5098,30 +4920,25 @@ class DiscordCommandCog(commands.Cog):
                     offline_islands.append(cand)
                 # Update progress every 5 islands to avoid rate-limiting
                 if i % 5 == 0 or i == len(candidates):
-                    await status_msg.edit(
-                        embed=discord.Embed(
+                    await status_msg.edit(**_v2(status_msg, embed=discord.Embed(
                             title=f"{Config.EMOJI_SEARCH} Checking Islands…",
                             description=(
                                 f"Scanned **{i}/{len(candidates)}** islands…\n"
                                 f"Found **{len(offline_islands)}** offline so far."
                             ),
                             color=discord.Color.blurple(),
-                        )
-                    )
+                        ), replace=True))
 
             if not offline_islands:
-                await status_msg.edit(
-                    embed=discord.Embed(
+                await status_msg.edit(**_v2(status_msg, embed=discord.Embed(
                         title="All Islands Online",
                         description=f"All {len(candidates)} {fleet_label}(s) appear to be online.",
                         color=discord.Color.green(),
-                    )
-                )
+                    ), replace=True))
                 return
 
             confirm_view = RebootConfirmView(author_id=ctx.author.id)
-            await status_msg.edit(
-                embed=discord.Embed(
+            await status_msg.edit(**_v2(status_msg, embed=discord.Embed(
                     title="Confirm Bulk Reboot",
                     description=(
                         f"Found **{len(offline_islands)}** offline {fleet_label}(s):\n"
@@ -5129,9 +4946,7 @@ class DiscordCommandCog(commands.Cog):
                         "Islands will be restarted **sequentially**. Continue?"
                     ),
                     color=discord.Color.orange(),
-                ),
-                view=confirm_view,
-            )
+                ), view=confirm_view, replace=True))
 
             await confirm_view.wait()
 
@@ -5142,21 +4957,20 @@ class DiscordCommandCog(commands.Cog):
                     color=discord.Color.greyple(),
                 )
                 if confirm_view.interaction is not None:
-                    await confirm_view.interaction.response.edit_message(embed=cancel_embed, view=None)
+                    await confirm_view.interaction.response.edit_message(**_v2(confirm_view.interaction, embed=cancel_embed, view=None, replace=True))
                 else:
-                    await status_msg.edit(embed=cancel_embed, view=None)
+                    await status_msg.edit(**_v2(status_msg, embed=cancel_embed, view=None, replace=True))
                 return
 
             if confirm_view.interaction is not None:
-                await confirm_view.interaction.response.edit_message(view=None)
+                await confirm_view.interaction.response.edit_message(**_v2(confirm_view.interaction, view=None, replace=True))
 
             success = []
             skipped = []
             failed = []
 
             for idx, isl in enumerate(offline_islands, 1):
-                await status_msg.edit(
-                    embed=discord.Embed(
+                await status_msg.edit(**_v2(status_msg, embed=discord.Embed(
                         title="Bulk Reboot in Progress",
                         description=(
                             f"Rebooting **{isl.upper()}** ({idx}/{len(offline_islands)})…\n\n"
@@ -5164,8 +4978,7 @@ class DiscordCommandCog(commands.Cog):
                             f"{Config.EMOJI_FAIL} Failed: {len(failed)}"
                         ),
                         color=discord.Color.blurple(),
-                    )
-                )
+                    ), replace=True))
                 # Same code as the control panel's Revive button (checks for a running bot first).
                 async with self._revive_lock:
                     try:
@@ -5200,7 +5013,7 @@ class DiscordCommandCog(commands.Cog):
                 "[DISCORD] Bulk revive by %s — fleet=%s, revived=%s, skipped=%s, failed=%s",
                 ctx.author, fleet_label, success, skipped, failed,
             )
-            await status_msg.edit(embed=embed)
+            await status_msg.edit(**_v2(status_msg, embed=embed, replace=True))
             return
 
         # ════════════════════════════════════════════════════════════════════
@@ -5208,17 +5021,14 @@ class DiscordCommandCog(commands.Cog):
         # ════════════════════════════════════════════════════════════════════
         cleaned = island.strip().replace(" ", "")
         if not cleaned or any(token in cleaned for token in ("..", "/", "\\", '"')):
-            await ctx.reply(
-                embed=self._build_revive_embed(
+            await ctx.reply(**_v2(None, embed=self._build_revive_embed(
                     title="Invalid Island Name",
                     color=discord.Color.red(),
                     cleaned=island.strip() or "*(empty)*",
                     fleet_label=fleet_label,
                     description="Island names can't contain path separators or quotes. Try again with a plain island name.",
                     requester=ctx.author,
-                ),
-                ephemeral=True,
-            )
+                )), ephemeral=True)
             return
 
         # --- Step 1: check current online status ---
@@ -5234,8 +5044,7 @@ class DiscordCommandCog(commands.Cog):
 
         # --- Step 2: ask for confirmation ---
         confirm_view = RebootConfirmView(author_id=ctx.author.id)
-        status_msg = await responder(
-            embed=self._build_revive_embed(
+        status_msg = await responder(**_v2(None, embed=self._build_revive_embed(
                 title="Confirm Reboot",
                 color=discord.Color.orange(),
                 cleaned=cleaned,
@@ -5246,10 +5055,7 @@ class DiscordCommandCog(commands.Cog):
                     "current status. Continue?"
                 ),
                 requester=ctx.author,
-            ),
-            view=confirm_view,
-            **send_kwargs,
-        )
+            ), view=confirm_view), **send_kwargs)
 
         await confirm_view.wait()
 
@@ -5264,9 +5070,9 @@ class DiscordCommandCog(commands.Cog):
                 requester=ctx.author,
             )
             if confirm_view.interaction is not None:
-                await confirm_view.interaction.response.edit_message(embed=cancel_embed, view=None)
+                await confirm_view.interaction.response.edit_message(**_v2(confirm_view.interaction, embed=cancel_embed, view=None, replace=True))
             else:
-                await status_msg.edit(embed=cancel_embed, view=None)
+                await status_msg.edit(**_v2(status_msg, embed=cancel_embed, view=None, replace=True))
             logger.info(
                 "[DISCORD] Island reboot %s for %s (%s) by %s",
                 "cancelled" if confirm_view.result is False else "timed out",
@@ -5275,33 +5081,29 @@ class DiscordCommandCog(commands.Cog):
             return
 
         # Acknowledge the button click and drop the view before proceeding
-        await confirm_view.interaction.response.edit_message(view=None)
+        await confirm_view.interaction.response.edit_message(**_v2(confirm_view.interaction, view=None, replace=True))
 
         # --- Step 3: let them know a revive is already queued, if applicable ---
         if self._revive_lock.locked():
-            await status_msg.edit(
-                embed=self._build_revive_embed(
+            await status_msg.edit(**_v2(status_msg, embed=self._build_revive_embed(
                     title="Reboot Queued",
                     color=discord.Color.orange(),
                     cleaned=cleaned,
                     fleet_label=fleet_label,
                     description="Another revive is currently in progress. This one will run right after it finishes.",
                     requester=ctx.author,
-                )
-            )
+                ), replace=True))
 
         start = time.monotonic()
         async with self._revive_lock:
-            await status_msg.edit(
-                embed=self._build_revive_embed(
+            await status_msg.edit(**_v2(status_msg, embed=self._build_revive_embed(
                     title="Rebooting Island…",
                     color=discord.Color.blurple(),
                     cleaned=cleaned,
                     fleet_label=fleet_label,
                     description="Checking whether the bot is already running, then restarting it.",
                     requester=ctx.author,
-                )
-            )
+                ), replace=True))
             # Same code as the control panel's Revive button (checks for a running bot first).
             try:
                 embed = await revive_island(cleaned, None, ctx.author)
@@ -5317,7 +5119,7 @@ class DiscordCommandCog(commands.Cog):
                 )
 
         elapsed = time.monotonic() - start
-        await status_msg.edit(embed=embed)
+        await status_msg.edit(**_v2(status_msg, embed=embed, replace=True))
 
         logger.info(
             "[DISCORD] Island revive command invoked by %s for %s (%s): %s, elapsed=%.1fs",
@@ -5332,20 +5134,20 @@ class DiscordCommandCog(commands.Cog):
     @is_admin_or_senior_mod()
     async def refresh(self, ctx):
         """Manually refresh cache (Mods only)"""
-        await ctx.reply("Refreshing cache and island links...")
+        await ctx.reply(**_v2(None, content="Refreshing cache and island links..."))
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, self.data_manager.update_cache)
         self._missing_categories_logged.clear()
         await self.fetch_islands(force=True)
         await self.fetch_free_islands(force=True)
         count = len(getattr(self, 'island_map', {})) 
-        await ctx.reply(f"Done. Linked {count} islands.")
+        await ctx.reply(**_v2(None, content=f"Done. Linked {count} islands."))
 
     @refresh.error
     async def refresh_error(self, ctx, error):
         """Handle permission errors cleanly"""
         if isinstance(error, commands.MissingPermissions):
-            await ctx.reply("You do not have permission to use this command.")
+            await ctx.reply(**_v2(None, content="You do not have permission to use this command."))
 
     @commands.hybrid_command(name="update")
     @is_update_authorized()
@@ -5367,11 +5169,11 @@ class DiscordCommandCog(commands.Cog):
             embed.set_footer(text=footer or f"Python: {'.venv' if py else 'system (no .venv found)'} · requested by {ctx.author}")
             return embed
 
-        msg = await ctx.reply(embed=build("🔄 Updating ChoBot", discord.Color.blurple()))
+        msg = await ctx.reply(**_v2(None, embed=build("🔄 Updating ChoBot", discord.Color.blurple())))
 
         async def show(title: str = "🔄 Updating ChoBot", color: discord.Color = discord.Color.blurple(), footer: str | None = None):
             try:
-                await msg.edit(embed=build(title, color, footer))
+                await msg.edit(**_v2(msg, embed=build(title, color, footer), replace=True))
             except discord.HTTPException as exc:
                 logger.debug("[DISCORD] Could not edit /update status: %s", exc)
 
@@ -5452,13 +5254,13 @@ class DiscordCommandCog(commands.Cog):
         """Handle permission errors for update command"""
         if isinstance(error, (commands.CheckFailure, commands.MissingPermissions)):
             logger.warning("[DISCORD] Unauthorized /update attempt by %s (%s)", ctx.author, ctx.author.id)
-            await ctx.reply("You do not have permission to use this command.")
+            await ctx.reply(**_v2(None, content="You do not have permission to use this command."))
 
     @commands.hybrid_command(name="restart")
     @is_admin_or_senior_mod()
     async def restart(self, ctx):
         """Restart the bot without pulling updates (Owners or Senior Mod only)"""
-        await ctx.reply("Restarting bot now...")
+        await ctx.reply(**_v2(None, content="Restarting bot now..."))
         logger.info("[DISCORD] Restart requested by %s. Restarting process...", ctx.author)
 
         self.bot.restart_requested = True
@@ -5468,7 +5270,7 @@ class DiscordCommandCog(commands.Cog):
     async def restart_error(self, ctx, error):
         """Handle permission errors for restart command"""
         if isinstance(error, commands.MissingPermissions):
-            await ctx.reply("You do not have permission to use this command.")
+            await ctx.reply(**_v2(None, content="You do not have permission to use this command."))
 
     @commands.hybrid_command(name="autoreply")
     @app_commands.describe(enabled="Enable or disable keyword auto-replies")
@@ -5479,14 +5281,14 @@ class DiscordCommandCog(commands.Cog):
         _set_setting("autoreply_enabled", "1" if enabled else "0")
         
         status = "enabled" if enabled else "disabled"
-        await ctx.reply(f"Autoreply {status}. The bot will {'now' if enabled else 'no longer'} respond to keyword triggers.")
+        await ctx.reply(**_v2(None, content=f"Autoreply {status}. The bot will {'now' if enabled else 'no longer'} respond to keyword triggers."))
         logger.info(f"[DISCORD] Autoreply {status} by {ctx.author.name}")
 
     @autoreply.error
     async def autoreply_error(self, ctx, error):
         """Handle permission errors for autoreply command"""
         if isinstance(error, commands.MissingPermissions):
-            await ctx.reply("You do not have permission to use this command.")
+            await ctx.reply(**_v2(None, content="You do not have permission to use this command."))
 
     @commands.hybrid_command(name="clear")
     @app_commands.describe(channel="The channel to clear (defaults to current channel)")
@@ -5498,7 +5300,7 @@ class DiscordCommandCog(commands.Cog):
         
         # Check if bot has permission to delete messages in the target channel
         if not channel.permissions_for(ctx.me).manage_messages:
-            await ctx.reply(f"I don't have permission to delete messages in {channel.mention}")
+            await ctx.reply(**_v2(None, content=f"I don't have permission to delete messages in {channel.mention}"))
             return
         
         # Create confirmation buttons
@@ -5517,7 +5319,7 @@ class DiscordCommandCog(commands.Cog):
             @discord.ui.button(label="Confirm", style=discord.ButtonStyle.red)
             async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
                 if interaction.user.id != self.author_id:
-                    await interaction.response.send_message("You don't have permission to use this.", ephemeral=True)
+                    await interaction.response.send_message(**_v2(interaction, content="You don't have permission to use this."), ephemeral=True)
                     return
                 
                 self.confirmed = True
@@ -5526,7 +5328,7 @@ class DiscordCommandCog(commands.Cog):
                 # Disable buttons
                 for item in self.children:
                     item.disabled = True
-                await interaction.message.edit(view=self)
+                await interaction.message.edit(**_v2(interaction.message, view=self, replace=True))
                 
                 # Send progress message
                 progress_msg = await ctx.send(f"Clearing all messages from {self.target_channel.mention}...")
@@ -5610,7 +5412,7 @@ class DiscordCommandCog(commands.Cog):
             @discord.ui.button(label="Cancel", style=discord.ButtonStyle.grey)
             async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
                 if interaction.user.id != self.author_id:
-                    await interaction.response.send_message("You don't have permission to use this.", ephemeral=True)
+                    await interaction.response.send_message(**_v2(interaction, content="You don't have permission to use this."), ephemeral=True)
                     return
                 
                 await interaction.response.defer()
@@ -5618,23 +5420,19 @@ class DiscordCommandCog(commands.Cog):
                 # Disable buttons
                 for item in self.children:
                     item.disabled = True
-                await interaction.message.edit(content="Clear operation cancelled.", view=self)
+                await interaction.message.edit(**_v2(interaction.message, content="Clear operation cancelled.", view=self, replace=True))
                 logger.info(f"[DISCORD] Clear operation for {self.target_channel.name} cancelled")
         
         view = ConfirmView(ctx.author.id, channel, self)
-        await ctx.reply(
-            f"**Clear all messages from {channel.mention}?**\n(This action cannot be undone)",
-            view=view,
-            mention_author=True
-        )
+        await ctx.reply(**_v2(None, content=f"**Clear all messages from {channel.mention}?**\n(This action cannot be undone)", view=view), mention_author=True)
 
     @clear.error
     async def clear_error(self, ctx, error):
         """Handle permission errors for clear command"""
         if isinstance(error, commands.MissingPermissions):
-            await ctx.reply("You do not have permission to use this command.")
+            await ctx.reply(**_v2(None, content="You do not have permission to use this command."))
         elif isinstance(error, commands.BadArgument):
-            await ctx.reply("Please provide a valid channel.")
+            await ctx.reply(**_v2(None, content="Please provide a valid channel."))
 
     @commands.hybrid_command(name="preset", description="Get ready-to-copy Order Bot command for a preset, staff bundle, or shortcode")
     @app_commands.describe(name="Preset name (nmt, crowns, bells, gold, tools) or shortcode (e.g. STAFF-WEAL, CHOP-XXXX)")
@@ -5688,9 +5486,9 @@ class DiscordCommandCog(commands.Cog):
             if not row:
                 msg = f"❌ **Preset Not Found:** `{name}`\n💡 Try standard presets: `nmt`, `crowns`, `bells`, `gold`, `tools` or enter a valid short code (e.g. `STAFF-WEAL`)."
                 if ctx.interaction and not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.reply(msg)
+                    await ctx.reply(**_v2(None, content=msg))
                 return
 
             title = f"🎒 {row['name']}"
@@ -5714,7 +5512,7 @@ class DiscordCommandCog(commands.Cog):
 
         response_text = f"**{title}**\nCopy and send this command in the order channel:\n```{cmd}```"
         if ctx.interaction and not ctx.interaction.response.is_done():
-            await ctx.interaction.response.send_message(response_text, ephemeral=False)
+            await ctx.interaction.response.send_message(response_text, ephemeral=False)   # plain text: easy to copy on mobile
         else:
             await ctx.reply(response_text)
 
@@ -5727,15 +5525,15 @@ class DiscordCommandCog(commands.Cog):
         if not embed:
             msg = f"❌ **Loadout Not Found:** No pocket build matching `{code_or_id}` was found.\nBrowse community builds on [chopaeng.com/command-builder](https://chopaeng.com/command-builder)."
             if interaction is not None and not interaction.response.is_done():
-                await interaction.response.send_message(msg, ephemeral=True)
+                await interaction.response.send_message(**_v2(interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg)
+                await ctx.reply(**_v2(None, content=msg))
             return
 
         if interaction is not None and not interaction.response.is_done():
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=False)
+            await interaction.response.send_message(**_v2(interaction, embed=embed, view=view), ephemeral=False)
         else:
-            await ctx.reply(embed=embed, view=view)
+            await ctx.reply(**_v2(None, embed=embed, view=view))
 
     def _build_pocket_embed_and_view(self, code_or_id: str):
         """Fetch loadout from database and construct a rich Discord embed with item details and action buttons."""
@@ -5874,8 +5672,7 @@ class DiscordCommandCog(commands.Cog):
         # 1. Ephemeral status message (private to caller)
         if interaction is not None and not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True, thinking=True)
-            status_msg = await interaction.followup.send(
-                embed=discord.Embed(
+            status_msg = await interaction.followup.send(**_v2(interaction, embed=discord.Embed(
                     title="📦 Processing Test Order on Sinta…",
                     description=(
                         f"**Target Channel:** <#{Config.ORDER_BOT_CHANNEL_ID}>\n"
@@ -5884,14 +5681,9 @@ class DiscordCommandCog(commands.Cog):
                         "*(This progress is private to you)*"
                     ),
                     color=discord.Color.blurple()
-                ),
-                ephemeral=True,
-                wait=True
-            )
+                )), ephemeral=True, wait=True)
         else:
-            status_msg = await ctx.reply(
-                f"⏳ Dispatching test order `{cmd_to_send}` to <#{Config.ORDER_BOT_CHANNEL_ID}>… (Dodo code will be sent to your DMs)"
-            )
+            status_msg = await ctx.reply(**_v2(None, content=f"⏳ Dispatching test order `{cmd_to_send}` to <#{Config.ORDER_BOT_CHANNEL_ID}>… (Dodo code will be sent to your DMs)"))
 
         # 2. Get order channel and dispatch message
         order_channel = self.bot.get_channel(Config.ORDER_BOT_CHANNEL_ID)
@@ -6016,7 +5808,7 @@ class DiscordCommandCog(commands.Cog):
         )
         dm_embed.set_footer(text="ChoBot Order Testing • Private DM")
         try:
-            await ctx.author.send(embed=dm_embed)
+            await ctx.author.send(**_v2(None, embed=dm_embed))
             dm_sent = True
             logger.info(f"[ORDER_TEST] DMed Dodo code {dodo_found} to {ctx.author}")
         except Exception as dm_err:
@@ -6034,9 +5826,9 @@ class DiscordCommandCog(commands.Cog):
             color=discord.Color.green()
         )
         if interaction is not None:
-            await status_msg.edit(embed=success_embed)
+            await status_msg.edit(**_v2(status_msg, embed=success_embed, replace=True))
         else:
-            await status_msg.edit(content=None, embed=success_embed)
+            await status_msg.edit(**_v2(status_msg, content=None, embed=success_embed, replace=True))
 
     @order_test.error
     async def order_test_error(self, ctx: commands.Context, error: Exception):
@@ -6045,11 +5837,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/order_test` is restricted to Admins and Staff only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
 
     @commands.hybrid_command(
         name="sub-rules",
@@ -6064,11 +5856,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/sub-rules` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
             return
 
         embed = build_sub_rules_embed(ctx.guild)
@@ -6076,7 +5868,7 @@ class DiscordCommandCog(commands.Cog):
         if ctx.interaction:
             await ctx.interaction.response.defer(ephemeral=True, thinking=True)
             await ctx.channel.send(embed=embed, view=view)
-            await ctx.interaction.followup.send("✅ Subscriber Rules panel deployed to this channel!", ephemeral=True)
+            await ctx.interaction.followup.send(**_v2(ctx.interaction, content="✅ Subscriber Rules panel deployed to this channel!"), ephemeral=True)
         else:
             with contextlib.suppress(Exception):
                 await ctx.message.delete()
@@ -6089,11 +5881,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/sub-rules` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
 
     @commands.hybrid_command(
         name="order-rule",
@@ -6108,11 +5900,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/order-rule` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
             return
 
         embed = build_order_rules_embed(ctx.guild)
@@ -6120,7 +5912,7 @@ class DiscordCommandCog(commands.Cog):
         if ctx.interaction:
             await ctx.interaction.response.defer(ephemeral=True, thinking=True)
             await ctx.channel.send(embed=embed, view=view)
-            await ctx.interaction.followup.send("✅ Order Bot Rules panel deployed to this channel!", ephemeral=True)
+            await ctx.interaction.followup.send(**_v2(ctx.interaction, content="✅ Order Bot Rules panel deployed to this channel!"), ephemeral=True)
         else:
             with contextlib.suppress(Exception):
                 await ctx.message.delete()
@@ -6133,11 +5925,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/order-rule` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
 
     @commands.hybrid_command(
         name="find-station",
@@ -6152,11 +5944,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/find-station` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
             return
 
         if ctx.interaction:
@@ -6164,7 +5956,7 @@ class DiscordCommandCog(commands.Cog):
         view = await self._build_find_panel(ctx.guild)
         if ctx.interaction:
             panel_msg = await ctx.channel.send(view=view)
-            await ctx.interaction.followup.send("✅ Find Station panel deployed to this channel!", ephemeral=True)
+            await ctx.interaction.followup.send(**_v2(ctx.interaction, content="✅ Find Station panel deployed to this channel!"), ephemeral=True)
         else:
             with contextlib.suppress(Exception):
                 await ctx.message.delete()
@@ -6178,11 +5970,11 @@ class DiscordCommandCog(commands.Cog):
             msg = "⛔ **Access Denied:** `/find-station` is restricted to Admins only."
             if ctx.interaction:
                 if not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
+                    await ctx.interaction.response.send_message(**_v2(ctx.interaction, content=msg), ephemeral=True)
                 else:
-                    await ctx.interaction.followup.send(msg, ephemeral=True)
+                    await ctx.interaction.followup.send(**_v2(ctx.interaction, content=msg), ephemeral=True)
             else:
-                await ctx.reply(msg, ephemeral=True)
+                await ctx.reply(**_v2(None, content=msg), ephemeral=True)
 
 
 class DiscordCommandBot(commands.Bot):
@@ -6368,10 +6160,7 @@ class DiscordCommandBot(commands.Bot):
                 if command_name not in allowed_commands and root_name not in allowed_commands:
                     try:
                         if not interaction.response.is_done():
-                            await interaction.response.send_message(
-                                "You can only use `/find`, `/villager`, and related commands in this channel.",
-                                ephemeral=True
-                            )
+                            await interaction.response.send_message(**_v2(interaction, content="You can only use `/find`, `/villager`, and related commands in this channel."), ephemeral=True)
                     except Exception as e:
                         logger.warning(f"[DISCORD] Failed to send restriction response: {e}")
 
@@ -6391,9 +6180,9 @@ class DiscordCommandBot(commands.Bot):
                 err_msg = f"⏳ This command is on cooldown. Try again in {error.retry_after:.1f}s."
             try:
                 if not interaction.response.is_done():
-                    await interaction.response.send_message(err_msg, ephemeral=True)
+                    await interaction.response.send_message(**_v2(interaction, content=err_msg), ephemeral=True)
                 else:
-                    await interaction.followup.send(err_msg, ephemeral=True)
+                    await interaction.followup.send(**_v2(interaction, content=err_msg), ephemeral=True)
             except Exception as resp_err:
                 logger.error(f"[DISCORD] Failed to send error interaction response: {resp_err}")
 
@@ -6451,11 +6240,11 @@ class DiscordCommandBot(commands.Bot):
                 code_query = parts[1].strip()
                 embed, view = self._build_pocket_embed_and_view(code_query)
                 if embed:
-                    await message.reply(embed=embed, view=view)
+                    await message.reply(**_v2(None, embed=embed, view=view))
                 else:
-                    await message.reply(f"❌ **Loadout Not Found:** No pocket build matching `{code_query}` was found.\nBrowse builds on https://chopaeng.com/command-builder")
+                    await message.reply(**_v2(None, content=f"❌ **Loadout Not Found:** No pocket build matching `{code_query}` was found.\nBrowse builds on https://chopaeng.com/command-builder"))
             else:
-                await message.reply("ℹ️ **Usage:** `!pocket <code_or_id>`\nExample: `!pocket CHOP-COTT` or `!pocket CHOP-RICH`")
+                await message.reply(**_v2(None, content="ℹ️ **Usage:** `!pocket <code_or_id>`\nExample: `!pocket CHOP-COTT` or `!pocket CHOP-RICH`"))
             return
 
         # Ignore messages from specific bot user ID
@@ -6465,8 +6254,8 @@ class DiscordCommandBot(commands.Bot):
         maintenance = get_maintenance_settings()
         if maintenance.get("disable_commands") and message.content.startswith(self.command_prefix):
             with contextlib.suppress(discord.HTTPException):
-                await message.reply((maintenance.get("message") or "ChoBot commands are temporarily paused for maintenance.")
-                                    + maintenance_eta_text(maintenance, discord=True))
+                await message.reply(**_v2(None, content=(maintenance.get("message") or "ChoBot commands are temporarily paused for maintenance.")
+                                    + maintenance_eta_text(maintenance, discord=True)))
             return
 
         # Auto-delete Dodo code update notification messages (only in SUB_CATEGORY channels)

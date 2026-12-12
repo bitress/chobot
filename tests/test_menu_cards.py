@@ -138,3 +138,83 @@ def test_reply_text_and_link_buttons_become_cards():
     assert _texts(error)[0] == "❌ Something went wrong." and error.children[0].accent_colour == ub.PANEL_EMBED_COLOR_ERR
     link = [b for b in sent[1]["view"].walk_children() if isinstance(b, discord.ui.Button)]
     assert [b.label for b in link] == ["Go to #sub-rules"] and link[0].url.startswith("https://discord.com/channels/")
+
+
+class _Plain(discord.ui.View):
+    """A main-bot style view: not owner-checked, waited on with wait()."""
+
+    def __init__(self):
+        super().__init__(timeout=30)
+        self.result = "unset"
+
+    @discord.ui.button(label="Confirm", row=0)
+    async def confirm(self, interaction, button):
+        self.result = True
+        self.stop()
+
+    async def on_timeout(self):
+        self.result = None
+
+
+class _Msg(discord.Message):
+    __slots__ = ("edits",)
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+def _message(message_id=5, v2=True):
+    msg = _Msg.__new__(_Msg)
+    msg.id, msg.flags, msg.edits = message_id, discord.MessageFlags(components_v2=v2), []
+    return msg
+
+
+def test_v2_on_a_message_registers_the_card_and_keeps_text_on_button_only_edits():
+    async def run():
+        menu, msg = _Plain(), _message()
+        first = ub._v2(msg, embed=discord.Embed(title="Confirm reboot"), view=menu, replace=True)["view"]
+        assert first._message is msg and ub._SHOWN[msg.id] is first
+        menu.confirm.disabled = True
+        again = ub._v2(msg, view=menu, replace=True)["view"]   # only the buttons changed
+        stripped = ub._v2(msg, view=None, replace=True)["view"]  # buttons removed
+        return first, again, stripped
+
+    first, again, stripped = asyncio.run(run())
+    assert first.is_finished() and _texts(again)[0] == "## Confirm reboot"
+    assert _texts(stripped)[0] == "## Confirm reboot" and not any(
+        isinstance(c, discord.ui.Button) for c in stripped.walk_children())
+
+
+def test_v2_view_none_on_an_unknown_card_leaves_it_alone():
+    assert ub._v2(_message(77), view=None) == {}
+    assert ub._v2(_message(78, v2=False), view=None) == {"view": None}
+
+
+def test_generic_menu_times_out_and_wait_returns():
+    async def run():
+        menu, msg = _Plain(), _message(6)
+        host = ub._v2(msg, embed=discord.Embed(title="Sure?"), view=menu)["view"]
+        await host.on_timeout()
+        timed_out = await asyncio.wait_for(menu.wait(), 1)
+        await asyncio.sleep(0)   # let the scheduled on_timeout run
+        return menu, host, timed_out, msg.edits
+
+    menu, host, timed_out, edits = asyncio.run(run())
+    assert timed_out is True and menu.result is None and menu.confirm.disabled and edits == [{"view": host}]
+
+
+def test_finished_generic_menu_does_not_overwrite_on_timeout():
+    async def run():
+        menu, msg = _Plain(), _message(7)
+        host = ub._v2(msg, embed=discord.Embed(title="Sure?"), view=menu)["view"]
+        menu.stop()
+        await host.on_timeout()
+        return msg.edits
+
+    assert asyncio.run(run()) == []
+
+
+def test_footer_line_image_is_dropped(monkeypatch):
+    monkeypatch.setattr(ub.Config, "FOOTER_LINE", "https://x/line.png", raising=False)
+    embed = discord.Embed(title="t").set_image(url="https://x/line.png")
+    assert ub._card_from_embed(embed).image is None
