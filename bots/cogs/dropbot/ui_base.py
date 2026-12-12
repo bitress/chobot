@@ -12,7 +12,7 @@ from typing import Any
 from discord.utils import MISSING
 from utils.config import Config
 
-from .constants import PANEL_EMBED_COLOR, PANEL_FOOTER_TEXT
+from .constants import PANEL_EMBED_COLOR, PANEL_EMBED_COLOR_ERR, PANEL_FOOTER_TEXT
 
 logger = logging.getLogger("DropBotCog")
 
@@ -148,9 +148,10 @@ def _card_from_embed(embed: discord.Embed) -> MenuCard:
 
 
 def _menu_card(content: str | None = None, embed: discord.Embed | None = None) -> MenuCard:
-    """A card for a message's text and/or embed; the text comes first."""
+    """A card for a message's text and/or embed; the text comes first. Text starting with ❌ is red."""
     if embed is None:
-        return MenuCard((content or "\u200b",))
+        text = content or "\u200b"
+        return MenuCard((text,), PANEL_EMBED_COLOR_ERR if text.startswith("❌") else PANEL_EMBED_COLOR)
     card = _card_from_embed(embed)
     return dataclasses.replace(card, blocks=(content, *card.blocks)) if content else card
 
@@ -298,19 +299,16 @@ async def _reply(
     view: discord.ui.View | None = None,
     ephemeral: bool = True,
 ) -> None:
-    """Ephemeral reply that works before AND after interaction.response was used/deferred."""
+    """Ephemeral reply as a card, that works before AND after interaction.response was used/deferred."""
+    if isinstance(view, _OwnedView) and view._orig_interaction is None:
+        view._orig_interaction = interaction   # lets the view expire cleanly even if never clicked
     kwargs: dict[str, Any] = {"ephemeral": ephemeral}
-    if isinstance(view, _OwnedView):
-        if view._orig_interaction is None:
-            view._orig_interaction = interaction   # lets the view expire cleanly even if never clicked
-        kwargs.update(_v2(interaction, content, embed=embed, view=view))
-    else:
-        if content is not None:
-            kwargs["content"] = content
-        if embed is not None:
-            kwargs["embed"] = embed
-        if view is not None:
-            kwargs["view"] = view
+    kwargs.update(_v2(
+        interaction,
+        MISSING if content is None else content,
+        embed=MISSING if embed is None else embed,
+        view=MISSING if view is None else view,
+    ))
     try:
         if interaction.response.is_done():
             await interaction.followup.send(**kwargs)

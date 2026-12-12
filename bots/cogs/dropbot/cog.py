@@ -481,7 +481,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         channel = interaction.channel
 
         if not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send("❌ Panels can only be posted in regular text channels.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Panels can only be posted in regular text channels."), ephemeral=True)
             return
 
         if island:
@@ -490,27 +490,19 @@ class DropBotCog(commands.Cog, name="DropBot"):
                 valid = ", ".join(Config.SUB_ISLANDS)
                 if len(valid) > 1500:
                     valid = valid[:1500] + "…"
-                await interaction.followup.send(
-                    f"❌ **{island[:50]}** isn't a sub island.\nValid islands: {valid}", ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"❌ **{island[:50]}** isn't a sub island.\nValid islands: {valid}"), ephemeral=True)
                 return
             island = canonical
         else:
             island = await _infer_island(channel)
 
         if not island:
-            await interaction.followup.send(
-                "❌ Could not auto-detect the island from this channel name.\n"
-                "Pass it explicitly: `/dropbot setup-panel island:Hiraya`",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ Could not auto-detect the island from this channel name.\n"
+                "Pass it explicitly: `/dropbot setup-panel island:Hiraya`"), ephemeral=True)
             return
 
         panel_msg = await self._post_panel(channel, island)
-        await interaction.followup.send(
-            f"✅ DropBot panel for **{island}** posted in <#{channel.id}> (msg `{panel_msg.id}`).",
-            ephemeral=True,
-        )
+        await interaction.followup.send(**_v2(interaction, content=f"✅ DropBot panel for **{island}** posted in <#{channel.id}> (msg `{panel_msg.id}`)."), ephemeral=True)
         logger.info("[DropBot] setup-panel: island=%s channel=%s msg=%s by %s",
                     island, channel.id, panel_msg.id, interaction.user)
 
@@ -522,15 +514,12 @@ class DropBotCog(commands.Cog, name="DropBot"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
         if not guild:
-            await interaction.followup.send("❌ Must be used inside a server.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content="❌ Must be used inside a server."), ephemeral=True)
             return
 
         category_id = _sub_category_id()
         if not category_id:
-            await interaction.followup.send(
-                "❌ No category is configured. Set `SUB_CATEGORY_ID` (or `CATEGORY_ID`) in `.env`.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="❌ No category is configured. Set `SUB_CATEGORY_ID` (or `CATEGORY_ID`) in `.env`."), ephemeral=True)
             return
 
         category = guild.get_channel(category_id)
@@ -539,7 +528,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
                 category = await guild.fetch_channel(category_id)
 
         if not isinstance(category, discord.CategoryChannel):
-            await interaction.followup.send(f"❌ Could not find a category with ID `{category_id}`.", ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, content=f"❌ Could not find a category with ID `{category_id}`."), ephemeral=True)
             return
 
         results: list[str] = []
@@ -562,7 +551,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         summary = "\n".join(results) or "No channels found in category."
         if len(summary) > 1900:
             summary = summary[:1900] + "\n…(truncated)"
-        await interaction.followup.send(f"**DropBot Setup All:**\n{summary}", ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=f"**DropBot Setup All:**\n{summary}"), ephemeral=True)
 
     # ── /dropbot status ────────────────────────────────────────────────────────
 
@@ -572,10 +561,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         panels = await asyncio.to_thread(_load_all_panels)
         if not panels:
-            await interaction.followup.send(
-                "No panels registered yet. Run `/dropbot setup-panel` or `/dropbot setup-all`.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content="No panels registered yet. Run `/dropbot setup-panel` or `/dropbot setup-all`."), ephemeral=True)
             return
 
         lines = [
@@ -586,7 +572,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         body = "\n".join(lines)
         if len(body) > 1900:
             body = body[:1900] + "\n…(truncated)"
-        await interaction.followup.send(f"**Registered DropBot Panels ({len(panels)}):**\n{body}", ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, content=f"**Registered DropBot Panels ({len(panels)}):**\n{body}"), ephemeral=True)
 
     # ── Command implementations ───────────────────────────────────────────────
 
@@ -679,7 +665,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
             heading="📦 Drop queued",
             contents=f"{clean_item} x{quantity}",
         )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
 
     async def _handle_inject_cmd(
         self,
@@ -740,10 +726,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
             return
 
         if not candidates:
-            await interaction.followup.send(
-                embed=_err_embed(f"I couldn't find a villager called **{clean_v[:64]}**. Check the spelling and try again."),
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed(f"I couldn't find a villager called **{clean_v[:64]}**. Check the spelling and try again.")), ephemeral=True)
             return
 
         view = VillagerChoiceView(interaction.user.id, target_island, candidates, plot)
@@ -783,7 +766,7 @@ class DropBotCog(commands.Cog, name="DropBot"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         resolved, error = await _resolve_villager_list(raw)
         if error:
-            await interaction.followup.send(embed=error, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=error), ephemeral=True)
             return
 
         await _start_multi_injection(interaction, target_island, resolved)

@@ -784,17 +784,14 @@ class InjectVillagerModal(discord.ui.Modal, title="🐱 Inject Villager(s)"):
 
         if is_villager_list(raw_name):
             if raw_plot:
-                await interaction.followup.send(
-                    embed=_err_embed(
+                await interaction.followup.send(**_v2(interaction, embed=_err_embed(
                         "The plot box only works for a single villager.",
                         hint="Put the plot after each name instead, for example `Raymond 3, Marshal 5`.",
-                    ),
-                    ephemeral=True,
-                )
+                    )), ephemeral=True)
                 return
             resolved, error = await _resolve_villager_list(raw_name)
             if error:
-                await interaction.followup.send(embed=error, ephemeral=True)
+                await interaction.followup.send(**_v2(interaction, embed=error), ephemeral=True)
                 return
             await _start_multi_injection(interaction, self.island_name, resolved)
             return
@@ -802,9 +799,7 @@ class InjectVillagerModal(discord.ui.Modal, title="🐱 Inject Villager(s)"):
         plot: int | None = None
         if raw_plot:
             if not re.fullmatch(r"[0-9]{1,2}", raw_plot) or not PLOT_MIN <= int(raw_plot) <= PLOT_MAX:
-                await interaction.followup.send(
-                    f"❌ Plot must be a number from {PLOT_MIN} to {PLOT_MAX}.", ephemeral=True
-                )
+                await interaction.followup.send(**_v2(interaction, content=f"❌ Plot must be a number from {PLOT_MIN} to {PLOT_MAX}."), ephemeral=True)
                 return
             plot = int(raw_plot)
 
@@ -815,10 +810,7 @@ class InjectVillagerModal(discord.ui.Modal, title="🐱 Inject Villager(s)"):
             return
 
         if not candidates:
-            await interaction.followup.send(
-                f"❌ I couldn't find a villager called **{raw_name[:64]}**. Check the spelling and try again.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, content=f"❌ I couldn't find a villager called **{raw_name[:64]}**. Check the spelling and try again."), ephemeral=True)
             return
 
         view = VillagerChoiceView(interaction.user.id, self.island_name, candidates, plot)
@@ -1032,10 +1024,7 @@ class VillagerSearchModal(discord.ui.Modal, title="🔍 Search Villager"):
             return
 
         if not candidates:
-            await interaction.followup.send(
-                embed=_err_embed(f"I couldn't find any villager matching **{raw_name[:50]}**. Check the spelling and try again."),
-                ephemeral=True,
-            )
+            await interaction.followup.send(**_v2(interaction, embed=_err_embed(f"I couldn't find any villager matching **{raw_name[:50]}**. Check the spelling and try again.")), ephemeral=True)
             return
 
         view = VillagerChoiceView(interaction.user.id, self.island_name, candidates, None)
@@ -1145,7 +1134,7 @@ class InteractiveVillagerPickerView(_OwnedView):
     async def _on_multi_select(self, interaction: discord.Interaction, names: list[str]) -> None:
         sanrio = [n for n in names if is_sanrio_villager(n)]
         if sanrio:
-            await interaction.response.send_message(embed=_sanrio_in_batch_embed(sanrio), ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=_sanrio_in_batch_embed(sanrio)), ephemeral=True)
             return
         view = MultiVillagerPickView(user_id=self.user_id, island_name=self.island_name, villagers=names)
         await interaction.response.edit_message(**_v2(interaction, embed=view.build_embed(), view=_adopt(view, interaction), replace=True))

@@ -73,7 +73,7 @@ class CustomDropModal(discord.ui.Modal, title="📦 Custom Item Drop"):
             heading="📦 Drop queued",
             contents=display_contents,
         )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error("[DropBot] CustomDropModal error: %s", error, exc_info=error)
@@ -463,7 +463,7 @@ class ItemDetailView(_OwnedView):
             heading="⚡ Quick Drop Queued",
             contents=summary,
         )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
 
     async def on_add_to_cart(self, interaction: discord.Interaction) -> None:
         cart = self.search_view.cart
@@ -1066,7 +1066,7 @@ class CatalogSearchView(_OwnedView):
     async def on_load_last_cart(self, interaction: discord.Interaction, button: Any = None) -> None:
         last = _get_user_last_drop(self.user_id)
         if not last:
-            await interaction.response.send_message("No previous drop found to restore.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="No previous drop found to restore."), ephemeral=True)
             return
 
         payload = last.get("payload") or ""
@@ -1313,7 +1313,7 @@ class CatalogSearchView(_OwnedView):
         if chosen[0].image_url:
             embed.set_thumbnail(url=chosen[0].image_url)
         embed.set_footer(text="💡 Tip: Tap a single item to view its dedicated customizer.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(**_v2(interaction, embed=embed), ephemeral=True)
 
     # ── cart actions ──
     async def on_open_cart_manager(self, interaction: discord.Interaction) -> None:
@@ -1349,7 +1349,7 @@ class CatalogSearchView(_OwnedView):
             notice = "✅ Drop queued — cart cleared." if ok else "⚠️ Drop not sent — your cart is kept."
             with contextlib.suppress(discord.HTTPException):
                 await interaction.edit_original_response(**_v2(interaction, embed=self.build_search_embed(notice), view=self, replace=True))
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
         finally:
             self._busy = False
 
@@ -1404,7 +1404,7 @@ class CatalogSearchView(_OwnedView):
             )
             if v.photo_url:
                 embed.set_thumbnail(url=v.photo_url)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, embed=embed), ephemeral=True)
 
 
 # ─── Interactive Drop & Villager Pickers ───────────────────────────────────────
@@ -1686,7 +1686,7 @@ class InteractiveDropPickerView(_OwnedView):
     async def _on_redrop_last(self, interaction: discord.Interaction) -> None:
         last = _get_user_last_drop(self.user_id)
         if not last:
-            await interaction.response.send_message("No previous drop found.", ephemeral=True)
+            await interaction.response.send_message(**_v2(interaction, content="No previous drop found."), ephemeral=True)
             return
 
         confirm_embed = discord.Embed(

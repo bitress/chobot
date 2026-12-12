@@ -13,7 +13,7 @@ from .constants import DODO_GIF, PANEL_EMBED_COLOR, PANEL_EMBED_COLOR_WARN, PANE
 from .state import _cooldown_left, _pop_cooldown, _spawn
 from .islands import _access_denied, _canonical_island, _interactive_map_url, _island_url
 from .status import PanelContent, _build_guide_embed, _err_embed, _panel_content, _find_dodo, _fire_dropbot_dodo_webhook, build_drop_picker_embed, build_villager_picker_embed, fetch_island_live_status
-from .ui_base import SubRulesPromptView, _component_custom_ids, _reply, _send
+from .ui_base import SubRulesPromptView, _component_custom_ids, _reply, _send, _v2
 from .actions import _resolve_client
 from .views_villager import InteractiveVillagerPickerView
 from .views_catalog import CatalogSearchModal, InteractiveDropPickerView
@@ -144,7 +144,7 @@ class GetDodoButton(
                 color=PANEL_EMBED_COLOR_WARN,
             )
             embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
             return
 
         embed = discord.Embed(
@@ -159,7 +159,7 @@ class GetDodoButton(
         )
         embed.set_image(url=DODO_GIF)
         embed.set_footer(text=PANEL_FOOTER_TEXT, icon_url=PANEL_FOOTER_ICON)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(**_v2(interaction, embed=embed), ephemeral=True)
 
         # Audit webhook — background task (strong reference held in _BACKGROUND_TASKS)
         _spawn(

@@ -118,4 +118,23 @@ def test_reply_sends_menus_as_cards():
 
     menu = asyncio.run(run())
     assert sent[0]["view"] is menu._host and "embed" not in sent[0] and sent[0]["ephemeral"] is True
-    assert sent[1]["embed"].title == "Nope" and "view" not in sent[1]
+    assert "embed" not in sent[1] and _texts(sent[1]["view"])[0] == "## Nope"
+
+
+def test_reply_text_and_link_buttons_become_cards():
+    sent = []
+
+    async def send(**kwargs):
+        sent.append(kwargs)
+
+    interaction = SimpleNamespace(message=None, response=SimpleNamespace(is_done=lambda: True), followup=SimpleNamespace(send=send))
+
+    async def run():
+        await ub._reply(interaction, "❌ Something went wrong.")
+        await ub._reply(interaction, embed=discord.Embed(title="Sub only"), view=ub.SubRulesPromptView())
+
+    asyncio.run(run())
+    error = sent[0]["view"]
+    assert _texts(error)[0] == "❌ Something went wrong." and error.children[0].accent_colour == ub.PANEL_EMBED_COLOR_ERR
+    link = [b for b in sent[1]["view"].walk_children() if isinstance(b, discord.ui.Button)]
+    assert [b.label for b in link] == ["Go to #sub-rules"] and link[0].url.startswith("https://discord.com/channels/")
