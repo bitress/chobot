@@ -1,10 +1,20 @@
-"""The Discord "Dodo Log" embed posted for every Dodo code reveal.
+"""The Discord "Dodo Log" entry posted for every Dodo code reveal, as a Components V2 card.
 
 Both writers use it: the website (api/flask_api.py, POST /api/islands/<name>/dodo) and the
 DropBot Discord flow (bots/cogs/dropbot/status.py). Keeping one builder means the log channel
 reads the same whichever way the code was revealed, with the source clearly marked.
 
-Plain dicts (webhook JSON), no discord.py import, so the Flask process can use it too.
+Plain dicts (webhook JSON), no discord.py import, so the Flask process can use it too. The card has
+no interactive parts, so a plain webhook may send it: execute it with webhook_query() (with_components).
+
+    -# 💬 Revealed on Discord
+    ### 🛬 Dodo code revealed on [pangarap](island page)          [avatar]
+    ───
+    **Member** <@id> · bitress
+    **Island** <#channel>
+    **Character** **bitress** from sefire
+    ⚠️ Nickname isn't in the required ACNH format
+    -# Chopaeng Camp™ · Dodo Log · Discord · <t:…:f>
 """
 
 from __future__ import annotations
@@ -13,11 +23,9 @@ import logging
 import re
 import time
 import urllib.parse
-from datetime import datetime, timezone
 
 logger = logging.getLogger("DodoLogEmbed")
 
-DODO_GIF = "https://i.ibb.co/wybN7Xn/lg4jVMT.gif"
 LOGO_URL = "https://www.chopaeng.com/assets/logo-C5oO0bbj.webp"
 
 COLOR_OK = 0x2ECC71      # normal reveal
@@ -89,7 +97,17 @@ def count_recent_reveals(user_id: str, island_name: str, window: int = REPEAT_WI
         return 0
 
 
-def build_dodo_log_embed(
+COMPONENTS_V2_FLAG = 1 << 15
+
+
+def webhook_query(url: str) -> str:
+    """The webhook execute URL: wait for the message (its URL is saved on the reveal) and let a
+    plain webhook send the card's components."""
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}wait=true&with_components=true"
+
+
+def build_dodo_log_message(
     *,
     source: str,
     island_name: str,
@@ -101,36 +119,31 @@ def build_dodo_log_embed(
     char_island: str = "",
     repeat_count: int = 0,
     nickname_warning: bool = False,
+    now: int | None = None,
 ) -> dict:
-    """Compact reveal log entry: who, which island, their in-game character, and any flags for mods."""
+    """The webhook body: a compact card with who, which island, their in-game character and any flags
+    for mods. Mentions in it never ping."""
     emoji, source_label = SOURCES.get(source, ("❔", "Unknown"))
     name = _md((display_name or "").strip() or "Unknown user")
     mention = str(user_id).strip() if _is_discord_id(user_id) else ""
     channel = str(channel_id).strip() if channel_id and str(channel_id).strip().isdigit() else ""
-    now = int(time.time())
+    now = int(now if now is not None else time.time())
 
-    member = f"<@{mention}>\n{name}" if mention else f"{name}\n_website account, not in Discord_"
-    island = (f"<#{channel}>\n" if channel else f"**{_md(island_name)}**\n") + f"[Open island page]({island_url(island_name)})"
-    fields = [
-        {"name": "Member", "value": member, "inline": True},
-        {"name": "Island", "value": island, "inline": True},
-        {
-            "name": "In-game character",
-            "value": (
-                f"**{_md(char_ign)}**" + (f"\nfrom {_md(char_island)}" if char_island else "")
-                if char_ign else "_none saved_"
-            ),
-            "inline": True,
-        },
+    header = (f"-# {emoji} Revealed on {source_label}\n"
+              f"### 🛬 Dodo code revealed on [{_md(island_name.lower())}]({island_url(island_name)})")
+    lines = [
+        f"**Member** <@{mention}> · {name}" if mention else f"**Member** {name} · _website account, not in Discord_",
+        f"**Island** <#{channel}>" if channel else f"**Island** {_md(island_name)}",
+        "**Character** " + (
+            f"**{_md(char_ign)}**" + (f" from {_md(char_island)}" if char_island else "")
+            if char_ign else "_none saved_"
+        ),
     ]
-
     flags: list[str] = []
     if repeat_count > 1:
         flags.append(f"🔁 {_ordinal(repeat_count)} reveal of this island by this member in 24h")
     if nickname_warning:
         flags.append("⚠️ Nickname isn't in the required ACNH format")
-    if flags:
-        fields.append({"name": "Flags", "value": "\n".join(flags), "inline": False})
 
     if nickname_warning or repeat_count >= REPEAT_WARN_AT:
         color = COLOR_WARN
@@ -139,18 +152,15 @@ def build_dodo_log_embed(
     else:
         color = COLOR_OK
 
-    author = {"name": f"{emoji} Revealed on {source_label}"}
+    head: dict = {"type": 10, "content": header}
     if avatar_url and str(avatar_url).startswith("http"):
-        author["icon_url"] = str(avatar_url)
-
+        head = {"type": 9, "components": [head], "accessory": {"type": 11, "media": {"url": str(avatar_url)}}}
+    parts = [head, {"type": 14}, {"type": 10, "content": "\n".join(lines)}]
+    if flags:
+        parts.append({"type": 10, "content": "\n".join(flags)})
+    parts.append({"type": 10, "content": f"-# Chopaeng Camp™ · Dodo Log · {source_label} · <t:{now}:f>"})
     return {
-        "author": author,
-        "title": f"🛬 Dodo code revealed on {island_name.lower()}"[:256],
-        "url": island_url(island_name),
-        "description": f"<t:{now}:f> · <t:{now}:R>",
-        "color": color,
-        "fields": fields,
-        "image": {"url": DODO_GIF},
-        "footer": {"text": f"Chopaeng Camp™ · Dodo Log · {source_label}", "icon_url": LOGO_URL},
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "flags": COMPONENTS_V2_FLAG,
+        "components": [{"type": 17, "accent_color": color, "components": parts}],
+        "allowed_mentions": {"parse": []},
     }

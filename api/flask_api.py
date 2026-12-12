@@ -87,7 +87,7 @@ from utils.discord_http import request as discord_request
 from utils.helpers import format_locations_text, parse_locations_json, normalize_text, clean_text
 from utils.presence_hub import hub as presence_hub, format_sse, redact_radar
 from utils.nickname_format import build_nickname, nickname_warning_for, is_valid_acnh_nickname
-from utils.dodo_log_embed import build_dodo_log_embed, count_recent_reveals
+from utils.dodo_log_embed import build_dodo_log_message, count_recent_reveals, webhook_query
 from utils.auth_tokens import get_auth_user, make_auth_token, revoke_auth_token, update_auth_user
 from utils.discord_membership import (
     DiscordMembershipUnavailable,
@@ -1348,7 +1348,7 @@ def _fire_dodo_webhook(
 
     # The reveal row was saved under the Discord ID when there is one, else the website ID
     repeat_count = count_recent_reveals(mention_id or str(user_id or ""), island_name)
-    embed = build_dodo_log_embed(
+    message = build_dodo_log_message(
         source="website",
         island_name=island_name,
         display_name=display_name,
@@ -1362,10 +1362,8 @@ def _fire_dodo_webhook(
         nickname_warning=bool(mention_id) and bool(nickname_warning_for(nickname)),
     )
 
-    payload = json.dumps({"embeds": [embed]}).encode()
-    webhook_execute = url
-    sep = "&" if "?" in webhook_execute else "?"
-    webhook_execute = f"{webhook_execute}{sep}wait=true"
+    payload = json.dumps(message).encode()
+    webhook_execute = webhook_query(url)
     try:
         resp = discord_request(
             webhook_execute,

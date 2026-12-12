@@ -19,7 +19,7 @@ from sqlalchemy import func, insert, or_, select, update
 
 from utils.database import connect_db
 from utils.db_models import DodoRevealMessage, Island, UserSavedCharacter
-from utils.dodo_log_embed import build_dodo_log_embed, count_recent_reveals
+from utils.dodo_log_embed import build_dodo_log_message, count_recent_reveals, webhook_query
 from utils.nickname_format import nickname_warning_for
 from utils.sysbot_api import _INVALID_DODO_CODES, get_island_sysbot_client
 
@@ -121,7 +121,7 @@ async def _fire_dropbot_dodo_webhook(
         char = await asyncio.to_thread(_lookup_saved_character, user_id)
         ign, char_isl = char if char else ("", "")
         repeat_count = await asyncio.to_thread(count_recent_reveals, str(user_id), island_name)
-        embed = build_dodo_log_embed(
+        message = build_dodo_log_message(
             source="discord",
             island_name=island_name,
             display_name=display_name or username,
@@ -132,10 +132,9 @@ async def _fire_dropbot_dodo_webhook(
             repeat_count=repeat_count,
             nickname_warning=bool(nickname_warning_for(display_name)),
         )
-        sep = "&" if "?" in url else "?"
         async with _http().post(
-            f"{url}{sep}wait=true",
-            json={"embeds": [embed]},
+            webhook_query(url),
+            json=message,
             headers={"User-Agent": "ChoBot/2.0"},
         ) as resp:
             if resp.status >= 400:
